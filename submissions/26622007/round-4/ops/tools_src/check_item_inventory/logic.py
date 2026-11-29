@@ -820,14 +820,23 @@ def summary(units, with_names, shown):
     return list(skus.values())
 
 
-FULL_MAX = 90                  # characters of one catalog name in full_names
-FULL_CUTS = (50, 30, None, None)   # when the answer is too long: shorter names, no names, no size note, then units
+FULL_MAX, FULL_SHORT = 90, 50  # characters of one catalog name in full_names; the shorter cut when the answer is long
 FULL_NOTE = ('full_names: SKU별 시장 카탈로그 원래 상품명. 조건 확인에만 쓰고 손님께 부르는 이름은 items의 name만 씁니다. 손님이 '
              '말한 조건(상온보관·멸균·국산·무항생제·냉장·용량 등)과 같은 뜻의 말이 full_names에 있으면(띄어쓰기 차이 포함) 확인된 '
              '사실로 답하고 "확인되지 않았다"고 쓰거나 그 이유로 결제서를 거두지 않습니다')
+FULL_CUT_NOTE = 'full_names가 잘렸거나 빠진 SKU는 조건을 모른다고 하기 전에 args {sku: 그 SKU}로 다시 조회합니다'
 COND_NOTE = ('손님이 크기·포장을 빼 달라고 했는데(…말고, 소량·소용량, 작은 포장, 대용량은 부담) items가 그 크기이거나 더 큰 포장뿐이면 '
              '결제서를 먼저 내지 말고 이름·크기·등급·가격·소비기한을 한 줄로 알린 뒤 손님이 고르면 냅니다. 대체품을 원치 않는다고 '
-             '했으면 다른 상품은 권하지 않고 없다고 사실대로 말합니다. 손님이 말한 상품·크기에 맞는 unit이면 지금처럼 바로 냅니다')
+             '했으면 다른 상품은 권하지 않고 원하는 상품·크기는 지금 없다고 사실대로 말합니다. 손님이 말한 상품·크기에 맞는 unit이면 '
+             '지금처럼 바로 냅니다')
+
+
+def cut_words(name, n):
+    """name cut at the last space at or before n characters (a half word like '상온보' reads as not stated, r2 M3)."""
+    if len(name) <= n:
+        return name
+    head = name[:n]
+    return head[:head.rfind(' ')] if ' ' in head else head
 
 
 def full_names(units):
@@ -840,8 +849,40 @@ def full_names(units):
         k = str(u['sku'])[:20]                          # the same key as items (review r1 M4)
         n = ' '.join(str(u.get('name') or '').split())
         if n and k not in out:
-            out[k] = n[:FULL_MAX]
+            out[k] = cut_words(n, FULL_MAX)
     return out
+
+
+def fit_full(out):
+    """Make the {sku} answer fit LIMIT by giving up the 11/29 fields first, so no unit is ever cut for them (review r1
+    I1): names cut to FULL_SHORT; then the names of the last-listed SKUs one at a time, saying so (FULL_CUT_NOTE, r2
+    I1); then every name; then note_condition. Units are cut after this only as before."""
+    size = lambda: len(json.dumps(out, ensure_ascii=False))
+    if size() <= LIMIT or 'full_names' not in out:
+        if size() > LIMIT:
+            out.pop('note_condition', None)
+        return
+    before = out['full_names']
+    out['full_names'] = {k: cut_words(v, FULL_SHORT) for k, v in before.items()}
+    if out['full_names'] != before:
+        out['note_full_cut'] = FULL_CUT_NOTE
+    if size() <= LIMIT:
+        return
+    out['note_full_cut'] = FULL_CUT_NOTE
+    order = []
+    for it in out['items']:                             # the SKUs in listed order; names go from the last one
+        if it['sku'] in out['full_names'] and it['sku'] not in order:
+            order.append(it['sku'])
+    while size() > LIMIT and order:
+        out['full_names'].pop(order.pop())
+    if not out['full_names']:
+        for k in ('full_names', 'note_full_name', 'note_full_cut'):
+            out.pop(k, None)
+    if size() > LIMIT:
+        for k in ('full_names', 'note_full_name', 'note_full_cut'):
+            out.pop(k, None)
+    if size() > LIMIT:
+        out.pop('note_condition', None)
 
 
 def run(args, kit):
@@ -944,26 +985,12 @@ def answer(args, kit):
                                'args {sku: similar의 SKU}로 다시 조회한 뒤 답하고, 확인 전에는 품절이라고 하지 마세요')
             else:
                 out['note'] = '이 이름·SKU와 맞는 재고가 없습니다. 다른 이름으로 들여놨을 수 있으니 args {}로 전체 재고를 확인하세요'
-        for cut in FULL_CUTS:                           # review r1 I1: the notes give way before any unit does
-            if len(json.dumps(out, ensure_ascii=False)) <= LIMIT:
-                break
-            if cut is None:
-                for k in ('full_names', 'note_full_name') if 'full_names' in out else ('note_condition',):
-                    out.pop(k, None)
-            elif 'full_names' in out:
-                out['full_names'] = {k: v[:cut] for k, v in out['full_names'].items()}
+        fit_full(out)                                   # review r1 I1: the new fields give way before any unit does
         while len(json.dumps(out, ensure_ascii=False)) > LIMIT and out['items']:
             out['items'].pop()
             out['more'] = len(mine) - len(out['items'])
             if 'note_forum' in out and not any('forum' in it for it in out['items']):
                 out.pop('note_forum')                   # the marked unit was cut: no note for it (review r1 M1)
-            if 'full_names' in out:                     # a cut item's SKU drops its full name too
-                left = {it['sku'] for it in out['items']}
-                out['full_names'] = {k: v for k, v in out['full_names'].items() if k in left}
-                if not out['full_names']:
-                    out.pop('full_names'), out.pop('note_full_name')
-            if not out['items']:
-                out.pop('note_condition', None)
         return out
     out, clear = {}, clear_lines(units, now, _quotes_path(kit))
     names_shown = shop_names(units)                     # what is on sale (r3 I5)

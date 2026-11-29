@@ -230,12 +230,21 @@ def test(run, kit):
     assert len(json.dumps(cut, ensure_ascii=False)) <= 4800 and cut['more'] > 0, len(json.dumps(cut, ensure_ascii=False))
     assert set(cut.get('full_names', {})) <= {i['sku'] for i in cut['items']}, (cut.get('full_names'), cut['items'])
     assert all(len(v) <= 90 for v in cut.get('full_names', {}).values())
-    # review r1 I1: the new fields never cost a unit: 20 SKUs with catalog-length names list as many units as before
+    # review r1 I1 / r2 I1: the new fields never cost a unit; names give way from the last-listed SKU, and say so
     for skus, per in ((1, 20), (10, 2), (20, 1)):
         full = {'units': [{'unit': 'f%02d%d' % (i, j), 'sku': 'G%08x' % (0x100 + i), 'grade': 'B', 'cost': 2000,
-                           'expires_at': now + (10 + j) * 3600, 'name': sato.replace('300g', '%dg' % (300 + i))}
+                           'expires_at': now + (10 + j) * 3600, 'name': sato.replace('300g', '%dg' % (300 + i)) + ' 대용량 가정용 묶음'}
                           for i in range(skus) for j in range(per)]}
         got = run({'sku': '두부', '_inventory': full, '_now': now}, kit)
         assert len(json.dumps(got, ensure_ascii=False)) <= 4800 and len(got['items']) == 20 and got['more'] == 0, (skus, len(got['items']))
-        assert 'full_names' not in got or set(got['full_names']) == {i['sku'] for i in got['items']}, got.get('full_names')
+        assert 'note_condition' in got and got['full_names'], (skus, list(got))
+        assert all(len(v) <= (50 if 'note_full_cut' in got else 90) and not v.endswith('상온보') for v in got['full_names'].values()), got['full_names']
+        listed = list(dict.fromkeys(i['sku'] for i in got['items']))
+        assert list(got['full_names']) == listed[:len(got['full_names'])], (got['full_names'], listed)   # the first ones kept
+        assert '상온보관 멸균두부' in got['full_names'][listed[0]], got['full_names']
+        assert ('note_full_cut' in got) == (skus > 1) and '다시 조회' in got.get('note_full_cut', '다시 조회'), (skus, list(got))
+        assert (len(got['full_names']) < skus) == (skus > 1), (skus, len(got['full_names']))
+    cw = run.__globals__['cut_words']                       # r2 M3: never half a word
+    assert cw(sato, 30) == '정식수입 사토노유키 실큰두부 300g 1팩' and cw('짧은 이름', 30) == '짧은 이름' and cw('가' * 40, 30) == '가' * 30
+    assert 'note_full_cut' not in k, k                      # nothing cut: no cut note
     return 'ok'
