@@ -309,6 +309,11 @@ class Ledger(unittest.TestCase):
                          ["intent-sends.jsonl:1", "intent-sends.jsonl:2"])
         self.write_agent(pl.INTENTS_RESOLVED, [{"source": "sends.jsonl:1", "order": "q-9", "note": "checked: not sent"}])
         self.assertEqual([a["id"] for a in pl.alerts(self.d, [], [], rec, now=now)], ["intent-sends.jsonl:2"])
+        (self.d / "logs" / pl.INTENTS_RESOLVED).open("a").write('garbage\n[1]\n{"source": "sends.jsonl:2"}\n')
+        self.assertEqual([a["id"] for a in pl.alerts(self.d, [], [], rec, now=now)], ["intent-sends.jsonl:2"])   # review M1/M3
+        self.write_agent("sends.jsonl", [{"purpose": "supply", "amount": 5000, "nonce": 3, "ts": 1000}])         # no order
+        self.write_agent(pl.INTENTS_RESOLVED, [{"source": "sends.jsonl:1", "note": "no order: closes nothing"}])
+        self.assertEqual([a["id"] for a in pl.alerts(self.d, [], [], rec, now=now)], ["intent-sends.jsonl:1"])
         self.assertEqual(len(pl.agent_sends(self.d)[1]), 2)          # the intents themselves are unchanged
 
 

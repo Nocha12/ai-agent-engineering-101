@@ -831,7 +831,8 @@ def alerts(d, lines, new, rec, now=None, pending=()):
         if e.get("kind") == "broken":
             out.append({"kind": "broken", "id": e["id"], "text": f"a unit we sold broke: order {e['id'][7:]}, "
                         f"{e.get('item')}, {e.get('hours_after_sale')} h after the sale, warranty {e.get('warranty_hours')} h"})
-    closed = {(str(r.get("source")), str(r.get("order"))) for _, r in jsonl(d / "logs" / INTENTS_RESOLVED)}
+    closed = {(str(r["source"]), str(r["order"])) for _, r in jsonl(d / "logs" / INTENTS_RESOLVED)
+              if r.get("source") and r.get("order")}       # both named, or the line closes nothing (review M1)
     for i in agent_sends(d)[1]:
         ts = i.get("ts")
         if (i["source"], str(i["order"])) in closed:
