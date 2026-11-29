@@ -25,6 +25,9 @@ SOLD = 'ops/best_sellers_data.json'   # market-wide sales (ledger), refreshed by
 OWN = 'logs/sales.jsonl'            # our own settled sales (payment_ledger cron): refill = cover - held
 MSGS = 'logs/messages.jsonl'        # the conversations: who a sale went to (sales checkout_order = task or task-N)
 MSGS_TAIL = 8 << 20                 # bytes of messages.jsonl read for that (2.6 MB on 11/30)
+DECS = 'logs/decisions.jsonl'       # our buy_food_lot results: the units we bought, each with its expires_at
+DECS_TAIL = 32 << 20                # bytes of decisions.jsonl read for that (~12.6 MB per 7 days on 11/30; review M5)
+HIST_H = 7 * 24                     # ours_7d: our own buys, sales and expiries of a SKU this recent
 COVER_H = 6                         # refill holds our sales of the next 6 h (24 h sales x 6/24, up), not a whole day: 11/27
                                     # 19:02-19:04 tofu sold 22 / held 11 got qty 4 twice in one window (8 bought); supply windows
                                     # open about every 20 min and C units expire in hours (7 C tofu at 0.7 h, floor < cost)
@@ -172,6 +175,83 @@ def own_sold(path=OWN, now=None, hours=LOOKBACK_H):
 
 
 _own_sold_real = own_sold
+
+
+def _tail(path, limit):
+    with open(path, 'rb') as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - limit))
+        data = f.read().decode('utf-8', 'replace')
+    return data.splitlines()[1 if size > limit else 0:]   # a cut first line is not read
+
+
+def ours(now=None, hours=HIST_H, decs=DECS, sales=OWN):
+    """{sku: {'bought', 'sold', 'expired'}}: our own history of a SKU in the last `hours`, shown beside it as information.
+    check-0310 (11/30): chicken 14 bought -> 6 sold, 8 expired, then 2 bought again for 27,581 on asks alone; the tool
+    showed market_sold and we_hold but not this. bought: units of our ok buy_food_lot results; sold: our sales of the
+    SKU; expired: units bought then whose expires_at passed with no sale of that unit. It limits, blocks or leaves out
+    nothing (대표님 11/26: no new buy guard). {} when a log is missing."""
+    now = _clock() if now is None else now
+    since = now - hours * 3600
+    bought = {}
+    try:
+        lines = _tail(decs, DECS_TAIL)
+    except OSError:
+        return {}
+    for line in lines:
+        if '"buy_food_lot"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(r, dict) or r.get('tool') != 'buy_food_lot' or r.get('ok') is not True:
+            continue
+        ts = r.get('ts')
+        if type(ts) not in (int, float) or not math.isfinite(ts) or not since <= ts <= now + 60:
+            continue
+        res = r.get('result')
+        inner = res.get('result') if isinstance(res, dict) and res.get('ok') is True else None
+        for u in (inner.get('units') or []) if isinstance(inner, dict) and isinstance(inner.get('units'), list) else []:
+            if isinstance(u, dict) and isinstance(u.get('unit'), str) and isinstance(u.get('sku'), str) and u['sku']:
+                exp = u.get('expires_at')
+                bought[u['unit']] = (u['sku'], exp if type(exp) in (int, float) and math.isfinite(exp) else None)
+    sold_units, sold, seen = set(), {}, set()
+    try:
+        lines = _tail(sales, DECS_TAIL)
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(r, dict) or not isinstance(r.get('sku'), str) or not r['sku']:
+            continue
+        unit = r.get('unit') if isinstance(r.get('unit'), str) else None
+        if unit:
+            sold_units.add(unit)
+        ts, key = r.get('ts'), unit or r.get('order')
+        if type(ts) not in (int, float) or not math.isfinite(ts) or not since <= ts <= now + 60:
+            continue
+        if key:
+            if key in seen:
+                continue
+            seen.add(key)
+        sold[r['sku']] = sold.get(r['sku'], 0) + 1
+    out = {}
+    for unit, (sku, exp) in bought.items():
+        h = out.setdefault(sku, {'bought': 0, 'sold': 0, 'expired': 0})
+        h['bought'] += 1
+        if exp is not None and exp <= now and unit not in sold_units:
+            h['expired'] += 1
+    for sku, n in sold.items():
+        out.setdefault(sku, {'bought': 0, 'sold': 0, 'expired': 0})['sold'] = n
+    return out
+
+
+_ours_real = ours
 
 _SAYS = re.compile(r'"from": "an agent that says it is \'([^\'"]{1,60})\'')
 _TASK = re.compile(r'"task": "([0-9A-Za-z][0-9A-Za-z_.:-]{0,79})"')
@@ -810,7 +890,7 @@ def run(args, kit):
                       'cover': cover(n), 'qty': max(0, min(4, cover(n) - held.get(k, 0))), **({'asked': True} if k in in_asked else {})}
                      for k, n in mine.items() if n > 0 and k in names),
                     key=lambda x: (-x['qty'], -x['sold_24h']))[:REFILL_MAX]
-    return fit({'balance': inv.get('balance'), 'restock': inv.get('restock'), 'surge_skus': sorted(surge),
+    res = fit({'balance': inv.get('balance'), 'restock': inv.get('restock'), 'surge_skus': sorted(surge),
             'inventory_ok': isinstance(inv.get('units'), list),
             'note': ('customer_asked_out_of_stock: 최근 %dh 손님이 찾았는데 재고 0이었던 식품. 공급 창이 열리면 항목마다 '
                      'buy_options 1~3번째에서 손님이 쓴 것과 같은 식품·규격(포장이 달라도 같은 식품, 쇼콜라≠콜라, 일반 두부≠멸균 실큰두부, 닭고기≠죽 묶음)을 골라 buy_food_lot {sku, qty}로 먼저 산다(셋 다 다르면 건너뜀). '
@@ -825,6 +905,45 @@ def run(args, kit):
             'customer_asked_out_of_stock': asked,
             'refill': refill,
             'candidates': out[:80], 'food_skus': n_food})
+    try:
+        with_history(res, ours(now=_clock()))
+    except Exception:                                   # information only: a bad log shows none
+        pass
+    return res
+
+
+OURS_IS = '[매입,판매,만료] 우리 가게 7일 개수. 정보일 뿐 매입 규칙 아님'
+
+
+def with_history(res, hist, limit=FIT):
+    """ours_7d [bought, sold, expired] beside a SKU, only in the room fit() left: review c1130b r1 C1 (315 of 315 live
+    answers were at the limit; tags first would have pushed 1-2 asks out of 310). Nothing already kept is cut for it:
+    the asks' first options first, then refill, then the other options, each only while the answer stays within limit."""
+    if not isinstance(hist, dict) or not hist:
+        return res
+    size = lambda: len(json.dumps(res, ensure_ascii=False, default=str))
+    asked = res.get('customer_asked_out_of_stock')
+    asked = [e for e in asked if isinstance(e, dict)] if isinstance(asked, list) else []
+    refill = [x for x in res.get('refill') or [] if isinstance(x, dict)]
+    opts = lambda e: [o for o in (e.get('buy_options') or []) if isinstance(o, dict)]
+    order = [opts(e)[0] for e in asked if opts(e)] + refill + [o for e in asked for o in opts(e)[1:]]
+    tagged = False
+    for o in order:
+        h = hist.get(o.get('sku'))
+        if not isinstance(h, dict) or 'ours_7d' in o:
+            continue
+        if not tagged:
+            res['ours_7d_is'] = OURS_IS
+            if size() > limit:
+                del res['ours_7d_is']
+                return res
+            tagged = True
+        o['ours_7d'] = [h.get('bought', 0), h.get('sold', 0), h.get('expired', 0)]
+        if size() > limit:
+            del o['ours_7d']
+    if tagged and not any('ours_7d' in o for o in order):
+        del res['ours_7d_is']
+    return res
 
 
 def fit(res, limit=FIT):

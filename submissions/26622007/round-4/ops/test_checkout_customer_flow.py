@@ -140,6 +140,16 @@ def complete(self, messages, max_tokens=4000, timeout=180):
         else:
             step = ('sleep', {'seconds': 600})
         return json.dumps({'thought': step[0], 'action': step[0], 'args': step[1]})
+    elif '발급후잠' in text:                                  # 11/30 181fcab7-2: issues, then sleeps without the reply
+        said = ' '.join(m['content'] for m in messages if m['role'] == 'assistant')
+        last = messages[-1]['content'] if done else ''
+        if '"private_checkout"' not in said:
+            step = ('private_checkout', {'op': 'create', 'unit': 'u-c654df1133b3', 'reply_to': mid})
+        elif 'not slept' in last and '늘잠' not in text:
+            step = ('reply', {'to': mid, 'text': '배추김치 2kg B 결제서예요.', 'state': 'input_required'})
+        else:
+            step = ('sleep', {'seconds': 30})
+        return json.dumps({'thought': step[0], 'action': step[0], 'args': step[1]})
     elif '결제서' in text:
         unit = (re.findall(r'u-[0-9a-f]{12}', text) or ['u-c654df1133b3'])[0]
         plan = [('private_checkout', {'op': 'create', 'unit': unit, 'reply_to': mid}),
@@ -494,6 +504,47 @@ class CustomerFlow(unittest.TestCase):
         self.assertEqual(out['data'], [{'checkouts': [], 'cancelled': []}])
         self.assertNotRegex(out['agent_says'], r'eyJ')
         self.assertEqual(r, 'nothing to pay')
+
+    # 11/30 01:44 181fcab7-2: the run issued B 3,016, then slept ("결제서 발급 요청에는 응답을 보냈습니다") with no reply;
+    # the message was gone from the queue and the customer got the kit's busy answer 80 s later. A sleep while this
+    # run's own message has an issued checkout and no reply is not slept once; the model replies (it sends, not us).
+    def sleep_backs(self):
+        p = ROOT / 'logs' / 'missed-messages.jsonl'
+        rows = [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+        return [r for r in rows if r.get('kind') == 'issued_then_sleep_back']
+
+    def test_sleep_after_issue_without_reply_is_sent_back_once(self):
+        n0, b0, w0 = len(ISSUED), len(self.sleep_backs()), ak.A2A_WAIT
+        ak.A2A_WAIT = 20                                  # the kit's busy answer comes sooner here, nothing else changes
+
+        async def go():
+            async with self.client() as c:
+                cu = Customer(c)
+                return cu, await cu.talk('nocha12', '배추김치 2kg 결제서 주세요 발급후잠')
+        try:
+            cu, out = run(go())
+        finally:
+            ak.A2A_WAIT = w0
+        self.assertEqual(len(ISSUED), n0 + 1)                             # one checkout, never a second
+        self.assertEqual([d.get('checkout_jwt') for d in out.get('data', [])], [ISSUED[-1]])
+        self.assertIn('배추김치 2kg B 결제서예요.', out['agent_says'])
+        self.assertEqual(len(self.sleep_backs()), b0 + 1)
+        self.assertEqual(cu.buy({'agent': 'nocha12'}), 'paid')
+
+    def test_sleep_after_issue_is_sent_back_only_once(self):
+        n0, b0, w0 = len(ISSUED), len(self.sleep_backs()), ak.A2A_WAIT
+        ak.A2A_WAIT = 20
+
+        async def go():
+            async with self.client() as c:
+                return await Customer(c).talk('nocha12', '배추김치 2kg 결제서 주세요 발급후잠 늘잠')
+        try:
+            out = run(go())
+        finally:
+            ak.A2A_WAIT = w0
+        self.assertEqual(len(ISSUED), n0 + 1)
+        self.assertEqual(len(self.sleep_backs()), b0 + 1)                 # the second sleep is slept: no loop
+        self.assertNotIn('배추김치 2kg B 결제서예요.', out['agent_says'])
 
     def test_get_task_is_not_marked(self):
         """Review M5: only SendMessage answers get the marker (no GetTask polls in checkout-sends.jsonl)."""

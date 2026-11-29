@@ -1018,6 +1018,7 @@ def install(ak, logs, checkout=False):
         out = fresh0(self)
         if out and getattr(seen, 'mind', None) is self:
             seen.taken.extend(out)
+            par.events = list(getattr(par, 'events', None) or []) + list(out)   # the run's own messages (sleep back)
             if any(getattr(e, 'kind', None) == 'a2a' for e in out):
                 par.a2a = True                  # a customer came in this run: live stock from the next call on
         return out
@@ -1025,6 +1026,7 @@ def install(ak, logs, checkout=False):
     def run_seen(self, events):
         seen.mind, seen.taken, seen.readded = self, list(events or []), set()   # the run's first prompt is cut too (r5 M2)
         par.stock_at, par.told, par.asked, par.calls = 0, {}, set(), 0
+        par.events, par.slept_back = list(events or []), False
         par.deadline = time.time() + 60 * float((getattr(self, 'agent', None) or {}).get('run_minutes') or 8)   # as the kit's run (r3 M2)
         # every run that serves a customer starts with a live stock lookup
         par.a2a = getattr(par, 'worker', False) or any(getattr(e, 'kind', None) == 'a2a' for e in events or [])
@@ -1093,7 +1095,48 @@ def install(ak, logs, checkout=False):
         par.calls = getattr(par, 'calls', 0) + 1        # model calls in this run (the reply check's last-step rule)
         out = complete0(self, messages, *a, **k)
         seen.taken = []                                 # only once the model got them; a failed call keeps them (r3 M1)
+        try:
+            out = sleep_back(self, messages, out, a, k)
+        except Exception:                               # the model's own move, as before
+            pass
         return out
+
+    # 11/30 01:44 181fcab7-2: the run issued a checkout (B 3,016), then slept ("결제서 발급 요청에는 응답을 보냈습니다")
+    # with no reply. The message had left the queue, so the customer got the kit's busy answer 80 s later and asked
+    # again. A sleep while a message of this run has a checkout issued and no reply yet is not slept, once a run: the
+    # model is told so and moves again (it writes the reply, or cancels). No new limit: nothing is sent or blocked here.
+    SLEEP_BACK = ("Observation: not slept. Message {ids}: you issued checkout {orders} for it in this run and no reply "
+                  "has gone to it yet, so the customer does not have it. Reply to that message now (the checkout goes "
+                  "with your reply), or reply with checkout_cancel if it should not go. Then sleep.")
+
+    def sleep_back(model_, messages, raw, a, k):
+        if getattr(par, 'slept_back', True) or not isinstance(messages, list):
+            return raw
+        move = ak.parse(raw)
+        if not isinstance(move, dict) or str(move.get('action')) != 'sleep':
+            return raw
+        evs = []
+        for e in getattr(par, 'events', None) or ():
+            if (getattr(e, 'kind', None) == 'a2a' and getattr(e, 'checkout_issued', ()) and not e.done.is_set()
+                    and all(e is not x for x in evs)):
+                evs.append(e)
+        if not evs:
+            return raw
+        par.slept_back = True                           # once a run: a second sleep is slept
+        orders = [str(getattr(c, 'order', '')) for e in evs for c in e.checkout_issued]
+        write('missed-messages.jsonl', {'kind': 'issued_then_sleep_back', 'ids': [e.id for e in evs],
+                                        'tasks': [e.task for e in evs], 'orders': orders})
+        n = len(messages)
+        messages += [{'role': 'assistant', 'content': raw},
+                     {'role': 'user', 'content': SLEEP_BACK.format(ids=', '.join(str(e.id) for e in evs),
+                                                                   orders=', '.join(orders))}]
+        try:
+            again = complete0(model_, messages, *a, **k)
+            par.calls = getattr(par, 'calls', 0) + 1    # a model call of this run too (review c1130b r1 M1)
+            return again
+        except Exception:                               # no second answer: the sleep goes, the run as before
+            del messages[n:]
+            return raw
 
     if patch_seen:
         ak.Mind.fresh, ak.Mind.run_once, model.complete = fresh_rec, run_seen, complete_rec

@@ -30,6 +30,8 @@ def test(run, kit):
     g['own_sold'] = lambda path=None, now=None: {}
     saved['served'] = g.get('served', g.get('_served_real'))   # put back after the test: the live tool reads sales
     g['served'] = lambda now=None, **k: {}                # offline: no sale meets an ask unless a test says so
+    saved['ours'] = g.get('ours', g.get('_ours_real'))         # the same for our buy/sale/expiry history
+    g['ours'] = lambda now=None, **k: {}
     try:
         g['fetch'] = lambda base, token: (CAT, {'surge': [{'sku': 'G-ramen2'}]}, INV)
         g['read_lost'] = lambda path=None: LOST
@@ -115,11 +117,15 @@ def test(run, kit):
         _test_match_refuse_pack(g, K, now)
         _test_held(g, K, now)
         _test_plain_tofu(g, K, now)
+        _test_ours(g, K, now)
     finally:
         g.update(saved)
         if saved['served'] is None:
             g.pop('served', None)
+        if saved['ours'] is None:
+            g.pop('ours', None)
     assert g.get('served') is g.get('_served_real'), 'served() not put back'
+    assert g.get('ours') is g.get('_ours_real'), 'ours() not put back'
     return 'ok'
 
 
@@ -916,3 +922,90 @@ def _test_held(g, K, now):
                 _o.remove(x)
     finally:
         g.update(saved3)
+
+
+def _test_ours(g, K, now):
+    """check-0310 (11/30): chicken 14 bought -> 6 sold, 8 expired, then 2 more bought on asks alone. Our own 7-day
+    buys, sales and expiries of a SKU are shown beside it; nothing is limited, blocked or left out by them."""
+    saved = {k: g.get(k) for k in ('fetch', 'read_lost', 'market_sold', 'own_sold', 'ours')}
+    try:
+        CAT = [{'sku': 'G-chick', 'kind': 'food', 'name': '양념치킨 1.1kg', 'category': '식품>육류', 'list_price': 18000, 'shelf_hours': 24},
+               {'sku': 'G-egg-o', 'kind': 'food', 'name': '무항생제 계란 20구', 'category': '식품>계란', 'list_price': 12000, 'shelf_hours': 168}]
+        g['fetch'] = lambda base, tk: (CAT, {'surge': []}, {'balance': 1, 'units': []})
+        g['market_sold'] = lambda path=None: {}
+        g['own_sold'] = lambda path=None, now=None: {'G-egg-o': 2}
+        rows = [{'ts': now - 600 - i, 'customer': 'c%d' % i, 'item': '양념치킨 1.1kg', 'reason': '재고없음', 'grade_stock': '재고 0'}
+                for i in range(2)]
+        g['read_lost'] = lambda path=None: rows
+        g['ours'] = lambda now=None, **k: {}
+        r0 = g['run']({}, K())
+        g['ours'] = lambda now=None, **k: {'G-chick': {'bought': 14, 'sold': 6, 'expired': 8}, 'G-egg-o': {'bought': 0, 'sold': 2, 'expired': 0}}
+        r1 = g['run']({}, K())
+        e0 = [e for e in r0['customer_asked_out_of_stock'] if e['buy_options'][0]['sku'] == 'G-chick']
+        e1 = [e for e in r1['customer_asked_out_of_stock'] if e['buy_options'][0]['sku'] == 'G-chick']
+        assert len(e0) == len(e1) == 1 and e1[0]['buy_options'][0]['ours_7d'] == [14, 6, 8], e1
+        assert 'ours_7d' not in e0[0]['buy_options'][0], e0
+        # information only: the same entry, customers and options as without it (no cap, block or leaving out)
+        strip = lambda e: {k: ([{a: b for a, b in o.items() if a != 'ours_7d'} for o in v] if k == 'buy_options' else v) for k, v in e.items()}
+        assert strip(e1[0]) == e0[0], (e0, e1)
+        assert [x['sku'] for x in r1['refill']] == [x['sku'] for x in r0['refill']] == ['G-egg-o'], r1['refill']
+        assert r1['refill'][0]['ours_7d'] == [0, 2, 0] and r1['refill'][0]['qty'] == r0['refill'][0]['qty'], r1['refill']
+        assert '매입 규칙 아님' in r1['ours_7d_is'] and 'ours_7d_is' not in r0
+        # review c1130b r1 C1: an answer at the size limit keeps every ask it kept without the history
+        FOODS = ('사과', '배', '귤', '포도', '딸기', '수박', '참외', '자두', '복숭아', '키위', '망고', '바나나', '레몬', '체리', '블루베리',
+                 '콩나물', '시금치', '당근', '양배추', '브로콜리')
+        BIG = [{'sku': 'G-r%02d' % i, 'kind': 'food', 'name': '국내산 %s 1kg 선물용 특상품' % w, 'category': '식품>과일',
+                'list_price': 20000 + i, 'shelf_hours': 900} for i, w in enumerate(FOODS)]
+        g['fetch'] = lambda base, tk: (BIG, {'surge': []}, {'balance': 1, 'units': []})
+        g['read_lost'] = lambda path=None: [{'ts': now - 60 - i, 'customer': 'k%d' % i, 'item': '%s 1kg' % w,
+                                             'reason': '재고없음', 'grade_stock': '재고 0'} for i, w in enumerate(FOODS)]
+        g['own_sold'] = lambda path=None, now=None: {'G-r%02d' % i: 3 for i in range(len(FOODS))}
+        g['ours'] = lambda now=None, **k: {}
+        real_fit, real_wh, LIM = g['fit'], g['with_history'], 2600    # 15 asks here: a lower limit puts them at it
+        g['fit'] = lambda res, limit=None: real_fit(res, LIM)
+        g['with_history'] = lambda res, hist, limit=None: real_wh(res, hist, LIM)
+        try:
+            b0 = g['run']({}, K())
+            g['ours'] = lambda now=None, **k: {'G-r%02d' % i: {'bought': 120, 'sold': 100, 'expired': 15} for i in range(len(FOODS))}
+            b1 = g['run']({}, K())
+        finally:
+            g['fit'], g['with_history'] = real_fit, real_wh
+        size = lambda r: len(g['json'].dumps(r, ensure_ascii=False, default=str))
+        assert b0.get('more_asked') and size(b0) > LIM - 300, (size(b0), b0.get('more_asked'), len(b0['customer_asked_out_of_stock']), len(b0['refill']), b0.get('more_candidates'), len(g['json'].dumps(b0['customer_asked_out_of_stock'], ensure_ascii=False)))   # really at the limit
+        assert size(b1) <= LIM and any('ours_7d' in o for e in b1['customer_asked_out_of_stock'] for o in e['buy_options']), size(b1)
+        assert [strip(e) for e in b1['customer_asked_out_of_stock']] == b0['customer_asked_out_of_stock']
+        assert b1.get('more_asked') == b0.get('more_asked') and b1.get('more_candidates') == b0.get('more_candidates')
+        strip_r = lambda x: {a: b for a, b in x.items() if a != 'ours_7d'}
+        assert [strip_r(x) for x in b1['refill']] == b0['refill']
+        # a broken history never hides the asks
+        def boom(now=None, **k):
+            raise ValueError('bad')
+        g['ours'] = boom
+        assert g['run']({}, K())['customer_asked_out_of_stock'], 'asks hidden by a bad history'
+        # ours() itself: ok buys in the window by unit, a sale of the unit, an expiry with no sale
+        import json as _j, os as _o, tempfile as _t
+        def buy(ts, units, ok=True):
+            return {'tool': 'buy_food_lot', 'ok': ok, 'ts': ts, 'args': {},
+                    'result': {'ok': True, 'result': {'units': [{'unit': u, 'sku': s_, 'expires_at': x} for u, s_, x in units]}}}
+        decs = [buy(now - 3600, [('u1', 'G-chick', now - 60), ('u2', 'G-chick', now - 60), ('u3', 'G-chick', now + 3600)]),
+                buy(now - 3000, [('u4', 'G-chick', now - 60)], ok=False),              # a failed buy bought nothing
+                buy(now - 8 * 24 * 3600, [('u5', 'G-chick', now - 7 * 24 * 3600)]),    # older than 7 days
+                {'tool': 'check_item_inventory', 'ok': True, 'ts': now - 100, 'result': {}}]
+        sales = [{'ts': now - 1800, 'sku': 'G-chick', 'unit': 'u1'}, {'ts': now - 1700, 'sku': 'G-chick', 'unit': 'u1'},
+                 {'ts': now - 1600, 'sku': 'G-egg-o', 'unit': 'u9'}, {'ts': now - 9 * 24 * 3600, 'sku': 'G-egg-o', 'unit': 'u8'}]
+        paths = []
+        for rws in (decs, sales):
+            fd, tmp = _t.mkstemp(suffix='.jsonl')
+            with _o.fdopen(fd, 'w') as fh:
+                fh.write('\n'.join(_j.dumps(x, ensure_ascii=False) for x in rws) + '\nnot json "buy_food_lot"\n')
+            paths.append(tmp)
+        try:
+            got = g['_ours_real'](now=now, decs=paths[0], sales=paths[1])
+            assert got == {'G-chick': {'bought': 3, 'sold': 1, 'expired': 1}, 'G-egg-o': {'bought': 0, 'sold': 1, 'expired': 0}}, got
+            assert g['_ours_real'](now=now, decs=paths[0] + '.none', sales=paths[1]) == {}
+            assert g['_ours_real'](now=now, decs=paths[0], sales=paths[1] + '.none')['G-chick'] == {'bought': 3, 'sold': 0, 'expired': 2}
+        finally:
+            for x in paths:
+                _o.remove(x)
+    finally:
+        g.update(saved)
