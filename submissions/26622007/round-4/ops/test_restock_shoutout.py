@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / 'restock_shoutout'
+PC = Path(__file__).resolve().parent / 'tools_src' / 'private_checkout' / 'logic.py'   # tools/private_checkout as installed
 T0 = 1_800_000_000
 MILK = {'unit': 'u1', 'sku': 'MILK', 'name': '[서울우유] 흰우유 1L 24팩', 'kind': 'food', 'cost': 20000, 'grade': 'A'}
 RICE = {'unit': 'u2', 'sku': 'RICE', 'name': '[안동농협] 백진주쌀 20kg', 'kind': 'food', 'cost': 59634, 'grade': 'B'}
@@ -24,6 +25,7 @@ class Kit:
 def load():
     ns = {'__name__': 'logic'}
     exec(compile((TOOL / 'logic.py').read_text(encoding='utf-8'), 'logic.py', 'exec'), ns)
+    ns['PC_LOGIC'] = str(PC)                            # run from a temp dir: the checkout tool by its full path
     return ns
 
 
@@ -33,6 +35,8 @@ class Market:
     def __init__(self, ns):
         self.inv, self.posts, self.sent = {'units': []}, [], []
         ns['inventory'] = lambda kit, args: self.inv
+        self.cat = []                                   # the catalog a want reads (11/29 SKU waits); none: kept by name
+        ns['catalog'] = lambda kit, args: self.cat
         ns['forum'] = lambda kit, args: self.posts
         ns['post'] = self.post
 
@@ -53,6 +57,7 @@ class Live(unittest.TestCase):
         self.kit = Kit(False)
         self.clock = [T0]
         self.ns['time'] = type('T', (), {'time': staticmethod(lambda: self.clock[0])})
+        self.ns['_checkout']()['time'] = self.ns['time']   # the checkout's clock too (unit_now)
         self.m.now = T0
 
     def tearDown(self):
@@ -342,6 +347,178 @@ class Live(unittest.TestCase):
         self.assertEqual(r['picked'], [{'customer': '진주댁', 'why': 'waited'}], r)
         self.assertIn('콩나물', self.call(op='notice', customer='진주댁')['notice'])
 
+    def test_a_wait_with_catalog_skus_meets_only_those(self):
+        egg = {'sku': 'G02595b69', 'name': 'Fresh 한끼해줘 1+등급란 40구 특란', 'kind': 'food'}
+        potato = {'sku': 'G5a5a5a5a', 'name': '[크기실패없는] 26년 햇 감자 5kg(대/계란크기)', 'kind': 'food'}
+        self.m.cat = [egg, potato]
+        self.assertEqual(self.call(op='want', customer='진주댁', sku='달걀', name='달걀')['restock_skus'], 1)
+        self.m.inv = {'units': [dict(MILK, unit='u8', cost=2000, grade='B', **potato)], 'restock': {'open': True, 'opens_at': T0}}
+        self.assertEqual(self.call(op='restocked', sku=potato['sku'], price=9000)['picked'], [])
+        self.m.inv = {'units': [dict(MILK, unit='u9', cost=2000, grade='B', **egg)], 'restock': {'open': True, 'opens_at': T0 + 10}}
+        self.at(T0 + 3600)
+        self.assertEqual(self.call(op='restocked', sku=egg['sku'], price=9000)['picked'], [{'customer': '진주댁', 'why': 'waited'}])
+
+    def test_an_unreadable_catalog_keeps_the_wait_by_name(self):
+        def bad(kit, args):
+            raise RuntimeError('catalog unreadable (0)')
+        self.ns['catalog'] = bad
+        r = self.call(op='want', customer='진주댁', sku='콩나물', name='콩나물')
+        self.assertTrue(r['ok'], r); self.assertEqual(r['restock_skus'], 0)
+        self.m.inv = {'units': [dict(MILK, unit='u7', sku='G1234abcd', name='국산 무농약 콩나물 500g', cost=2000, grade='B')], 'restock': {'open': True, 'opens_at': T0}}
+        self.assertEqual(self.call(op='restocked', sku='G1234abcd', price=3500)['picked'], [{'customer': '진주댁', 'why': 'waited'}])
+
+    def test_a_waiting_list_entry_meets_only_its_skus(self):
+        # review r5 I1: want 계란 + contact, then 감자 5kg(대/계란크기) came back: picked as 'waitlist' and named in the post
+        egg = {'sku': 'G02595b69', 'name': 'Fresh 한끼해줘 1+등급란 40구 특란', 'kind': 'food'}
+        bad = [{'sku': 'G5a5a5a5a', 'name': '[크기실패없는] 26년 햇 감자 5kg(대/계란크기)', 'kind': 'food'},
+               {'sku': 'G6b6b6b6b', 'name': '[아워홈] 볶음밥 10팩 골라담기(새우/불고기/김치/치킨/햄/불닭/계란)', 'kind': 'food'},
+               {'sku': 'G7c7c7c7c', 'name': '비비고 4종 반찬(동그랑땡+해물완자+떡갈비+계란고기완자)', 'kind': 'food'}]
+        self.m.cat = [egg] + bad
+        self.m.inv = {'units': [], 'restock': {'open': False}}
+        self.call(op='want', customer='진주댁', sku='계란', name='계란')
+        self.assertTrue(self.call(op='contact', customer='진주댁', sku='계란', contact='@계란사랑-1a2b')['saved'])
+        self.assertTrue(self.call(op='contact', customer='박씨', sku='계란', contact='@박씨네-2c3d')['saved'])   # no want before
+        wl = json.load(open('waitlist.json', encoding='utf-8'))
+        self.assertTrue(all(e.get('skus') == ['G02595b69'] for e in wl['entries']), wl['entries'])
+        for k, x in enumerate(bad):
+            self.at(T0 + 3600 * (k + 1))
+            self.m.inv = {'units': [dict(MILK, unit=f'b{k}', sku=x['sku'], name=x['name'], cost=2000, grade='B')],
+                          'restock': {'open': True, 'opens_at': T0 + 3600 * (k + 1)}}
+            r = self.call(op='restocked', sku=x['sku'], price=9000)
+            self.assertEqual(r['picked'], [], (x['name'], r))
+            a = self.call(op='announce')
+            self.assertTrue(a['ok'], a); self.assertNotIn('대기 손님', a['text'], a)   # nobody named for it
+        self.at(T0 + 5 * 3600)
+        self.m.inv = {'units': [dict(MILK, unit='e1', sku=egg['sku'], name=egg['name'], cost=2000, grade='B')],
+                      'restock': {'open': True, 'opens_at': T0 + 5 * 3600}}
+        r = self.call(op='restocked', sku=egg['sku'], price=9000)
+        self.assertEqual(sorted(p['customer'] for p in r['picked']), ['박씨', '진주댁'], r)
+        self.assertEqual({p['why'] for p in r['picked']}, {'waitlist'}, r)
+        self.assertEqual(self.call(op='announce')['text'].count('@(대기 손님)님'), 2)   # both contacts named (masked here)
+
+    def test_a_waiting_list_entry_without_skus_is_as_production(self):
+        def gone(kit, args):
+            raise RuntimeError('catalog unreadable (0)')
+        self.ns['catalog'] = gone
+        self.m.inv = {'units': [], 'restock': {'open': False}}
+        self.assertTrue(self.call(op='contact', customer='진주댁', sku='계란', contact='@계란사랑-1a2b')['saved'])
+        self.assertNotIn('skus', json.load(open('waitlist.json', encoding='utf-8'))['entries'][0])
+        self.m.inv = {'units': [dict(MILK, unit='b1', sku='G5a5a5a5a', name='[크기실패없는] 26년 햇 감자 5kg(대/계란크기)', cost=2000,
+                                     grade='B')], 'restock': {'open': True, 'opens_at': T0}}
+        self.assertEqual(self.call(op='restocked', sku='G5a5a5a5a', price=9000)['picked'], [{'customer': '진주댁', 'why': 'waitlist'}])
+
+    def test_asking_again_renews_or_drops_the_skus(self):
+        # review r5 M4: a second want reads the catalog again; a failed read keeps the wait by name, as production
+        egg = {'sku': 'G02595b69', 'name': 'Fresh 한끼해줘 1+등급란 40구 특란', 'kind': 'food'}
+        self.m.cat = [egg]
+        self.call(op='want', customer='진주댁', sku='달걀', name='달걀')
+        st = json.load(open('shoutout.json', encoding='utf-8'))
+        self.assertEqual(st['customers']['진주댁']['wants']['달걀']['skus'], ['G02595b69'])
+        egg2 = {'sku': 'G0e96fe9e', 'name': '유정란 40구(대-특란) [무항생제인증]난각번호 1번', 'kind': 'food'}
+        self.m.cat = [egg, egg2]
+        self.call(op='want', customer='진주댁', sku='달걀', name='달걀')
+        st = json.load(open('shoutout.json', encoding='utf-8'))
+        self.assertEqual(sorted(st['customers']['진주댁']['wants']['달걀']['skus']), ['G02595b69', 'G0e96fe9e'])
+        def gone(kit, args):
+            raise RuntimeError('catalog unreadable (0)')
+        self.ns['catalog'] = gone
+        self.call(op='want', customer='진주댁', sku='달걀', name='달걀')
+        st = json.load(open('shoutout.json', encoding='utf-8'))
+        self.assertNotIn('skus', st['customers']['진주댁']['wants']['달걀'])
+
+    def create(self, unit, price):
+        """private_checkout create (the real tool, test mode) for this unit at this price, on the current inventory."""
+        pc = self.ns['_checkout']()
+        shop = '0x' + '1' * 40
+        kit = type('K', (), {'testing': True, 'name': 'nocha12', 'shop_url': 'http://t', 'address': lambda self, r: shop,
+                             'sign_jwt': lambda self, payload, r: 'h.' + json.dumps(payload, sort_keys=True) + '.s'})()
+        if os.path.exists('logs/quotes.json'):
+            Path('logs/quotes.test.json').write_text(Path('logs/quotes.json').read_text(encoding='utf-8'), encoding='utf-8')
+        if os.path.exists('logs/checkouts.test.jsonl'):
+            os.remove('logs/checkouts.test.jsonl')      # each check on its own: no hold from the last one
+        u = next(x for x in self.m.inv['units'] if x['unit'] == unit)
+        return pc['run']({'op': 'create', 'unit': unit, 'price': price, 'task': 't', 'warranty_hours': 0, 'claim': u['grade'],
+                          'order': f'o-{unit}-{price}', '_inventory': dict(self.m.inv, wallet=shop), '_registered': shop}, kit)
+
+    def assert_notice_prices_sign(self, sku, notice):
+        """Every price the notice gives is one private_checkout issues: each unit at its price, and the notice's range
+        per grade is exactly those prices."""
+        up = self.ns['unit_prices'](self.kit, self.m.inv, sku, self.clock[0])
+        self.assertTrue(up)
+        for unit, (g, v) in up.items():
+            r = self.create(unit, v)
+            self.assertTrue(r.get('ok'), (unit, v, r))
+        self.assertIn(self.ns['checkout_price_text'](up), notice)
+        return up
+
+    def test_notice_price_is_the_checkout_price_now(self):
+        # 7261af6a 11/29 18:53: the notice said 'C 3,429' (the restock's price, kept), the checkout signed C 1,480 for
+        # the same unit (clearance, 6 h left); the notice reads the price now with private_checkout's own functions
+        tofu = {'unit': 't1', 'sku': 'G5c96ee78', 'name': '정식수입 사토노유키 실큰두부 300g 1팩', 'kind': 'food', 'cost': 1000,
+                'grade': 'C', 'category': '식품>김치/반찬/즉석요리>즉석조리식품', 'expires_at': T0 + 6 * 3600, 'list_price': 3900}
+        units = [tofu, dict(tofu, unit='t2', expires_at=T0 + 7 * 3600), dict(tofu, unit='t3', grade='B', cost=2000, expires_at=T0 + 300 * 3600)]
+        self.call(op='want', customer='진주댁', sku='G5c96ee78', name='실큰두부')
+        self.m.inv = {'units': units, 'restock': {'open': True, 'opens_at': T0}}
+        self.assertTrue(self.call(op='restocked', sku='G5c96ee78', prices={'B': 3500, 'C': 3429})['ok'])
+        n = self.call(op='notice', customer='진주댁')['notice']
+        up = self.assert_notice_prices_sign('G5c96ee78', n)
+        self.assertTrue(all(v < 3429 for g, v in up.values() if g == 'C'), up)   # on clearance, as the checkout signs it
+        self.assertNotIn('C 3,429', n)
+        self.assertFalse(self.create('t1', 1000).get('ok'))                  # and under the floor it is refused
+
+    def test_a_cashout_quote_is_shown_at_the_floor_the_checkout_takes(self):
+        # review r6 C1: a cash-out quote C 600 (floor 500) and a fresh C unit (cost 1000, 600 h left): the notice said
+        # C 600, create refuses it (floor 1,430); the notice now says what create takes
+        fresh = {'unit': 'c1', 'sku': 'G0c0c0c0c', 'name': '국산콩 두부 300g', 'kind': 'food', 'cost': 1000, 'grade': 'C',
+                 'expires_at': T0 + 600 * 3600}
+        self.call(op='want', customer='진주댁', sku='G0c0c0c0c', name='두부')
+        self.m.inv = {'units': [fresh], 'restock': {'open': True, 'opens_at': T0}}
+        self.assertTrue(self.call(op='restocked', sku='G0c0c0c0c', price=1500)['ok'])
+        Path('logs/quotes.json').write_text(json.dumps({'G0c0c0c0c|C': {'price': 600, 'ts': T0, 'by': 'cashout', 'floor': 500}}),
+                                            encoding='utf-8')
+        self.assertFalse(self.create('c1', 600).get('ok'))                   # the reproduction: 600 is refused
+        n = self.call(op='notice', customer='진주댁')['notice']
+        self.assertIn('C 1,430크레딧', n)                                       # ceil((1000 + 205 + 210) / 0.99)
+        self.assertNotIn('C 600', n)
+        self.assert_notice_prices_sign('G0c0c0c0c', n)
+
+    def test_a_grade_without_a_price_now_is_left_out(self):
+        # r6 M1: grades whose price can be read are shown, the others left out
+        a = dict(MILK, unit='m1', grade='A', cost=20000)
+        b = dict(MILK, unit='m2', grade='B', cost=18000)
+        self.call(op='want', customer='진주댁', sku='MILK')
+        self.m.inv = {'units': [a, b], 'restock': {'open': True, 'opens_at': T0}}
+        self.assertTrue(self.call(op='restocked', sku='MILK', prices={'A': 26000, 'B': 24000})['ok'])
+        q = json.load(open('logs/quotes.json', encoding='utf-8'))
+        q.pop('MILK|A')                                  # A's shown price is gone (24 h): A has no price now
+        Path('logs/quotes.json').write_text(json.dumps(q), encoding='utf-8')
+        n = self.call(op='notice', customer='진주댁')['notice']
+        self.assertIn('A·B등급, B 24,000크레딧', n); self.assertNotIn('26,000', n)
+        self.assert_notice_prices_sign('MILK', n)
+
+    def test_notice_without_a_price_now_gives_none(self):
+        if True:                                        # the checkout tool itself unreadable: no price either
+            self.ns['PC_LOGIC'] = 'tools/none/logic.py'
+            self.assertIsNone(self.ns['price_now'](self.kit, {'units': [MILK]}, 'MILK', T0))
+            self.ns['PC_LOGIC'] = str(PC)
+        self.call(op='want', customer='진주댁', sku='MILK')
+        self.m.inv = {'units': [MILK], 'restock': {'open': True, 'opens_at': T0}}
+        self.assertTrue(self.call(op='restocked', sku='MILK', price=26000)['ok'])
+        os.remove('logs/quotes.json')                   # the shown price is gone (24 h, or unreadable): no old price
+        n = self.call(op='notice', customer='진주댁')['notice']
+        self.assertIn('다시 들어왔어요', n); self.assertNotIn('크레딧', n); self.assertNotIn('26,000', n)
+        self.m.inv = {'units': [], 'restock': {'open': False}}
+        self.call(op='want', customer='김씨', sku='MILK')
+        self.at(T0 + 7200)
+        self.m.inv = {'units': [MILK], 'restock': {'open': True, 'opens_at': T0 + 7200}}
+        r = self.call(op='restocked', sku='MILK', price=26000)
+        self.assertEqual(r['picked'], [{'customer': '김씨', 'why': 'waited'}], r)
+        def broken(path):
+            raise OSError('unreadable')
+        self.ns['_checkout']()['quotes_load'] = broken     # the checkout cannot read its prices: no price
+        n = self.call(op='notice', customer='김씨')['notice']
+        self.assertIn('다시 들어왔어요', n); self.assertNotIn('크레딧', n)
+
     def call(self, **args):
         return self.ns['run'](args, self.kit)
 
@@ -356,7 +533,7 @@ class Live(unittest.TestCase):
         k = Kit(True)
         test_ns = {}
         exec(compile((TOOL / 'test.py').read_text(encoding='utf-8'), 'test.py', 'exec'), test_ns)
-        self.assertEqual(test_ns['test'](load()['run'], k), 'ok')         # unpatched: test mode reads args, not the network
+        self.assertEqual(test_ns['test'](load()['run'], k), 'ok')   # (PC_LOGIC: the checkout tool by full path)         # unpatched: test mode reads args, not the network
         self.assertFalse(Path('shoutout.test.json').exists())
 
     def test_bought_needs_settle_record(self):

@@ -275,8 +275,8 @@ class Requote(unittest.TestCase):
         self.assertEqual(plan[EGG]['C'], max(floor['C'], 5258))
         self.assertGreaterEqual(plan[EGG]['C'], floor['C'])
         if 'CASHOUT_MIN' in QB:                          # 24 h left, median 5,258 >= 0.7 x floor 6,845: cash-out
-            self.assertEqual(fm.requote_plan(QB, INV, q, settles(MARKET_SETTLES), NOW)[EGG]['C'],
-                             {'price': 5258, 'floor': 5258})
+            self.assertEqual(fm.requote_plan(QB, INV, q, settles(MARKET_SETTLES), NOW)[EGG]['C'],   # 5,258 x 0.90
+                             {'price': 4730, 'floor': 4730, 'base': 5258})   # (cash_step 12-24 h, c2f5358d 11/27)
         self.assertNotIn(WATER, plan)                    # fixed price
         self.assertEqual(plan[TEA]['B'], max(QB['stock'](INV, TEA, NOW)['floors']['B'], 2813))
         self.assertNotIn(RICE, plan)                     # no settles: no median, nothing changes
@@ -460,7 +460,7 @@ class Once(unittest.TestCase):
             self.assertEqual(len(m.posts), 1)
             self.assertIn('계란20구 B7,975', m.posts[0])   # 11/27 18:10: its B grade, not the cheaper C
             floor_c = QB['stock'](INV, EGG, NOW)['floors']['C']
-            want_c = 5258 if 'CASHOUT_MIN' in QB else max(floor_c, 5258)   # 24 h left: the cash-out price (11/27)
+            want_c = 4730 if 'CASHOUT_MIN' in QB else max(floor_c, 5258)   # 24 h left: cash-out 5,258 x 0.90 (11/27)
             q = json.loads((Path(d) / 'logs' / 'quotes.json').read_text())
             self.assertEqual(q[f'{EGG}|B']['price'], 7975)
             self.assertEqual(q[f'{WATER}|A']['price'], 4830)       # water untouched
