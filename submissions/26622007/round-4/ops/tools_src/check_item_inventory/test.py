@@ -214,7 +214,7 @@ def test(run, kit):
           + [{'unit': 'y1', 'sku': 'Gd0204ca5', 'grade': 'B', 'cost': 5319, 'name': '[농협] 안동생명콩 국산콩 연두부 300g×5팩'}]}
     k = run({'sku': '두부', '_inventory': tf, '_now': now}, kit)
     assert {i['name'] for i in k['items']} == {'실큰두부300g×1팩', '연두부300g×5팩'}, k['items']   # shown names unchanged
-    assert k['full_names'] == {'G5c96ee78': sato[:90], 'Gd0204ca5': '[농협] 안동생명콩 국산콩 연두부 300g×5팩'}, k['full_names']
+    assert k['full_names'] == {'G5c96ee78': sato, 'Gd0204ca5': '[농협] 안동생명콩 국산콩 연두부 300g×5팩'}, k['full_names']
     assert '상온보관 멸균두부' in k['full_names']['G5c96ee78'] and '확인되지 않았다' in k['note_full_name'], k
     assert '먼저 내지 말고' in k['note_condition'] and '바로 냅니다' in k['note_condition'], k
     assert '권하지 않고' in k['note_condition'] and 'items의 name만' in k['note_full_name'], k     # review r1 I2, M3
@@ -226,25 +226,39 @@ def test(run, kit):
     assert 'full_names' not in w and 'note_condition' not in w, w
     lots = {'units': [{'unit': 'L%02d' % i, 'sku': 'G%08x' % i, 'grade': 'A', 'cost': 1000, 'expires_at': now + 9000,
                        'name': '아주 긴 이름의 국수 %d번 ' % i + '가' * 120} for i in range(25)]}
-    cut = run({'sku': '국수', '_inventory': lots, '_now': now}, kit)                        # cut to fit: names follow items
-    assert len(json.dumps(cut, ensure_ascii=False)) <= 4800 and cut['more'] > 0, len(json.dumps(cut, ensure_ascii=False))
-    assert set(cut.get('full_names', {})) <= {i['sku'] for i in cut['items']}, (cut.get('full_names'), cut['items'])
-    assert all(len(v) <= 90 for v in cut.get('full_names', {}).values())
-    # review r1 I1 / r2 I1: the new fields never cost a unit; names give way from the last-listed SKU, and say so
-    for skus, per in ((1, 20), (10, 2), (20, 1)):
+    cut = run({'sku': '국수', '_inventory': lots, '_now': now}, kit)       # 20 listed, names 120+: SKUs at 50 then fewer
+    assert len(json.dumps(cut, ensure_ascii=False)) <= 4800 and len(cut['items']) == 20 and cut['more'] == 5, len(cut['items'])
+    assert cut['full_names'] and '단정하지 않습니다' in cut['note_full_cut'], list(cut)
+    listed = list(dict.fromkeys(i['sku'] for i in cut['items']))
+    assert list(cut['full_names']) == listed[:len(cut['full_names'])], cut['full_names']     # the first-listed kept
+    # review r1 I1 / r2 I1 / r3: no unit is ever cut for the new fields; the most SKUs at the longest name that fits
+    for skus, per, kept, ln in ((1, 20, 1, 200), (4, 5, 4, 200), (10, 2, 4, 200), (20, 1, 4, 200)):
         full = {'units': [{'unit': 'f%02d%d' % (i, j), 'sku': 'G%08x' % (0x100 + i), 'grade': 'B', 'cost': 2000,
                            'expires_at': now + (10 + j) * 3600, 'name': sato.replace('300g', '%dg' % (300 + i)) + ' 대용량 가정용 묶음'}
                           for i in range(skus) for j in range(per)]}
         got = run({'sku': '두부', '_inventory': full, '_now': now}, kit)
         assert len(json.dumps(got, ensure_ascii=False)) <= 4800 and len(got['items']) == 20 and got['more'] == 0, (skus, len(got['items']))
-        assert 'note_condition' in got and got['full_names'], (skus, list(got))
-        assert all(len(v) <= (50 if 'note_full_cut' in got else 90) and not v.endswith('상온보') for v in got['full_names'].values()), got['full_names']
-        listed = list(dict.fromkeys(i['sku'] for i in got['items']))
-        assert list(got['full_names']) == listed[:len(got['full_names'])], (got['full_names'], listed)   # the first ones kept
-        assert '상온보관 멸균두부' in got['full_names'][listed[0]], got['full_names']
-        assert ('note_full_cut' in got) == (skus > 1) and '다시 조회' in got.get('note_full_cut', '다시 조회'), (skus, list(got))
-        assert (len(got['full_names']) < skus) == (skus > 1), (skus, len(got['full_names']))
-    cw = run.__globals__['cut_words']                       # r2 M3: never half a word
-    assert cw(sato, 30) == '정식수입 사토노유키 실큰두부 300g 1팩 상온보관' and cw(sato, 28) == '정식수입 사토노유키 실큰두부 300g 1팩' and cw('짧은 이름', 30) == '짧은 이름' and cw('가' * 40, 30) == '가' * 30
-    assert 'note_full_cut' not in k, k                      # nothing cut: no cut note
+        assert 'note_condition' in got and len(got['full_names']) == kept, (skus, len(got.get('full_names', {})))
+        assert max(len(v) for v in got['full_names'].values()) <= ln and '상온보관 멸균두부' in list(got['full_names'].values())[0], got['full_names']
+        assert ('note_full_cut' in got) == (kept < skus), (skus, list(got))       # 61-char names: cut only by leaving SKUs out
+    lone = {'units': [{'unit': 'u-' + 'z' * 30 + str(j), 'sku': 'G5c96ee78', 'grade': 'B', 'cost': 2000,
+                       'expires_at': now + (10 + j) * 3600, 'name': sato + ' 대용량 가정용 묶음'} for j in range(20)]}
+    for idl in range(20, 40, 2):                                        # review r3 I1: one SKU near the limit keeps a name
+        lone_n = {'units': [dict(u, unit=u['unit'][:idl]) for u in lone['units']]}
+        got = run({'sku': 'G5c96ee78', '_inventory': lone_n, '_now': now}, kit)
+        assert len(json.dumps(got, ensure_ascii=False)) <= 4800 and len(got['items']) + got['more'] == 20, idl
+        g = run.__globals__
+        if 'full_names' in got:
+            assert '멸균두부' in got['full_names']['G5c96ee78'], (idl, got['full_names'])
+        else:                                                           # left out only when even 50 chars do not fit
+            least = dict(got, full_names={'G5c96ee78': g['cut_words'](sato + ' 대용량 가정용 묶음', 50)},
+                         note_full_name=g['FULL_NOTE'], note_full_cut=g['FULL_CUT_NOTE'])
+            assert len(json.dumps(least, ensure_ascii=False)) > 4800, idl
+    longname = {'units': [{'unit': 'q1', 'sku': 'GQ', 'grade': 'B', 'cost': 2000, 'name': ('긴이름 ' * 60) + '상온보관 멸균두부'}]}
+    q = run({'sku': 'GQ', '_inventory': longname, '_now': now}, kit)    # review r3 I2: a name cut at 200 says so
+    assert len(q['full_names']['GQ']) <= 200 and '단정하지 않습니다' in q['note_full_cut'], q
+    cw = run.__globals__['cut_words']                                   # never half a word, a whole one kept (r3 M1)
+    assert cw(sato, 28) == '정식수입 사토노유키 실큰두부 300g 1팩 상온보관' and cw(sato, 27) == '정식수입 사토노유키 실큰두부 300g 1팩'
+    assert cw('aaa bbb ccc', 7) == 'aaa bbb' and cw('짧은 이름', 30) == '짧은 이름' and cw('가' * 40, 30) == '가' * 30
+    assert 'note_full_cut' not in k, k                                  # nothing cut: no cut note
     return 'ok'
