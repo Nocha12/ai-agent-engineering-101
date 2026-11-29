@@ -535,17 +535,21 @@ def _test_held(g, K, now):
     CH = row('c1', '양념치킨', '양념치킨 있나요')
     r = ask([CH], [])
     chk = [o['sku'] for o in find(r['customer_asked_out_of_stock'], 'Gafd47283')[0]['buy_options']]
-    assert chk == ['Gc15c53f9', 'Gafd47283', 'Gb55ae7dc'], chk
-    for sku in ('Gafd47283', 'Gb55ae7dc'):
+    # v3 (11/28): the chicken itself first; the sauce has 양념치킨 only inside (..) (was first before v3)
+    assert chk == ['Gafd47283', 'Gc15c53f9', 'Gb55ae7dc'], chk
+    for sku in ('Gc15c53f9', 'Gb55ae7dc'):
         r = ask([CH], units((sku, 4, False)))
         e = find(r['customer_asked_out_of_stock'], sku)
         assert len(e) == 1 and e[0]['held_maybe'] == [{'sku': sku, 'pack': e[0]['held_maybe'][0]['pack'], 'we_hold': 4}], (sku, r)
         assert [o['sku'] for o in e[0]['buy_options']] == chk and no_held(r), (sku, r)
-    #    the first option held but another food (sauce; 양념치킨 only inside (..)): listed, held_maybe (review 2 I1)
+    #    the sauce (양념치킨 only inside (..)) held: listed, held_maybe, never held (review 2 I1)
     r = ask([CH], units(('Gc15c53f9', 2, False)))
     e = find(r['customer_asked_out_of_stock'], 'Gc15c53f9')
     assert len(e) == 1 and e[0]['held_maybe'] == [{'sku': 'Gc15c53f9', 'pack': '3개', 'we_hold': 2}], r
     assert [o['sku'] for o in e[0]['buy_options']] == chk and no_held(r), r
+    #    v3: the chicken itself (now first) held: marked held
+    r = ask([CH], units(('Gafd47283', 2, False)))
+    assert held_e(r, 'Gafd47283'), r
     #    the first option held and named as asked: marked held, listed, options kept
     TOFU_ASK = row('t0', '두부', '두부 있나요')
     first_t = find(ask([TOFU_ASK], [])['customer_asked_out_of_stock'], 'G-tofu')[0]['buy_options']
@@ -650,10 +654,10 @@ def _test_held(g, K, now):
     assert nt.count('사지 않') == 1 and '대체품 거부)은 사지 않는다' in nt and '사지 마' not in nt, nt
     #    held_maybe asks keep their rank: a held 2nd option ahead of a stock-0 ask asked less (review 7 M2)
     CH2 = [dict(CH, customer='c%d' % k) for k in range(3)]
-    r = ask(CH2 + [MILK_ASK], units(('Gafd47283', 1, False)))
+    r = ask(CH2 + [MILK_ASK], units(('Gc15c53f9', 1, False)))     # v3: the sauce is the 2nd option now
     order = [x['asked'][0] for x in r['customer_asked_out_of_stock']]
     assert order.index('양념치킨') < order.index(MILK_ASK['item']), order
-    assert find(r['customer_asked_out_of_stock'], 'Gafd47283')[0]['held_maybe'], r
+    assert find(r['customer_asked_out_of_stock'], 'Gc15c53f9')[0]['held_maybe'], r
     # 7b) held asks stay listed: the most asked first, MAX_GROUPS as before, the same entries as with nothing held
     names = ['품목' + chr(0xAC00 + i * 600) + chr(0xAC00 + i * 7) for i in range(40)]
     cat = [f('G-q%d' % i, n + ' 1kg') for i, n in enumerate(names)]
@@ -743,3 +747,99 @@ def _test_held(g, K, now):
     g['own_sold'] = lambda path=None, now=None: {}
     # 8) the result has no separate held list to cut
     assert 'asked_but_held' not in r and 'more_held' not in r, list(r)
+    # 11/28 R4 Top1 (market-domination-astra-1128): an exact-spec ask must not fall out of the matched asks, and its
+    # spec (origin 한돈, 냉장, cut 찌개용, 1kg) is kept. lost_deals 473/486: two 1-customer pork asks were 34th-41st of
+    # the groups, past the 30 matched, so they never reached a buy option; decisions 1330-1364: a 두부 ask got
+    # [대림냉장] 어묵 / 버터 / 돼지고기 first (냉장 in a brand counted like 두부).
+    saved2 = {k: g[k] for k in ('fetch', 'read_lost', 'market_sold', 'own_sold')}
+    try:
+        PCAT = [
+            {'sku': 'G97c3d80d', 'kind': 'food', 'name': '[으뜸한돈] 국내산 한돈 냉장 찌개용 돼지고기 1kg (500g×2팩)', 'category': '식품>정육', 'list_price': 19800, 'shelf_hours': 72},
+            {'sku': 'Gc9eab8ff', 'kind': 'food', 'name': '[으뜸한돈] 국내산 한돈 냉장 찌개용 돼지고기 500g+500g', 'category': '식품>정육', 'list_price': 19500, 'shelf_hours': 72},
+            {'sku': 'G15f42b0d', 'kind': 'food', 'name': '[으뜸한돈] 한돈 냉장 안심살 500g+500g (돼지고기)', 'category': '식품>정육', 'list_price': 18000, 'shelf_hours': 72},
+            {'sku': 'Gfac7a7e0', 'kind': 'food', 'name': '[대림냉장] 조기어묵 1,000g x4개', 'category': '식품>가공', 'list_price': 21000, 'shelf_hours': 240},
+            {'sku': 'G08861854', 'kind': 'food', 'name': '[서울우유] 냉장 버터 450g', 'category': '식품>유제품', 'list_price': 9000, 'shelf_hours': 400},
+            {'sku': 'G-tofu-plain', 'kind': 'food', 'name': '[풀무원] 국산콩 부침두부 300g', 'category': '식품>두부', 'list_price': 2500, 'shelf_hours': 120},
+            {'sku': 'G-hwheel', 'kind': 'food', 'name': '[대림냉장] 휠터치-S70g x30개', 'category': '식품>가공', 'list_price': 15000, 'shelf_hours': 240},
+        ]
+        g['own_sold'] = lambda path=None, now=None: {}
+        g['market_sold'] = lambda path=None: {}
+        g['fetch'] = lambda base, tk: (PCAT, {'surge': []}, {'balance': 1, 'units': []})
+
+        def lrow(cust, item, ago, msg=''):
+            return {'ts': now - ago, 'customer': cust, 'item': item, 'sku': item, 'grade_stock': '재고 0', 'wanted': '1개',
+                    'last_message': msg, 'reason': '재고없음', 'by': 'restock_shoutout'}
+        pork1 = lrow('p1', '국내산 냉장 찌개용 돼지고기 1kg', 3600, '빵, 국내산 냉장 찌개용 돼지고기 1kg, A등급 계란 재고 있나요?')
+        pork2 = lrow('p2', '국내산 한돈 냉장 찌개용 돼지고기 1kg', 1800, '국내산 한돈 냉장 찌개용 돼지고기 1kg 찾습니다. C등급은 안 사고')
+        tofu = lrow('t1', '일반 냉장 찌개용 두부', 1200, '청국장에 넣을 일반 냉장 찌개용 두부 재고 문의')
+        # (a) negative: the 두부 ask gets the tofu first, never 어묵 / 버터 / 돼지고기 ahead of it
+        g['read_lost'] = lambda path=None: [tofu]
+        a = g['run']({}, K())['customer_asked_out_of_stock']
+        assert a and a[0]['buy_options'][0]['sku'] == 'G-tofu-plain', a
+        # (b) the pork ask gets the exact 1kg SKU first, no 어묵/두부/버터 among the options, the spec kept
+        g['read_lost'] = lambda path=None: [pork2]
+        b = g['run']({}, K())['customer_asked_out_of_stock']
+        opts = [o['sku'] for o in b[0]['buy_options']]
+        assert opts[0] == 'G97c3d80d' and not {'Gfac7a7e0', 'G08861854', 'G-tofu-plain'} & set(opts), b
+        sp = b[0].get('spec') or {}
+        assert {'한돈', '냉장', '찌개용'} <= set(sp.get('must', [])) and '1kg' in sp.get('size', []), b[0]
+        miss = {o['sku']: o.get('spec_miss') for o in b[0]['buy_options']}
+        assert not miss["G97c3d80d"] and "찌개용" in (miss.get("G15f42b0d") or ["찌개용"]), miss
+        # the plain ask: 한돈 not required (a word only in the chat is preferred, not required)
+        g['read_lost'] = lambda path=None: [pork1]
+        b1 = g['run']({}, K())['customer_asked_out_of_stock']
+        assert '한돈' not in (b1[0].get('spec') or {}).get('must', []) and b1[0]['buy_options'][0]['sku'] == 'G97c3d80d', b1
+        # a 한돈 ask and a plain one of the same SKU are one entry; 한돈 stays required (the 한돈 SKU fits both)
+        g['read_lost'] = lambda path=None: [pork1, pork2]
+        c = g['run']({}, K())['customer_asked_out_of_stock']
+        pk = [e for e in c if e['buy_options'][0]['sku'] == 'G97c3d80d']
+        assert len(pk) == 1 and pk[0]['customers'] == 2 and '한돈' in pk[0]['spec']['must'], c
+        # (c) the two pork asks behind 40 asks of 2 customers each (older, all matchable): still matched and listed
+        crowd = []
+        for i in range(40):
+            nm = '%s반찬%d' % ('가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허고노도로모보소오조초코토포호구누'[i], i)
+            PCAT.append({'sku': 'G-c%d' % i, 'kind': 'food', 'name': nm + ' 200g', 'category': '식품', 'list_price': 3000, 'shelf_hours': 100})
+            crowd += [lrow('c%da' % i, nm, 5 * 3600), lrow('c%db' % i, nm, 5 * 3600 + 60)]
+        g['read_lost'] = lambda path=None: crowd + [pork1, pork2]
+        d = g['run']({}, K())
+        dl = d['customer_asked_out_of_stock']
+        pk = [e for e in dl if e['buy_options'][0]['sku'] == 'G97c3d80d']
+        assert len(pk) == 1 and pk[0]['customers'] == 2 and pk[0].get('recent_exact') is True, [e['asked'] for e in dl]
+        # the batch is unchanged: the 15 most asked are still listed (unless the answer size cut them, counted)
+        assert len(dl) + d.get("more_asked", 0) >= g["MAX_GROUPS"] and len(dl) <= g["MAX_GROUPS"] + g["FRESH_MAX"], (len(dl), d.get('more_asked'))
+        # an old exact ask (over 3 h) is batch only, as before
+        g['read_lost'] = lambda path=None: crowd + [dict(pork2, ts=now - 4 * 3600)]
+        e4 = g['run']({}, K())['customer_asked_out_of_stock']
+        assert not [e for e in e4 if e['buy_options'][0]['sku'] == 'G97c3d80d'], e4
+        # review I1 (real catalog names): a size / generic last word ('작은', '제품', '단품', '양념') never ranks
+        RCAT = [
+            {'sku': 'G-milk190', 'kind': 'food', 'name': '소화가잘되는우유 오리지널 190ML 24팩', 'category': '식품', 'list_price': 21000},
+            {'sku': 'G-hetban', 'kind': 'food', 'name': '햇반 작은 공기 130g x 24개', 'category': '식품', 'list_price': 25000},
+            {'sku': 'G-drip', 'kind': 'food', 'name': '맥심 드립백 커피 8g x 30개', 'category': '식품', 'list_price': 15000},
+            {'sku': 'G-katsu', 'kind': 'food', 'name': '사보텐 프리미엄 등심돈까스 전제품', 'category': '식품', 'list_price': 18000},
+            {'sku': 'G-tofu300', 'kind': 'food', 'name': '[농협] 안동생명콩 국산콩 연두부 300g×5팩', 'category': '식품', 'list_price': 9900},
+            {'sku': 'G-gwamegi', 'kind': 'food', 'name': '꽁치 과메기 야채세트 단품', 'category': '식품', 'list_price': 20000},
+            {'sku': 'G-chili', 'kind': 'food', 'name': 'HACCP 국내산 고춧가루 500g', 'category': '식품', 'list_price': 16000},
+            {'sku': 'G-ginger', 'kind': 'food', 'name': '비오바이 국산 생강분말 양념', 'category': '식품', 'list_price': 9000},
+            {'sku': 'G-galbi', 'kind': 'food', 'name': '양념 돼지갈비 1kg', 'category': '식품', 'list_price': 19000},
+        ]
+        for item, want in (('소화가잘되는우유 오리지널 작은 포장', 'G-milk190'), ('커피(드립백 또는 평소 마시기 좋은 제품)', 'G-drip'),
+                           ('찌개용 두부 300g 단품', 'G-tofu300'), ('국내산 고춧가루 500g 또는 저염 양념', 'G-chili')):
+            got = g['asked_out_of_stock']([lrow('r1', item, 600)], RCAT, {}, now, {})
+            assert got and got[0]['buy_options'][0]['sku'] == want, (item, got)
+        # review M1: 국산 on a name is the 국내산 asked
+        got = g['asked_out_of_stock']([lrow('r1', '국내산 고춧가루 500g', 600)], RCAT, {}, now, {})
+        assert not [o for o in got[0]['buy_options'] if o['sku'] == 'G-ginger' and 'spec_miss' in o], got
+        # fit() takes batch asks before a recent exact one
+        big = {'note': 'n', 'customer_asked_out_of_stock': [{'asked': ['a'], 'buy_options': [{'name': '가' * 1500}]} for _ in range(4)]
+               + [{'asked': ['p'], 'recent_exact': True, 'buy_options': [{'name': '나' * 1500}]}], 'refill': [], 'candidates': []}
+        cut = g['fit'](big)
+        assert cut['customer_asked_out_of_stock'][-1].get('recent_exact') is True, cut
+        # review I2: at most FRESH_KEEP recent exact asks wait; more of them are cut like any other
+        big = {'note': 'n', 'customer_asked_out_of_stock': [{'asked': ['a'], 'buy_options': [{'name': '가' * 1200}]} for _ in range(2)]
+               + [{'asked': ['p%d' % i], 'recent_exact': True, 'buy_options': [{'name': '나' * 1200}]} for i in range(4)],
+               'refill': [], 'candidates': []}
+        cut = g['fit'](big)['customer_asked_out_of_stock']
+        assert [x['asked'][0] for x in cut if x.get('recent_exact')][:2] == ['p0', 'p1'] and len(cut) <= 4, [x['asked'] for x in cut]
+    finally:
+        g.update(saved2)
