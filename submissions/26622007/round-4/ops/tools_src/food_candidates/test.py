@@ -887,7 +887,7 @@ def _test_big_fresh(g, now):
     # 3) '5kg은 양이 많아서요' (20:59): no perishable pack of 5 kg or more is offered
     e = one(plain + [lr('c9', '사과', 60, '공지의 사과 5kg은 양이 많아서요. 소량으로 살 수 있는 과일이 있나요?')], [A2] + big)
     skus = [o['sku'] for o in e['buy_options']]
-    assert 'G-a5' not in skus and 'G-a10' not in skus and 'G-a2' in skus and e['bigger_than_asked'] == 2, e
+    assert 'G-a5' not in skus and 'G-a10' not in skus and 'G-a2' in skus and e['bigger_than_asked'] == 1, e   # of the 3 listed
     assert e.get('small_pack_asked') is True, e
     # 4) a size written in the ask ('사과 2kg'): bigger fresh packs go; the juice (not perishable) stays
     e = one([lr('c1', '사과 2kg', 600)], [A2] + big)
@@ -896,6 +896,10 @@ def _test_big_fresh(g, now):
     # 5) only bigger fresh packs: none offered and the note says not to buy
     e = one([lr('c1', '사과 2kg', 600)], [A5, A10])
     assert e['buy_options'] == [] and e['bigger_than_asked'] == 2 and 'bigger_than_asked' in e['note'], e
+    # 5b) a dropped option is not replaced by a weaker match further down (replay: 두부 300g got 순대, 시금치 1kg 뇨끼)
+    SOON = {'sku': 'G-soon', 'kind': 'food', 'name': '사과 모양 순대 모듬 3종', 'category': '식품>즉석', 'list_price': 9000, 'shelf_hours': 48}
+    e = one([lr('c1', '사과 2kg', 600)], [A2, A5, A10, SOON, JUICE])
+    assert 'G-soon' not in [o['sku'] for o in e['buy_options']] and e['bigger_than_asked'] >= 1, e
     # 6) a long-keeping food is never left out for size (쌀 2kg ask, only 10 kg rice): order only, as before
     e = one([lr('c1', '쌀 2kg', 600)], [RICE], '쌀')
     assert [o['sku'] for o in e['buy_options']] == ['G-r10'] and 'bigger_than_asked' not in e, e

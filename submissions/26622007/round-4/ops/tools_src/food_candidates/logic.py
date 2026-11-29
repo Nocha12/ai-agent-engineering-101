@@ -554,9 +554,10 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
         if not ranked and not g['refused']:
             continue
         over = 0
-        if g['cap'] and not g['sku']:                   # 11/29: no perishable pack bigger than the customer takes
-            cut = [p for p in ranked if not (perishable(p[1]) and (weight_of(p[1].get('name', '')) or 0) > g['cap'])]
-            over, ranked = len(ranked) - len(cut), cut
+        if g['cap'] and not g['sku']:                   # 11/29: no perishable pack bigger than the customer takes;
+            top = ranked[:OPTIONS]                      # dropped from the options, never replaced by a weaker match
+            cut = [p for p in top if not (perishable(p[1]) and (weight_of(p[1].get('name', '')) or 0) > g['cap'])]
+            over, ranked = len(top) - len(cut), cut     # (v3 vs v4 replay: 두부 300g -> 순대, 시금치 1kg -> 뇨끼)
         opts = []
         for n, p in enumerate(ranked[:OPTIONS]):
             x = p[1]
