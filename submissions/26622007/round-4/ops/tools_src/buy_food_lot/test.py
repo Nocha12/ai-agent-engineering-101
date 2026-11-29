@@ -92,6 +92,49 @@ def test(run, kit):
         assert r['ok'] and len(w.paid) == 1 and w.paid[0][1] == 1200000 * 10 ** 15, r
         CAT.pop()
         clean()
+        # 11/30: a quote refused with 429 is asked once more after the market's wait; one payment, never two asks more
+        asks, slept = [], []
+        def q429(*seq):
+            def fake_post(c, url, obj, headers):
+                if 'sku' in obj:
+                    asks.append(1)
+                    return seq[min(len(asks), len(seq)) - 1]
+                confirms.append(dict(obj))
+                return 200, {'units': ['u-1', 'u-2']}
+            return fake_post
+        g['_sleep'] = slept.append
+        g['post'] = q429((429, {'wait': 6.4}), (402, QUOTE))
+        w = Wallet()
+        r = run({'sku': 'egg', 'qty': 2}, w)
+        assert r['ok'] and len(asks) == 2 and len(w.paid) == 1 and slept[0] >= 6.4, (r, asks, slept)
+        clean(); del asks[:], slept[:]
+        g['post'] = q429((429, {'wait': 1.0}), (429, {'wait': 1.0}), (402, QUOTE))     # 429 twice: one retry only
+        w = Wallet()
+        r = run({'sku': 'egg', 'qty': 2}, w)
+        assert not r['ok'] and r['status'] == 429 and r.get('asked_again_after_429') and len(asks) == 2 and not w.paid, r
+        clean(); del asks[:], slept[:]
+        g['post'] = q429((429, {'wait': 30}), (402, QUOTE))                            # a long wait: not here
+        w = Wallet()
+        r = run({'sku': 'egg', 'qty': 2}, w)
+        assert not r['ok'] and r['status'] == 429 and len(asks) == 1 and not slept and not w.paid, r
+        clean(); del asks[:], slept[:]
+        g['post'] = q429((429, {'error': 'slow down'}), (402, QUOTE))                  # no wait given: as before
+        r = run({'sku': 'egg', 'qty': 2}, Wallet())
+        assert r['status'] == 429 and len(asks) == 1 and not slept, r
+        clean(); del asks[:], slept[:]
+        t0, n = g['_clock'], [0]                            # too little time left to wait and still pay: no retry
+        def later():
+            n[0] += 1
+            return t0() + (0 if n[0] == 1 else 40)          # the call started 40 s ago when the quote comes back
+        g['_clock'] = later
+        try:
+            g['post'] = q429((429, {'wait': 2.0}), (402, QUOTE))
+            r = run({'sku': 'egg', 'qty': 2}, Wallet())
+        finally:
+            g['_clock'] = t0
+        assert r['status'] == 429 and len(asks) == 1 and not slept, r
+        clean(); del asks[:], slept[:]
+        g['_sleep'] = lambda s: None
         # non-food is never bought
         CAT.append({'sku': 'chair', 'kind': 'goods', 'name': '의자', 'category': '가구', 'list_price': 50000})
         w = Wallet()

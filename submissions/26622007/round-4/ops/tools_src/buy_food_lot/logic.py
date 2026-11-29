@@ -41,6 +41,8 @@ PAY_LIMIT = 5000000                           # 11/27: = permission.pay_limit, t
 GAS = 1000                                    # credits for gas: the balance must cover the lot and its gas
 SELL_HOURS = 24                               # the goal sizes qty to about a day of our sales
 NEAR_EXPIRY_QTY = 4                           # a lot that expires inside SELL_HOURS: at most this many
+QUOTE_429_WAIT = 8                            # 11/30 (check 00:10 #1): a quote refused with 429 and a 'wait' up to this many seconds
+                                              # is asked once more in the same call, after the wait (no payment was made yet)
 HOLD_HOURS = 1                                # the goal sizes qty to about 1 h of our sales: food must last longer
 _sleep, _clock = time.sleep, time.time
 
@@ -361,6 +363,14 @@ def run(args, kit):
         if not isinstance(list_price, (int, float)) or list_price <= 0: return {'ok': False, 'error': 'no list price'}
         bal = inv.get('balance', 0)
         status, quote = post(c, BASE + '/api/supply', {'sku': sku, 'qty': qty}, headers)
+        # 11/30: 9 of 22 quotes refused with 429 in 24 h were never bought (21:25 감홍사과 2kg, 23:41-23:44 보리커피): the
+        # next call came 3-5 s later, inside the market's wait, and got 429 again until the window closed. The quote is
+        # asked before any payment, so one more ask after the wait cannot pay twice; only when the payment still fits
+        wait = quote.get('wait') if status == 429 and isinstance(quote, dict) else None
+        if isinstance(wait, (int, float)) and 0 <= wait <= QUOTE_429_WAIT and deadline - _clock() - wait - 0.5 >= PAY_NEEDS:
+            _sleep(wait + 0.5)
+            status, quote = post(c, BASE + '/api/supply', {'sku': sku, 'qty': qty}, headers)
+            if status not in (200, 402): return {'ok': False, 'status': status, 'response': quote, 'asked_again_after_429': True}
         if status not in (200, 402): return {'ok': False, 'status': status, 'response': quote}
         total = quote.get('total')
         pay = quote.get('pay')
