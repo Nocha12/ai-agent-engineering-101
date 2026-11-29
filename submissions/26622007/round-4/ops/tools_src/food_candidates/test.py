@@ -884,11 +884,18 @@ def _test_big_fresh(g, now):
     e = one(plain, [A2] + big)
     assert 'small_pack_asked' not in e and 'bigger_than_asked' not in e and len(e['buy_options']) == 3, e
     assert [o['sku'] for o in e['buy_options'] if o.get('big_fresh')] == [o['sku'] for o in e['buy_options'] if o['sku'] in ('G-a5', 'G-a10')], e
-    # 3) '5kg은 양이 많아서요' (20:59): no perishable pack of 5 kg or more is offered
-    e = one(plain + [lr('c9', '사과', 60, '공지의 사과 5kg은 양이 많아서요. 소량으로 살 수 있는 과일이 있나요?')], [A2] + big)
+    # 3) '5kg은 양이 많아서요' (20:59) alone: no perishable pack of 5 kg or more is offered
+    said = lr('c9', '사과', 60, '공지의 사과 5kg은 양이 많아서요. 소량으로 살 수 있는 과일이 있나요?')
+    e = one([said], [A2] + big)
     skus = [o['sku'] for o in e['buy_options']]
     assert 'G-a5' not in skus and 'G-a10' not in skus and 'G-a2' in skus and e['bigger_than_asked'] == 1, e   # of the 3 listed
     assert e.get('small_pack_asked') is True, e
+    # 3b) review r1 I2: with 4 who said no size, nothing is left out for them (the big ones are only big_fresh)
+    e = one(plain + [said], [A2] + big)
+    assert 'bigger_than_asked' not in e and len(e['buy_options']) == 3, e
+    assert all(o.get('big_fresh') for o in e['buy_options'] if o['sku'] in ('G-a5', 'G-a10')), e
+    e = one(plain + [said], big)
+    assert len(e['buy_options']) == 3 and 'note' not in e, e
     # 4) a size written in the ask ('사과 2kg'): bigger fresh packs go; the juice (not perishable) stays
     e = one([lr('c1', '사과 2kg', 600)], [A2] + big)
     skus = [o['sku'] for o in e['buy_options']]
@@ -896,6 +903,21 @@ def _test_big_fresh(g, now):
     # 5) only bigger fresh packs: none offered and the note says not to buy
     e = one([lr('c1', '사과 2kg', 600)], [A5, A10])
     assert e['buy_options'] == [] and e['bigger_than_asked'] == 2 and 'bigger_than_asked' in e['note'], e
+    assert '사지 않' not in e['note'] and 'not buy' not in e['note'] and "don't buy" not in e['note'], e   # r1 I2: marks only
+    # 5c) review r1 I1: entries merged on one first SKU keep no option bigger than all of their customers take,
+    #     and the first option left carries the first-option fields
+    A3 = {'sku': 'G-a3', 'kind': 'food', 'name': '경북 햇 부사 사과 가정용 3kg 12-18과내외', 'category': FRUIT, 'list_price': 12900, 'shelf_hours': 48}
+    rows = [lr('c1', '사과 2kg', 14400), lr('c2', '사과 3kg', 14500), lr('c3', '사과', 14600, '사과 3kg 이하로 주세요')]
+    for cat in ([A5, A2, A3, A10], [A5, A10, A3], [A10, A5, A2]):
+        got = g['asked_out_of_stock'](rows, cat, {}, now, {})
+        for x in got:
+            names = [o['sku'] for o in x['buy_options']]
+            assert 'G-a5' not in names and 'G-a10' not in names, (cat, x)
+            if x['buy_options']:
+                assert 'list_price' in x['buy_options'][0] and 'pack_size' in x['buy_options'][0], x
+    mixed = rows + [lr('c4', '사과', 14700)]                  # one customer said no size: every size again
+    got = g['asked_out_of_stock'](mixed, [A5, A2, A3, A10], {}, now, {})
+    assert any(o['sku'] == 'G-a5' for x in got for o in x['buy_options']), got
     # 5b) a dropped option is not replaced by a weaker match further down (replay: 두부 300g got 순대, 시금치 1kg 뇨끼)
     SOON = {'sku': 'G-soon', 'kind': 'food', 'name': '사과 모양 순대 모듬 3종', 'category': '식품>즉석', 'list_price': 9000, 'shelf_hours': 48}
     e = one([lr('c1', '사과 2kg', 600)], [A2, A5, A10, SOON, JUICE])
@@ -907,9 +929,14 @@ def _test_big_fresh(g, now):
     cap = g['said_cap']
     assert cap('2kg 이하로요') == 2000 and cap('2키로 이하') == 2000 and cap('5kg은 양이 많아서요') == 4999, cap('5kg은 양이 많아서요')
     assert cap('사과 5kg 크기 좋아요') is None and cap('5kg 사과 있나요') is None and cap('1L는 너무 커서요') == 999, cap('1L는 너무 커서요')
+    # review r1 M1
+    for said in ('2kg는 많지 않아요', '10kg도 많이 사요', '5kg은 많이 팔리나요'):
+        assert cap(said) is None, (said, cap(said))
+    assert cap('500g 미만') == 499 and cap('2킬로그램 이하') == 2000 and cap('3kg 이내') == 3000, (cap('500g 미만'), cap('2킬로그램 이하'))
     for said in ('큰 박스뿐이면 먼저 말씀해 주세요', '필요한 만큼만 살게요', '양이 많아서요', '1kg 이하로 주세요', '소분된 것'):
         assert g['SMALL'].search(said), said
-    for said in ('큰 박스로 주세요', '사과 5kg 주세요', '많이 주세요'):
+    for said in ('큰 박스로 주세요', '사과 5kg 주세요', '많이 주세요', '양이 많은 걸로 주세요', '가족이 많아 양이 많은 걸로',  # r1 I3
+                 '큰 박스라면 더 좋아요', '큰 박스는 얼마예요?', '큰 봉지는 없나요', '필요한 만큼 넉넉히', '손님이 너무 많아서 늦었네요'):
         assert not g['SMALL'].search(said), said
     note = g['run'].__code__.co_consts
     assert any('big_fresh는 손님 수 무관 1개' in str(c) for c in note), 'note'

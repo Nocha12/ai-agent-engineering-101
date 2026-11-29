@@ -70,14 +70,15 @@ SPEC_WORDS = ('한돈', '한우', '국내산', '국산', '수입', '냉장', '�
               '카레용', '보쌈용', '안심', '등심', '목살', '삼겹', '앞다리', '뒷다리', '갈비', '다짐육', '항정')
 SMALL = re.compile(r'소량|소포장|작은|조금|혼자|(?<!\d)1\s?인|한\s?봉지|소용량|적당한\s?양'
                    # 11/29 (check 21:48 #1): '큰 박스뿐이면 먼저', '필요한 만큼만', '5kg은 양이 많아서요', '2kg 이하'
-                   r'|큰\s?(?:박스|상자|포장|봉지)\S{0,3}\s?(?:뿐|만\s?있|이면|이라면|라면|은|는|말고|싫|부담)'
-                   r'|필요한\s?만큼|양이\s?(?:너무\s?)?많|너무\s?많아|소분'
+                   # (review r1 I3: not '양이 많은 걸로', '큰 박스라면 더 좋아요', '큰 박스는 얼마', '필요한 만큼 넉넉히')
+                   r'|큰\s?(?:박스|상자|포장|봉지)\S{0,2}\s?(?:뿐|밖에|만\s?있|이면|말고|싫|부담)'
+                   r'|필요한\s?만큼만|양이\s?(?:너무\s?)?많아(?:서|요)|소분'
                    r'|(?<![\d.])\d{1,4}(?:\.\d{1,2})?\s?(?:kg|g|ml|l|리터|키로|킬로)\s?(?:이하|미만|이내)', re.I)
 # 11/29: the most a customer takes, in g / ml: a size written in the ask ('사과 2kg'), 'N 이하/미만/이내', or 'N은 (양이) 많/커/부담'
 # (then less than N). A perishable fresh option bigger than that is not offered; one of BIG_G or more is marked big_fresh
 CAP_SAID = re.compile(r'(?<![\d.])(\d{1,4}(?:\.\d{1,2})?)\s?(kg|g|ml|l|리터|키로|킬로)\s?(?:(이하|미만|이내)'
-                      r'|(?:짜리)?\s?(?:은|는|이|가|도)\s?(?:양이\s?)?(?:너무\s?)?(?:많|커서|커요|크다|크고|부담)'
-                      r'|(?:짜리)?\s?양이\s?(?:너무\s?)?많)', re.I)
+                      r'|(?:짜리)?\s?(?:은|는|이|가|도)\s?(?:양이\s?)?(?:너무\s?)?(?:많(?:아|고|은데|더라)|커서|커요|크다|크고|부담)'
+                      r'|(?:짜리)?\s?양이\s?(?:너무\s?)?많(?:아|고|은데|더라))', re.I)   # not '많이 사요', '많지 않아요' (r1 M1)
 BIG_G = 2000                         # a perishable fresh pack bigger than this (2 kg / 2 L): buy 1, not one per customer
                                      # (2 kg apples sold one by one all day; the 5 kg x4 of 11/29 20:22 sold none)
 FRESH_SHELF_H = 72                   # perishable: category '부패주의' or shelf_hours at most this
@@ -429,7 +430,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
         g = groups.setdefault((key, refused), {'asks': 0, 'customers': set(), 'last': 0, 'items': [], 'sku': sku if sku in by_sku else None,
                                                'refused': refused, 'small': False, 'words': [], 'sizes': set(), 'heads': set(),
                                                'key': key, 'exact': False, 'must': set(), 'prefer': set(),
-                                               'size': [], 'exact_last': 0, 'heads2': set(), 'cap': None})
+                                               'size': [], 'exact_last': 0, 'heads2': set(), 'caps': {}, 'nocap': set()})
         g['exact'] = g['exact'] or r['_exact']
         if r['_exact']:                                 # review M2: the time of the exact ask itself
             g['exact_last'] = max(g['exact_last'], ts)
@@ -441,8 +442,11 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
         g['small'] = g['small'] or bool(SMALL.search(said)) or str(r.get('customer') or '\0') in smallers
         # 11/29: the most this customer takes (a weight written in the ask, or said: 'N 이하', 'N은 양이 많아서')
         caps = [w for w in (weight_of(_kg(item)), weight_of(_kg(wanted))) if w] + ([said_cap(said)] if said_cap(said) else [])
-        if caps:
-            g['cap'] = max(caps) if g['cap'] is None else max(g['cap'], max(caps))   # the largest any asker takes
+        who = str(r.get('customer') or '')
+        if caps and not g['sku']:                       # per customer, the largest they take (review r1 I1, I2)
+            g['caps'][who] = max(g['caps'].get(who, 0), max(caps))
+        else:
+            g['nocap'].add(who)
         g['heads'] |= set(_item_words(item)[-1:])       # the thing itself: the last word of the item ('유기농 무': 무)
         if len(g['words']) < 16:                        # the customer's own words / sizes (item and wanted, not the chat)
             g['words'] = list(dict.fromkeys(g['words'] + tokens(_clean(item)) + tokens(_clean(wanted))))[:16]
@@ -553,11 +557,6 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
             ranked = scored
         if not ranked and not g['refused']:
             continue
-        over = 0
-        if g['cap'] and not g['sku']:                   # 11/29: no perishable pack bigger than the customer takes;
-            top = ranked[:OPTIONS]                      # dropped from the options, never replaced by a weaker match
-            cut = [p for p in top if not (perishable(p[1]) and (weight_of(p[1].get('name', '')) or 0) > g['cap'])]
-            over, ranked = len(top) - len(cut), cut     # (v3 vs v4 replay: 두부 300g -> 순대, 시금치 1kg -> 뇨끼)
         opts = []
         for n, p in enumerate(ranked[:OPTIONS]):
             x = p[1]
@@ -594,22 +593,19 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
             e['customers'] = len(e['_who'])
             if g['small']:
                 e['small_pack_asked'] = True
-            if over:
-                e['bigger_than_asked'] = max(e.get('bigger_than_asked', 0), over)
+            for k, v in g['caps'].items():
+                e['_caps'][k] = max(e['_caps'].get(k, 0), v)
+            e['_nocap'] |= g['nocap']
             continue
         e = {'asked': g['items'][:3], 'asks': g['asks'], 'customers': len(g['customers']), '_who': set(g['customers']),
              '_both': len(both.get(g['key'], ())),
              '_last': g['last'], '_sizes': set(g['sizes']), '_iw': _ask_words(g), '_exact': bool(g['sku']),
              '_must': set(g['must']), '_prefer': set(g['prefer']), '_size': list(g['size']),
-             'buy_options': opts}
+             '_caps': dict(g['caps']), '_nocap': set(g['nocap']), 'buy_options': opts}
         if id(g) in fid:
             e['recent_exact'] = True
         if g['small']:
             e['small_pack_asked'] = True
-        if over:
-            e['bigger_than_asked'] = over
-            if not opts:
-                e['note'] = 'bigger_than_asked: every fresh pack is bigger than the customer takes; do not buy one'
         if g['refused']:
             e['substitutes_refused'] = True
             if not opts:
@@ -623,6 +619,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
         e.pop('_who', None)
         e.pop('_both', None)
         e['last_asked'] = time.strftime('%m-%d %H:%M', time.localtime(e.pop('_last')))
+        cap_out(e, by_sku, e.pop('_caps', {}), e.pop('_nocap', set()))
         must, pref, sz = e.pop('_must', set()), e.pop('_prefer', set()), e.pop('_size', [])
         if must or sz:                                  # v3: the spec the customer wrote (must) / said in the chat (prefer)
             e['spec'] = {k: v for k, v in (('must', [w for w in SPEC_WORDS if w in must]),
@@ -687,19 +684,41 @@ def weight_of(name):
     return total if kind == 0 and total else None
 
 
-def _kg(text):
-    return re.sub(r'(\d)\s*(?:키로|킬로)', r'\1kg', str(text)[:200])
+def _kg(text, n=200):
+    return re.sub(r'(\d)\s*(?:킬로그램|키로그램|키로|킬로)', r'\1kg', str(text)[:n])
 
 
 def said_cap(text):
     """The most g / ml the customer takes from 'N 이하' / 'N은 양이 많아서' in what they said, else None."""
     caps = []
-    for m in CAP_SAID.finditer(re.sub(r'(\d)\s*(?:키로|킬로)', r'\1kg', str(text)[:700])):
+    for m in CAP_SAID.finditer(_kg(text, 700)):
         u = m.group(2).lower().replace('리터', 'l')
         v, dim = _norm(float(m.group(1)), u)
         if dim in ('g', 'ml') and v > 0:
-            caps.append(v if m.group(3) else v - 1)          # 'N 이하' takes N; 'N은 많아' takes less than N
+            caps.append(v if m.group(3) in ('이하', '이내') else v - 1)   # 'N 이하' takes N; 'N 미만', 'N은 많아' less
     return min(caps) if caps else None
+
+
+def cap_out(e, by_sku, caps, nocap):
+    """11/29: a perishable option bigger than the customers take leaves the listed options (never replaced by a weaker
+    match further down: replay 두부 300g -> 순대, 시금치 1kg -> 뇨끼), only when every customer of the entry wrote or said
+    how much (one who did not still gets every size, review r1 I2). Marks only; nothing tells the agent not to buy."""
+    if not caps or nocap - set(caps):
+        return
+    cap, opts = max(caps.values()), e.get('buy_options') or []
+    keep = [o for o in opts if not (perishable(by_sku.get(o.get('sku')) or {}) and (weight_of(
+        (by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '') or 0) > cap)]
+    if len(keep) == len(opts):
+        return
+    e['bigger_than_asked'] = len(opts) - len(keep)
+    if keep and keep[0] is not opts[0]:                # the new first one: the fields the first option carries
+        x = by_sku.get(keep[0].get('sku')) or {}
+        pack, size, _ = pack_of(x.get('name', ''))
+        keep[0].update(name=str(x.get('name') or keep[0].get('name'))[:60], pack=pack, pack_size=size,
+                       list_price=x.get('list_price'), shelf_hours=x.get('shelf_hours'))
+    e['buy_options'] = keep
+    if not keep and not e.get('note'):
+        e['note'] = 'bigger_than_asked: no listed fresh pack is within the size the customers gave; pick by pack size'
 
 
 def small_pack(name):
