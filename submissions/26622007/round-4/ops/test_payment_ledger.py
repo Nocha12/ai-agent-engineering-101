@@ -296,6 +296,21 @@ class Ledger(unittest.TestCase):
         self.assertEqual([a["kind"] for a in late], ["intent_without_tx"])
         self.assertIn("nonce", late[0]["text"])
 
+    def test_intent_the_operator_resolved_is_no_alert_and_only_that_one(self):
+        # 11/29: sends.jsonl:670 (q-f3d6f1be) never sent (foreign tx, nonce unmoved) alerted every 10 min from 18:50
+        kit_log(self.d, [])
+        self.write_agent("sends.jsonl", [{"purpose": "supply", "order": "q-9", "amount": 5000, "nonce": 3, "ts": 1000},
+                                         {"purpose": "supply", "order": "q-8", "amount": 4000, "nonce": 4, "ts": 1000}])
+        rec = {"ok": True, "payments_tail": pl.GENESIS}
+        now = 1000 + pl.INTENT_GRACE + 60
+        self.write_agent(pl.INTENTS_RESOLVED, [{"source": "sends.jsonl:1", "order": "q-8", "note": "wrong order: not closed"},
+                                               {"source": "sends.jsonl:9", "order": "q-9", "note": "wrong line: not closed"}])
+        self.assertEqual(sorted(a["id"] for a in pl.alerts(self.d, [], [], rec, now=now)),
+                         ["intent-sends.jsonl:1", "intent-sends.jsonl:2"])
+        self.write_agent(pl.INTENTS_RESOLVED, [{"source": "sends.jsonl:1", "order": "q-9", "note": "checked: not sent"}])
+        self.assertEqual([a["id"] for a in pl.alerts(self.d, [], [], rec, now=now)], ["intent-sends.jsonl:2"])
+        self.assertEqual(len(pl.agent_sends(self.d)[1]), 2)          # the intents themselves are unchanged
+
 
     def test_refund_said_by_the_agent_to_a_wallet_that_paid_nothing_is_an_alert_not_a_refund(self):
         kit_log(self.d, [])

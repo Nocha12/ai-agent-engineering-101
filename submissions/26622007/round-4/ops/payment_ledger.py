@@ -47,6 +47,10 @@ CREDIT_WEI = 10 ** 15                       # 1,000 credits = 1 tOKRW
 GENESIS = "0" * 64
 HEX_TX = re.compile(r"^0x[0-9a-fA-F]{64}$")
 INTENT_GRACE = 600                          # seconds an intent may wait for its tx hash before it is an alert
+# 11/29: an intent the operator checked on chain and found never sent (no tx hash will ever come) is closed by a line
+# here (logs/, written by the operator only, read only by this file): {"source": "sends.jsonl:670", "order": ..., "note": ...}.
+# Both source and order must match, so a renumbered file never closes another intent. sends.jsonl itself is untouched.
+INTENTS_RESOLVED = "intents-resolved.jsonl"
 SCAN_BLOCKS = 1500                          # blocks read per reconcile while the wallet holds more than the ledger
 SEALED_WAIT = 7200                          # seconds a payment waits on its buyer's unrecorded sealed sale (recover_sealed: 6 x 20 min)
 INFLOW_STATE = ".inflow-scan.json"          # logs/: where that scan resumes, and the payments it is still waiting on
@@ -827,8 +831,11 @@ def alerts(d, lines, new, rec, now=None, pending=()):
         if e.get("kind") == "broken":
             out.append({"kind": "broken", "id": e["id"], "text": f"a unit we sold broke: order {e['id'][7:]}, "
                         f"{e.get('item')}, {e.get('hours_after_sale')} h after the sale, warranty {e.get('warranty_hours')} h"})
+    closed = {(str(r.get("source")), str(r.get("order"))) for _, r in jsonl(d / "logs" / INTENTS_RESOLVED)}
     for i in agent_sends(d)[1]:
         ts = i.get("ts")
+        if (i["source"], str(i["order"])) in closed:
+            continue                                 # the operator checked it: no money left (INTENTS_RESOLVED)
         if now - ts > INTENT_GRACE:
             out.append({"kind": "intent_without_tx", "id": f"intent-{i['source']}",
                         "text": f"{i['source']}: a transfer intent ({i['purpose'] or '?'}, order {i['order']}) has no tx hash "
