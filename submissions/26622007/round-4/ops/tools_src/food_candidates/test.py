@@ -663,6 +663,28 @@ def _test_held(g, K, now):
         k = nt.index(mark)
         assert tail in nt[k:nt.index(')', k) + 1], (mark, nt[k:k + 80])
     assert nt.count('사지 않') == 1 and '대체품 거부)은 사지 않는다' in nt and '사지 마' not in nt, nt
+    # check-0610 7-1 (11/30 05:03:59): 사과 asked by 4; the 1st option was a drink (과수원 사과 190ml x 24개) and we held
+    # 3 of the 2nd, [장길영사과] 사과 중과 5kg, shown held_maybe ("may be another food, buy if so") -> 4 more bought
+    # (79,880, sold 0 in the window). A held option whose own name is the asked item is held, at any place; one that
+    # is not (사과즙) stays held_maybe. Marks only: options, rank and the cut are as before.
+    APPLE = [f('Ge89c058f', '1.과수원 사과 190ml x 24개'), f('Gab2c6917', '[장길영사과] 사과 중과 5kg(17~19과)'),
+             f('G-ajuice', '사과즙 100ml 30포')]
+    AP = [row('a%d' % k, '사과', '사과 있나요') for k in range(4)]
+    r = ask(AP, [], APPLE)
+    ap = [o['sku'] for o in find(r['customer_asked_out_of_stock'], 'Gab2c6917')[0]['buy_options']]
+    assert ap[0] == 'Ge89c058f' and 'Gab2c6917' in ap[1:] and 'G-ajuice' in ap, ap
+    r = ask(AP, units(('Gab2c6917', 3, False)), APPLE)
+    e = find(r['customer_asked_out_of_stock'], 'Gab2c6917')
+    assert len(e) == 1 and e[0].get('held') == [{'sku': 'Gab2c6917', 'pack': '5kg', 'we_hold': 3}] and 'held_maybe' not in e[0], e
+    assert [o['sku'] for o in e[0]['buy_options']] == ap and e[0]['customers'] == 4, e
+    r = ask(AP, units(('G-ajuice', 2, False)), APPLE)
+    e = find(r['customer_asked_out_of_stock'], 'G-ajuice')
+    assert len(e) == 1 and e[0].get('held_maybe') == [{'sku': 'G-ajuice', 'pack': e[0]['held_maybe'][0]['pack'], 'we_hold': 2}], e
+    assert no_held(r) and [o['sku'] for o in e[0]['buy_options']] == ap, r
+    #    held by a later option, the ask keeps its rank (it is not moved behind the stock-0 asks)
+    r0 = ask(AP + [MILK_ASK], [], APPLE + MILK)
+    r1 = ask(AP + [MILK_ASK], units(('Gab2c6917', 3, False)), APPLE + MILK)
+    assert [x['asked'] for x in r1['customer_asked_out_of_stock']] == [x['asked'] for x in r0['customer_asked_out_of_stock']], r1
     #    held_maybe asks keep their rank: a held 2nd option ahead of a stock-0 ask asked less (review 7 M2)
     CH2 = [dict(CH, customer='c%d' % k) for k in range(3)]
     r = ask(CH2 + [MILK_ASK], units(('Gc15c53f9', 1, False)))     # v3: the sauce is the 2nd option now

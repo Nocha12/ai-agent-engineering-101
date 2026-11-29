@@ -2,7 +2,8 @@
 foods customers asked for in the last LOOKBACK_H hours that we had none of (logs/lost_deals.jsonl, written by
 log_lost_deal and restock_shoutout), each matched to catalog food SKUs that buy_food_lot can buy.
 Every buy_options SKU we hold now is shown on the ask, which always stays listed (a name match can be wrong, and a
-dropped ask is a buy not made: reviews 1-4): held = the first option, named as asked, in the size asked; held_maybe =
+dropped ask is a buy not made: reviews 1-4): held = the first option, named as asked, in the size asked, or a later
+option whose own name is the asked item (check-0610 7-1: 사과 5kg held as the 2nd option); held_maybe =
 a held option that may be another food (2nd / 3rd, near, name without the asked word); held_not_fit = a held SKU of
 another size / not a small pack when one was asked (that size is stock 0, notes 11/26). (11/27: 흰우유 small-pack ask
 stayed "stock 0" with no mark while we held the 3rd option 190ml x 18, bought 3 times, sold 0.)
@@ -759,13 +760,20 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None):
                 if miss:
                     o['spec_miss'] = miss
         fits, unfit = held_fit(e, by_sku, e.pop('_sizes', set()))
-        # marks only, the ask stays listed whatever is held. held: the first option, not 'near', its name carrying the
+        # marks only, the ask stays listed whatever is held. held: the first option (or a later one, below), not 'near', its name carrying the
         # asked item (양념치킨 is not '풀무원 저당소스 5종 (…양념치킨…)') or the catalog SKU asked itself; any other held
         # option may be another food (양념치킨 -> 닭볶음탕양념, 파 -> 양파): held_maybe
         first = (e.get('buy_options') or [{}])[0]
         iw, exact = e.pop('_iw', set()), e.pop('_exact', False)
         named = exact or _names_item(str((by_sku.get(first.get('sku')) or {}).get('name') or first.get('name') or ''), iw)
         held_now = [h for h in fits if h['sku'] == first.get('sku') and not first.get('near') and named]
+        # check-0610 7-1 (11/30 05:03:59 사과): the 1st option was a drink and the held 2nd, [장길영사과] 사과 중과 5kg,
+        # was held_maybe -> 4 more bought. A later held option whose own name is the asked item (not 'near') is held too;
+        # one whose name is not (사과즙, 닭볶음탕양념, a word only inside [..] / (..)) stays held_maybe.
+        opt = {o.get('sku'): o for o in e.get('buy_options') or []}
+        held_now += [h for h in fits if h not in held_now and h['sku'] != first.get('sku') and iw
+                     and not (opt.get(h['sku']) or {}).get('near')
+                     and _names_item(str((by_sku.get(h['sku']) or {}).get('name') or (opt.get(h['sku']) or {}).get('name') or ''), iw)]
         if held_now:                                    # we look to hold what was asked: sell it first
             e['held'] = held_now
         maybe = [h for h in fits if h not in held_now]
@@ -774,13 +782,22 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None):
         if unfit:                                       # we hold another size only: that size is still stock 0
             e['held_not_fit'] = unfit
         listed.append(e)
-    # held asks go last (stable): the MAX_GROUPS cut and fit()'s cut from the end take them before any stock-0 ask, so
+    # asks held by their first option go last (stable; a later held option does not move the ask): the MAX_GROUPS cut and fit()'s cut from the end take them before any stock-0 ask, so
     # no ask prod listed is pushed out by one we hold (review 5 I1); held_maybe / held_not_fit are stock 0, not moved
-    listed.sort(key=lambda x: bool(x.get('held')))
+    listed.sort(key=held_first)
     # v3: the MAX_GROUPS most asked as before, and beside them the recent exact-spec asks (not held) cut below that
     keep = {id(x) for x in listed[:MAX_GROUPS]}
-    keep |= {id(x) for x in [x for x in listed[MAX_GROUPS:] if x.get('recent_exact') and not x.get('held')][:FRESH_KEEP]}
+    keep |= {id(x) for x in [x for x in listed[MAX_GROUPS:] if x.get('recent_exact') and not held_first(x)][:FRESH_KEEP]}
     return [x for x in listed if id(x) in keep]
+
+
+def held_first(e):
+    """The ask's first option is held (the rule of the rank and the cuts before check-0610 7-1): a later held option
+    marked held changes the mark only, never where the ask goes or whether it is kept."""
+    opts = e.get('buy_options') if isinstance(e, dict) else None
+    first = opts[0].get('sku') if isinstance(opts, list) and opts and isinstance(opts[0], dict) else None
+    held = e.get('held') if isinstance(e, dict) else None
+    return bool(first) and isinstance(held, list) and any(isinstance(h, dict) and h.get('sku') == first for h in held)
 
 
 def _ask_words(g):
@@ -960,7 +977,7 @@ def fit(res, limit=FIT):
     asked = res.get('customer_asked_out_of_stock')
     # v3: the least asked batch ask goes first; at most FRESH_KEEP recent exact-spec asks wait until nothing else is left
     keep = [id(x) for x in (asked if isinstance(asked, list) else [])
-            if isinstance(x, dict) and x.get('recent_exact') and not x.get('held')][:FRESH_KEEP]
+            if isinstance(x, dict) and x.get('recent_exact') and not held_first(x)][:FRESH_KEEP]
     while size() > limit and isinstance(asked, list) and asked:
         asked.pop(next((k for k in range(len(asked) - 1, -1, -1) if id(asked[k]) not in keep), len(asked) - 1))
         res['more_asked'] = res.get('more_asked', 0) + 1
