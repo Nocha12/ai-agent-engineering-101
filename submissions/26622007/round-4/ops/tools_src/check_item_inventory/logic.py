@@ -821,12 +821,13 @@ def summary(units, with_names, shown):
 
 
 FULL_MAX = 90                  # characters of one catalog name in full_names
-FULL_NOTE = ('full_names: SKU별 시장 카탈로그 원래 상품명(손님께 보이는 이름은 items의 name). 손님이 말한 조건(상온보관·멸균·국산·'
-             '무항생제·냉장·용량 등)이 full_names에 글자 그대로 있으면 확인된 사실로 답하고, 그 조건을 "확인되지 않았다"고 쓰거나 '
-             '그 이유로 결제서를 거두지 않습니다. full_names에도 items에도 없는 조건만 모른다고 말합니다')
-COND_NOTE = ('손님이 크기·포장을 빼 달라고 했거나(…말고, 소량·소용량, 작은 포장, 대용량은 부담) 대체품은 원하지 않는다고 했는데 '
-             'items가 손님이 뺀 크기·그보다 큰 포장이거나 손님이 말한 것과 다른 상품뿐이면, 결제서를 먼저 내지 말고 이름·크기·등급·'
-             '가격·소비기한을 한 줄로 알려 드린 뒤 손님이 고르면 냅니다. 손님이 말한 상품·크기에 맞는 unit이면 지금처럼 바로 냅니다')
+FULL_CUTS = (50, 30, None, None)   # when the answer is too long: shorter names, no names, no size note, then units
+FULL_NOTE = ('full_names: SKU별 시장 카탈로그 원래 상품명. 조건 확인에만 쓰고 손님께 부르는 이름은 items의 name만 씁니다. 손님이 '
+             '말한 조건(상온보관·멸균·국산·무항생제·냉장·용량 등)과 같은 뜻의 말이 full_names에 있으면(띄어쓰기 차이 포함) 확인된 '
+             '사실로 답하고 "확인되지 않았다"고 쓰거나 그 이유로 결제서를 거두지 않습니다')
+COND_NOTE = ('손님이 크기·포장을 빼 달라고 했는데(…말고, 소량·소용량, 작은 포장, 대용량은 부담) items가 그 크기이거나 더 큰 포장뿐이면 '
+             '결제서를 먼저 내지 말고 이름·크기·등급·가격·소비기한을 한 줄로 알린 뒤 손님이 고르면 냅니다. 대체품을 원치 않는다고 '
+             '했으면 다른 상품은 권하지 않고 없다고 사실대로 말합니다. 손님이 말한 상품·크기에 맞는 unit이면 지금처럼 바로 냅니다')
 
 
 def full_names(units):
@@ -834,10 +835,12 @@ def full_names(units):
     '실큰두부300g×1팩' dropped '상온보관 멸균두부', the agent said it could not confirm that and took the checkout back)."""
     out = {}
     for u in units[:ITEMS]:
-        if isinstance(u, dict) and u.get('sku') and u['sku'] not in out:
-            n = ' '.join(str(u.get('name') or '').split())
-            if n:
-                out[str(u['sku'])[:20]] = n[:FULL_MAX]
+        if not isinstance(u, dict) or not u.get('sku'):
+            continue
+        k = str(u['sku'])[:20]                          # the same key as items (review r1 M4)
+        n = ' '.join(str(u.get('name') or '').split())
+        if n and k not in out:
+            out[k] = n[:FULL_MAX]
     return out
 
 
@@ -920,7 +923,8 @@ def answer(args, kit):
         full = full_names(mine)
         if full:                                        # 11/29 e8dc1f1b: the shown name drops words the customer asked by
             out['full_names'], out['note_full_name'] = full, FULL_NOTE
-            out['note_condition'] = COND_NOTE           # 11/29 24e2cde2/11541f0d/9324721c: the size the customer ruled out
+        if items:                                       # 11/29 24e2cde2/11541f0d/9324721c: the size the customer ruled out
+            out['note_condition'] = COND_NOTE
         if on_clear:
             out['note_clearance'] = CLEAR_NOTE
         if any('forum' in it for it in items):
@@ -940,6 +944,14 @@ def answer(args, kit):
                                'args {sku: similar의 SKU}로 다시 조회한 뒤 답하고, 확인 전에는 품절이라고 하지 마세요')
             else:
                 out['note'] = '이 이름·SKU와 맞는 재고가 없습니다. 다른 이름으로 들여놨을 수 있으니 args {}로 전체 재고를 확인하세요'
+        for cut in FULL_CUTS:                           # review r1 I1: the notes give way before any unit does
+            if len(json.dumps(out, ensure_ascii=False)) <= LIMIT:
+                break
+            if cut is None:
+                for k in ('full_names', 'note_full_name') if 'full_names' in out else ('note_condition',):
+                    out.pop(k, None)
+            elif 'full_names' in out:
+                out['full_names'] = {k: v[:cut] for k, v in out['full_names'].items()}
         while len(json.dumps(out, ensure_ascii=False)) > LIMIT and out['items']:
             out['items'].pop()
             out['more'] = len(mine) - len(out['items'])
@@ -949,8 +961,9 @@ def answer(args, kit):
                 left = {it['sku'] for it in out['items']}
                 out['full_names'] = {k: v for k, v in out['full_names'].items() if k in left}
                 if not out['full_names']:
-                    for k in ('full_names', 'note_full_name', 'note_condition'):
-                        out.pop(k)
+                    out.pop('full_names'), out.pop('note_full_name')
+            if not out['items']:
+                out.pop('note_condition', None)
         return out
     out, clear = {}, clear_lines(units, now, _quotes_path(kit))
     names_shown = shop_names(units)                     # what is on sale (r3 I5)
