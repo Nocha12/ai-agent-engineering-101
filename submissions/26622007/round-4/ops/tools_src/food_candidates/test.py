@@ -113,6 +113,7 @@ def test(run, kit):
         _test_match_refuse_pack(g, K, now)
         _test_held(g, K, now)
         _test_plain_tofu(g, K, now)
+        _test_big_fresh(g, now)
     finally:
         g.update(saved)
     return 'ok'
@@ -413,7 +414,9 @@ def _test_match_refuse_pack(g, K, now):
         e = ask([row('p', name, '있나요')])['customer_asked_out_of_stock']
         o = e[0]['buy_options'][0]
         assert (o['pack'], o['pack_size']) == (pack, size), (name, o)
-        assert set(o) == {'sku', 'name', 'list_price', 'shelf_hours', 'market_sold', 'we_hold', 'pack', 'pack_size'}, o
+        assert set(o) - {'big_fresh'} == {'sku', 'name', 'list_price', 'shelf_hours', 'market_sold', 'we_hold', 'pack', 'pack_size'}, o
+        kind, total = g['amount'](name)                 # 11/29: these fixtures keep 48 h: a pack over 2 kg / 2 L is big_fresh
+        assert ('big_fresh' in o) == (kind == 0 and total > 2000), (name, o)
 
     # 6) the 11/27 07:43 case: '보통 두부' matched '떡볶이(보통맛)' by the word 보통 as much as 연두부 by 두부, the tie
     #    went to the shorter 떡볶이 names, and no 두부 SKU was offered. A size word (보통, 작은, 중간 ...) does not put a name
@@ -843,3 +846,66 @@ def _test_held(g, K, now):
         assert [x['asked'][0] for x in cut if x.get('recent_exact')][:2] == ['p0', 'p1'] and len(cut) <= 4, [x['asked'] for x in cut]
     finally:
         g.update(saved2)
+
+
+def _test_big_fresh(g, now):
+    """11/29 check 21:48 #1: 사과 5kg x4 bought at 20:22 for 4 customers (one wrote '필요한 만큼만 살 거라 큰 박스뿐이면 먼저
+    말씀해 주세요' in another ask), none sold; at 20:59 '공지의 사과 5kg은 양이 많아서요'. A small word in any ask of a customer
+    makes their asks small; a perishable pack bigger than the customer takes is not offered; one over 2 kg is big_fresh."""
+    FRUIT = '식품>야채/과일>신선과일(부패주의)'
+    A2 = {'sku': 'G-a2', 'kind': 'food', 'name': '제철과일 사과 가정용 2kg (14-16과)', 'category': FRUIT, 'list_price': 8500, 'shelf_hours': 48}
+    A5 = {'sku': 'G-a5', 'kind': 'food', 'name': '[장길영사과] 사과 중과 5kg(17~19과)', 'category': FRUIT, 'list_price': 37900, 'shelf_hours': 48}
+    A10 = {'sku': 'G-a10', 'kind': 'food', 'name': '[장길영사과] 사과 소과 10kg(40~46과)', 'category': FRUIT, 'list_price': 58900, 'shelf_hours': 48}
+    JUICE = {'sku': 'G-aj', 'kind': 'food', 'name': '1.과수원 사과 190ml x 24개', 'category': '식품>음료>주스/코코아/생수', 'list_price': 6900, 'shelf_hours': 720}
+    RICE = {'sku': 'G-r10', 'kind': 'food', 'name': '2026년 햅쌀 국산 백미 쌀 10kg', 'category': '식품>쌀', 'list_price': 30000, 'shelf_hours': 720}
+
+    def lr(cust, item, ago, msg=''):
+        return {'ts': now - ago, 'customer': cust, 'item': item, 'wanted': '1개', 'last_message': msg,
+                'grade_stock': '재고 0', 'reason': '재고없음', 'by': 'restock_shoutout'}
+
+    def one(rows, cat, word='사과'):
+        got = g['asked_out_of_stock'](rows, cat, {}, now, {})
+        hit = [e for e in got if any(word in a for a in e['asked'])]
+        assert len(hit) == 1, got
+        return hit[0]
+
+    big = [A5, A10, JUICE]
+    # 1) the 11/29 rows: c1's '필요한 만큼만 ... 큰 박스뿐이면' (in the 감홍사과 ask) makes the 사과 ask small: 2 kg first
+    rows = [lr('c1', '감홍사과 또는 다른 과일', 37000, '가족 간식용 과일 찾고 있어요. 필요한 만큼만 살 거라 큰 박스뿐이면 먼저 말씀해 주세요.'),
+            lr('c1', '사과', 34500, '가족 간식으로 사과나 다른 과일을 찾음'), lr('c2', '사과', 23000), lr('c3', '사과', 16700),
+            lr('c4', '사과', 5400, '어머니와 나눠 먹을 사과 같은 제철 과일 있나요?')]
+    e = one(rows, [A2] + big)
+    assert e['customers'] == 4 and e.get('small_pack_asked') is True, e
+    assert e['buy_options'][0]['sku'] == 'G-a2' and 'big_fresh' not in e['buy_options'][0], e
+    assert all(o.get('big_fresh') for o in e['buy_options'] if o['sku'] in ('G-a5', 'G-a10')), e
+    assert not any(o.get('big_fresh') for o in e['buy_options'] if o['sku'] == 'G-aj'), e      # not perishable
+    # 2) without any small word: the options are as before, the big packs only marked (nothing left out)
+    plain = [lr('c%d' % i, '사과', 3000 + i) for i in range(4)]
+    e = one(plain, [A2] + big)
+    assert 'small_pack_asked' not in e and 'bigger_than_asked' not in e and len(e['buy_options']) == 3, e
+    assert [o['sku'] for o in e['buy_options'] if o.get('big_fresh')] == [o['sku'] for o in e['buy_options'] if o['sku'] in ('G-a5', 'G-a10')], e
+    # 3) '5kg은 양이 많아서요' (20:59): no perishable pack of 5 kg or more is offered
+    e = one(plain + [lr('c9', '사과', 60, '공지의 사과 5kg은 양이 많아서요. 소량으로 살 수 있는 과일이 있나요?')], [A2] + big)
+    skus = [o['sku'] for o in e['buy_options']]
+    assert 'G-a5' not in skus and 'G-a10' not in skus and 'G-a2' in skus and e['bigger_than_asked'] == 2, e
+    assert e.get('small_pack_asked') is True, e
+    # 4) a size written in the ask ('사과 2kg'): bigger fresh packs go; the juice (not perishable) stays
+    e = one([lr('c1', '사과 2kg', 600)], [A2] + big)
+    skus = [o['sku'] for o in e['buy_options']]
+    assert skus[0] == 'G-a2' and 'G-a5' not in skus and 'G-a10' not in skus and 'G-aj' in skus, e
+    # 5) only bigger fresh packs: none offered and the note says not to buy
+    e = one([lr('c1', '사과 2kg', 600)], [A5, A10])
+    assert e['buy_options'] == [] and e['bigger_than_asked'] == 2 and 'bigger_than_asked' in e['note'], e
+    # 6) a long-keeping food is never left out for size (쌀 2kg ask, only 10 kg rice): order only, as before
+    e = one([lr('c1', '쌀 2kg', 600)], [RICE], '쌀')
+    assert [o['sku'] for o in e['buy_options']] == ['G-r10'] and 'bigger_than_asked' not in e, e
+    # 7) what counts as said: caps and small words
+    cap = g['said_cap']
+    assert cap('2kg 이하로요') == 2000 and cap('2키로 이하') == 2000 and cap('5kg은 양이 많아서요') == 4999, cap('5kg은 양이 많아서요')
+    assert cap('사과 5kg 크기 좋아요') is None and cap('5kg 사과 있나요') is None and cap('1L는 너무 커서요') == 999, cap('1L는 너무 커서요')
+    for said in ('큰 박스뿐이면 먼저 말씀해 주세요', '필요한 만큼만 살게요', '양이 많아서요', '1kg 이하로 주세요', '소분된 것'):
+        assert g['SMALL'].search(said), said
+    for said in ('큰 박스로 주세요', '사과 5kg 주세요', '많이 주세요'):
+        assert not g['SMALL'].search(said), said
+    note = g['run'].__code__.co_consts
+    assert any('big_fresh는 손님 수 무관 1개' in str(c) for c in note), 'note'
