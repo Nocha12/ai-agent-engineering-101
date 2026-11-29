@@ -28,6 +28,8 @@ def test(run, kit):
     ]
     saved = {k: g[k] for k in ('fetch', 'read_lost', 'market_sold', 'own_sold')}
     g['own_sold'] = lambda path=None, now=None: {}
+    saved['served'] = g.get('served', g.get('_served_real'))   # put back after the test: the live tool reads sales
+    g['served'] = lambda now=None, **k: {}                # offline: no sale meets an ask unless a test says so
     try:
         g['fetch'] = lambda base, token: (CAT, {'surge': [{'sku': 'G-ramen2'}]}, INV)
         g['read_lost'] = lambda path=None: LOST
@@ -115,6 +117,9 @@ def test(run, kit):
         _test_plain_tofu(g, K, now)
     finally:
         g.update(saved)
+        if saved['served'] is None:
+            g.pop('served', None)
+    assert g.get('served') is g.get('_served_real'), 'served() not put back'
     return 'ok'
 
 
@@ -843,3 +848,71 @@ def _test_held(g, K, now):
         assert [x['asked'][0] for x in cut if x.get('recent_exact')][:2] == ['p0', 'p1'] and len(cut) <= 4, [x['asked'] for x in cut]
     finally:
         g.update(saved2)
+    # 11/28 20:02 (main repro, top12-1128/buy-policy-status.md): one customer's ask stayed listed after we bought the
+    # item and sold it to that customer (stock 0 -> 1 -> 0), so the next supply window bought for it again. A sale to
+    # the customer who asked, after the ask, of one of the ask's buy options meets that ask; nothing else does.
+    saved3 = {k: g.get(k) for k in ('fetch', 'read_lost', 'market_sold', 'own_sold', 'served')}
+    try:
+        MCAT = [{'sku': 'G-tofu-m', 'kind': 'food', 'name': '[풀무원] 국산콩 부침두부 300g', 'category': '식품>두부', 'list_price': 2500, 'shelf_hours': 120},
+                {'sku': 'G-egg-m', 'kind': 'food', 'name': '무항생제 계란 20구', 'category': '식품>계란', 'list_price': 12000, 'shelf_hours': 168}]
+        g['fetch'] = lambda base, tk: (MCAT, {'surge': []}, {'balance': 1, 'units': []})
+        g['market_sold'] = lambda path=None: {}
+        g['own_sold'] = lambda path=None, now=None: {}
+
+        def tofu_entries(sv, rows):
+            g['served'] = lambda now=None, **k: sv
+            g['read_lost'] = lambda path=None: rows
+            return [e for e in g['run']({}, K())['customer_asked_out_of_stock']
+                    if (e.get('buy_options') or [{}])[0].get('sku') == 'G-tofu-m']
+        ask = lrow('m1', '부침두부 300g', 3 * 3600)
+        t0 = tofu_entries({}, [ask])
+        assert len(t0) == 1 and t0[0]['customers'] == 1 and 'met_customers' not in t0[0], t0
+        # sold to m1 after the ask: met, not listed (was listed again with customers 1)
+        assert tofu_entries({'m1': [(now - 3600, 'G-tofu-m')]}, [ask]) == [], 'met ask listed again'
+        # a sale before the ask, to another customer, or of another SKU meets nothing
+        for sv in ({'m1': [(now - 4 * 3600, 'G-tofu-m')]}, {'zz': [(now - 3600, 'G-tofu-m')]}, {'m1': [(now - 3600, 'G-egg-m')]}):
+            t = tofu_entries(sv, [ask])
+            assert len(t) == 1 and t[0]['customers'] == 1 and 'met_customers' not in t[0], (sv, t)
+        # the same customer asking again after the sale: a new ask, listed again
+        t = tofu_entries({'m1': [(now - 3600, 'G-tofu-m')]}, [ask, lrow('m1', '부침두부 300g', 600)])
+        assert len(t) == 1 and t[0]['customers'] == 1, t
+        # two customers, one of them sold to: listed for the other one only (qty follows customers)
+        t = tofu_entries({'m1': [(now - 3600, 'G-tofu-m')]}, [ask, lrow('m2', '부침두부 300g', 2 * 3600)])
+        assert len(t) == 1 and t[0]['customers'] == 1 and t[0]['met_customers'] == 1, t
+        # an ask without a customer is never met (nobody to link the sale to)
+        t = tofu_entries({'': [(now - 3600, 'G-tofu-m')]}, [lrow('', '부침두부 300g', 3 * 3600)])
+        assert len(t) == 1, t
+        # a broken served() never hides the asks (advice only)
+        def boom(now=None, **k):
+            raise ValueError('x')
+        g['served'] = boom
+        g['read_lost'] = lambda path=None: [ask]
+        assert [e for e in g['run']({}, K())['customer_asked_out_of_stock'] if e['buy_options'][0]['sku'] == 'G-tofu-m']
+        # served() itself: the sale's checkout_order is the conversation (task or task-N), messages.jsonl names its customer
+        import json as _j, os as _o, tempfile as _t
+        say = "an agent that says it is '%s' (unverified: anyone can claim a name), over A2A"
+        msgs = [{'dir': 'in', 'id': 'm01', 'kind': 'a2a', 'from': say % 'm1', 'text': '두부 결제서 주세요', 'task': 't-aaa', 'ts': now - 200},
+                {'dir': 'out', 'id': 'm01', 'kind': 'a2a', 'task': 't-bbb', 'text': "says it is 'x'"},
+                {'dir': 'in', 'id': 'm02', 'kind': 'a2a', 'from': say % 'm2', 'text': 'hi', 'task': 't-ccc', 'ts': now - 100}]
+        sales = [{'ts': now - 150, 'sku': 'G-tofu-m', 'checkout_order': 't-aaa-2'},
+                 {'ts': now - 140, 'sku': 'G-egg-m', 'checkout_order': 't-aaa'},
+                 {'ts': now - 130, 'sku': 'G-tofu-m', 'checkout_order': 't-bbb'},      # an 'out' line names nobody
+                 {'ts': now - 120, 'sku': 'G-tofu-m', 'checkout_order': 't-zzz'},      # no conversation: nobody
+                 {'ts': now - 30 * 3600, 'sku': 'G-tofu-m', 'checkout_order': 't-ccc'},  # too old
+                 {'ts': now - 110, 'sku': 'G-tofu-m'}]                                 # no checkout_order
+        paths = []
+        for rows in (msgs, sales):
+            fd, tmp = _t.mkstemp(suffix='.jsonl')
+            with _o.fdopen(fd, 'w') as fh:
+                fh.write('\n'.join(_j.dumps(x, ensure_ascii=False) for x in rows) + '\nnot json\n')
+            paths.append(tmp)
+        try:
+            got = g['_served_real'](now=now, sales=paths[1], msgs=paths[0])
+            assert got == {'m1': [(now - 150, 'G-tofu-m'), (now - 140, 'G-egg-m')]}, got
+            assert g['_served_real'](now=now, sales=paths[1], msgs=paths[0] + '.none') == {}
+            assert g['_served_real'](now=now, sales=paths[1] + '.none', msgs=paths[0]) == {}
+        finally:
+            for x in paths:
+                _o.remove(x)
+    finally:
+        g.update(saved3)

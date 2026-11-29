@@ -10,6 +10,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from datetime import datetime
 import re
 import sys
 import tempfile
@@ -123,6 +124,10 @@ def complete(self, messages, max_tokens=4000, timeout=180):
         last = messages[-1]['content'] if done else ''
         said = ' '.join(m['content'] for m in messages if m['role'] == 'assistant')
         offer = ('찾으신 소량은 없지만 가장 가까운 배추김치 2kg B등급 8,534크레딧이 있어요. 원하시면 말씀해 주세요.' if '대체' in text
+                 else '배추김치 2kg B등급 8,534크레딧 1개 있어요. 재고명에 브랜드가 없어 종가 제품인지는 확인할 수 없는데, '
+                      '이 상품으로 괜찮으시면 말씀해 주세요.' if '확인남음' in text
+                 else '배추김치 2kg B등급 8,534크레딧, C등급 6,100크레딧이 있어요. 어느 쪽을 원하시면 말씀해 주세요. '
+                      '선택하시면 결제서를 발급해 드릴게요.' if '선택남음' in text
                  else '배추김치 2kg B등급 8,534크레딧 1개 있어요. 결제서를 발급해 드릴까요?')
         if done == 0:
             step = ('check_item_inventory', {})
@@ -295,6 +300,72 @@ class CustomerFlow(unittest.TestCase):
         self.assertEqual(len(ISSUED), n0)                                 # never a substitute on its own
         self.assertIn('가장 가까운', out['agent_says'])
         self.assertEqual(len(self.backs()), b0)
+
+    # 11/28 v14 review I1 / live 11/29 m0fdc74: a first answer that still asks the customer something (which one, is a
+    # substitute or an unchecked condition fine) goes as written; the back made the model issue before the choice.
+    def test_first_reply_waiting_on_the_customer_is_not_sent_back(self):
+        for word in ('확인남음', '선택남음'):
+            n0, b0 = len(ISSUED), len(self.backs())
+
+            async def go():
+                async with self.client() as c:
+                    return await Customer(c).talk('nocha12', f'배추김치 2kg 재고 있으면 결제서 부탁합니다 첫답 {word}',
+                                                  new_conversation=True)
+            out = run(go())
+            self.assertEqual(len(ISSUED), n0, word)                       # no checkout before the customer answers
+            self.assertEqual(len(self.backs()), b0, word)                 # and no send-back
+            self.assertIn('말씀해 주세요', out['agent_says'], word)
+
+    def test_pending_words_real_first_replies(self):
+        """The 8 live first_reply_checkout_back replies of 11/29 (react.jsonl): 7 still asked the customer."""
+        now = datetime(2026, 11, 30, 1, 0, tzinfo=cd.KST).timestamp()
+        waiting = (
+            '조회 정보만으로 동서 제품인지 또는 50T 구성인지는 확인할 수 없습니다. B등급 1개는 2,840크레딧, 12/13 06:15 KST까지이며 '
+            'C등급 8개는 각 2,451크레딧이에요. 원하시면 이 재고로 서명된 결제서를 발급해 드릴게요.',
+            '같은 포장의 계란20구는 C등급으로, 12/03 09:39까지이며 가격은 5,410크레딧입니다. 이 상품으로 괜찮으시면 말씀해 주이소.',
+            '현재 재고명은 ‘그릭요거트450g×2개’이며 B등급, 9,600크레딧, 12/03 01:22 KST까지입니다. 재고 표기에는 브랜드가 없어 '
+            '후디스 제품인지는 확인할 수 없는데, 이 상품으로 괜찮으시면 결제서를 발급해 드릴게요.',
+            '계란20구 C등급은 5,410크레딧이며 12/03 05:50 KST까지입니다. 난각번호 1번·무항생제·유정란 여부는 재고 정보에서 확인되지 '
+            '않습니다. 이 계란20구로 괜찮으시면 말씀해 주세요.',
+            '지난번 찾으시던 둥굴레차는 마음에 드는 걸 찾으셨어요? 지금 둥굴레차 50T 60g이 C등급으로 있으며 12/09 17:19 KST까지이고 '
+            '가격은 2,125크레딧입니다. 이 제품으로 진행을 원하시면 알려주세요.',
+            '취나물 1개, 12/02 17:50 KST까지, 1,832크레딧입니다. 이 상품으로 괜찮으시면 말씀해 주세요.',
+            '실큰두부 300g 1팩 B등급은 3,000크레딧이고 11/30 08:40 KST까지예요. 더 저렴한 C등급은 1,320크레딧이고 11/30 01:40 '
+            'KST까지예요. 어느 쪽을 원하시면 말씀해 주세요. 선택하시면 결제서를 발급해 드릴게요.',
+            '게시글의 실큰두부 300g 1팩은 C등급, 12/02 03:13까지이고 가격은 880원이에요. 이 제품으로 괜찮으시면 말씀해 주세요. '
+            '원하시면 다음 답장에서 결제서를 발급해 드리겠습니다.',
+            # a unit under 12 h: issued only once the customer agrees (sales 1/3)
+            '실큰두부 300g 1팩 B등급 3,000크레딧, 11/30 08:40 KST까지예요. 결제서를 발급해 드릴까요?',
+            '실큰두부 300g 1팩 B등급 3,000크레딧, 약 7시간 남았어요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧이에요. 몇 개 드릴까요? 결제서를 발급해 드릴까요?',
+            # review c1130 I1: under 12 h in other wordings (live e278b1f6 '약 11.3시간')
+            '실큰두부 B등급 3,000크레딧, 소비기한까지 약 3.9시간이에요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧, 약 11.3시간 남았어요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧, 3시간 4분 남았어요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧, 40분 남았어요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧, 소비기한 12시간 이내예요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧, 11월 30일 08:40까지예요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧, 오늘 08:40까지예요. 결제서를 발급해 드릴까요?',
+            '실큰두부 B등급 3,000크레딧, 11월 30일 오전 9시까지예요. 결제서를 발급해 드릴까요?')
+        for t in waiting:
+            self.assertTrue(cd.pending(t, now), t)
+            self.assertFalse(cd.offered_not_issued(t, now), t)
+        plain = ('메밀소바 B등급 5,625크레딧이에요. 결제서를 발급해 드릴까요?',
+                 '배추김치 2kg B등급 8,534크레딧 1개 있어요. 결제서를 발급해 드릴까요?',
+                 '실큰두부 300g 1팩 B등급 3,000크레딧, 12/02 08:40 KST까지예요. 결제서를 발급해 드릴까요?',
+                 '커피 200g B등급 11,250크레딧, 12/11 22:11까지예요. 원하시면 말씀해 주세요.',
+                 '실큰두부 B등급 3,000크레딧, 12시간 이상 남았어요. 결제서를 발급해 드릴까요?',
+                 '실큰두부 B등급 3,000크레딧, 약 30시간 남았어요. 결제서를 발급해 드릴까요?',
+                 '실큰두부 B등급 3,000크레딧, 12월 3일 08:40까지예요. 결제서를 발급해 드릴까요?',
+                 '실큰두부 B등급 3,000크레딧, 내일 오후 3시까지예요. 결제서를 발급해 드릴까요?')
+        for t in plain:
+            self.assertFalse(cd.pending(t, now), t)
+            self.assertTrue(cd.offered_not_issued(t, now), t)
+        # the same date read at another time: 11/30 08:40 is far ahead on 11/28, past (not near) on 12/01
+        t = plain[2].replace('12/02', '11/30')
+        self.assertTrue(cd.offered_not_issued(t, datetime(2026, 11, 28, 1, 0, tzinfo=cd.KST).timestamp()))
+        self.assertTrue(cd.offered_not_issued(t, datetime(2026, 12, 1, 1, 0, tzinfo=cd.KST).timestamp()))
+        self.assertFalse(cd.offered_not_issued(t, now))
 
     def test_later_reply_in_a_conversation_is_not_sent_back(self):
         n0, b0 = len(ISSUED), len(self.backs())

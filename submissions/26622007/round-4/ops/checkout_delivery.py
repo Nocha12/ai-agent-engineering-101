@@ -233,10 +233,79 @@ def buy_now(text):
     return bool(ASK_NOW.search(t)) and not DEFER.search(t)
 
 
-def offered_not_issued(reply):
-    """The reply offers a checkout to come ("발급해 드릴까요?", "원하시면 말씀해 주세요") and no substitute / nearest item."""
+# 11/28 v14 review I1 + live first_reply_checkout_back 11/29 (8 sent back, 7 still waiting on the customer): a reply
+# that still asks the customer something - which one (m0fdc74 "어느 쪽을 원하시면 … 선택하시면", B and C tofu both under
+# 12 h; the back made the model issue B before the customer chose), whether a substitute or an unverified condition is
+# fine ("이 상품으로 괜찮으시면 말씀해 주세요", "확인할 수 없습니다"), or any other question - goes as written, never back.
+# A unit under 12 h is issued only after the customer agrees (sales 1/3, 70c085af): a date/hour under 12 h ahead in the
+# reply is a question left too. Only a plain offer of the stocked item ("발급해 드릴까요?", "원하시면 말씀해 주세요")
+# goes back.
+PENDING = re.compile(r'괜찮으(?:시면|실까요|세요|신가요|시겠|실지|신지|시다면)|괜찮을까요|괜찮나요|(?:이어도|여도|라도)\s*(?:괜찮|되|상관)'
+                     r'|어느\s*(?:쪽|것|걸|상품|단위|등급|제품|거)|어떤\s*(?:것|걸|쪽|상품|단위|등급|규격|제품|거)|선택(?:하시|해\s*주)|골라\s*주'
+                     r'|확인(?:할|해\s*드릴)?\s*수\s*없|확인(?:되지|이\s*안|이\s*어렵)|알\s*수\s*없|맞는지|맞으신지|맞으(?:실까요|신가요)|동의|몇\s*(?:개|팩|봉|병|마리|단|모|kg|g)'
+                     # review c1130 I1: under 12 h in any wording - 약 3.9시간, 11.3시간, 3시간 4분, 40분 남았, 12시간 이내
+                     r'|(?<![\d.])(?:\d|1[01])(?:\.\d+)?\s*시간(?!\s*(?:이상|넘|초과|넉넉))'
+                     r'|(?<![\d.])\d{1,3}\s*분\s*(?:미만|안|남|이내|뒤|후|정도|가량|쯤)|12\s*시간\s*(?:미만|이내|안|이하|내)|임박')
+WHEN = re.compile(r'(?<!\d)(1[0-2]|0?[1-9])/([0-3]?\d)\s+([0-2]?\d):([0-5]\d)')
+# 11월 30일 08:40, 11월 30일 오후 3시; 오늘/내일 08:40, 오늘 밤 9시 (review c1130 I1)
+WHEN_KO = re.compile(r'(?<!\d)(1[0-2]|0?[1-9])\s*월\s*([0-3]?\d)\s*일(?:\s*\(?[월화수목금토일]\)?)?\s*'
+                     r'(오전|오후|아침|새벽|낮|저녁|밤)?\s*([0-2]?\d)\s*(?::\s*([0-5]\d)|시)')
+WHEN_DAY = re.compile(r'(오늘|내일|금일|명일)\s*(오전|오후|아침|새벽|낮|저녁|밤)?\s*([0-2]?\d)\s*(?::\s*([0-5]\d)|시)')
+PM = ('오후', '저녁', '밤', '낮')
+NEAR_H = 12
+
+
+def _hour(h, part):
+    h = int(h)
+    if part in PM and h < 12 and not (part == '낮' and h >= 11):
+        h += 12
+    return h
+
+
+def _soon(r, now):
+    """A date-hour in the reply (MM/DD HH:MM, KST) between now and NEAR_H hours ahead."""
+    t = datetime.fromtimestamp(now, KST)
+    near = lambda at: now - 600 <= at <= now + NEAR_H * 3600
+    days = [(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))) for m in WHEN.finditer(r)]
+    days += [(int(m.group(1)), int(m.group(2)), _hour(m.group(4), m.group(3)), int(m.group(5) or 0)) for m in WHEN_KO.finditer(r)]
+    for mo, d, h, mi in days:
+        for y in (t.year - 1, t.year, t.year + 1):     # 12/31 asked on 01/01 and the other way round
+            try:
+                if near(datetime(y, mo, d, h, mi, tzinfo=KST).timestamp()):
+                    return True
+            except ValueError:
+                continue
+    for m in WHEN_DAY.finditer(r):
+        base = t + timedelta(days=0 if m.group(1) in ('오늘', '금일') else 1)
+        try:
+            at = base.replace(hour=_hour(m.group(3), m.group(2)), minute=int(m.group(4) or 0), second=0, microsecond=0)
+        except ValueError:
+            continue
+        if near(at.timestamp()):
+            return True
+    return False
+
+
+def pending(reply, now=None):
+    """The reply still waits on the customer: a choice, a confirmation, a condition it could not check, a question
+    other than the offer itself, or a unit under 12 h."""
     r = str(reply or '')[:4000]
-    return bool(OFFER.search(r)) and not OTHER.search(r)
+    if PENDING.search(r):
+        return True
+    for s in re.split(r'(?<=[?？])|[.!。\n]', r):
+        if ('?' in s or '？' in s) and not OFFER.search(s):
+            return True                                 # another question ("마음에 드는 걸 찾으셨어요?")
+    try:
+        return _soon(r, time.time() if now is None else now)
+    except (OverflowError, OSError, ValueError):
+        return True                                     # unreadable: as written
+
+
+def offered_not_issued(reply, now=None):
+    """The reply offers a checkout to come ("발급해 드릴까요?", "원하시면 말씀해 주세요"), no substitute / nearest item,
+    and nothing left to ask the customer."""
+    r = str(reply or '')[:4000]
+    return bool(OFFER.search(r)) and not OTHER.search(r) and not pending(r, now)
 
 
 UNIT = re.compile(r'u-[0-9a-f]{6,32}')

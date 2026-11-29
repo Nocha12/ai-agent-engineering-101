@@ -23,6 +23,8 @@ HTTP_SECS = 4
 LOST = 'logs/lost_deals.jsonl'
 SOLD = 'ops/best_sellers_data.json'   # market-wide sales (ledger), refreshed by the operator's cron
 OWN = 'logs/sales.jsonl'            # our own settled sales (payment_ledger cron): refill = cover - held
+MSGS = 'logs/messages.jsonl'        # the conversations: who a sale went to (sales checkout_order = task or task-N)
+MSGS_TAIL = 8 << 20                 # bytes of messages.jsonl read for that (2.6 MB on 11/30)
 COVER_H = 6                         # refill holds our sales of the next 6 h (24 h sales x 6/24, up), not a whole day: 11/27
                                     # 19:02-19:04 tofu sold 22 / held 11 got qty 4 twice in one window (8 bought); supply windows
                                     # open about every 20 min and C units expire in hours (7 C tofu at 0.7 h, floor < cost)
@@ -170,6 +172,62 @@ def own_sold(path=OWN, now=None, hours=LOOKBACK_H):
 
 
 _own_sold_real = own_sold
+
+_SAYS = re.compile(r'"from": "an agent that says it is \'([^\'"]{1,60})\'')
+_TASK = re.compile(r'"task": "([0-9A-Za-z][0-9A-Za-z_.:-]{0,79})"')
+
+
+def served(now=None, hours=LOOKBACK_H, sales=OWN, msgs=MSGS):
+    """{customer: [(ts, sku), ...]}: our settled sales of the last `hours` with the customer they went to - the sale's
+    checkout_order is the conversation (task, or task-2 ... for a later checkout in it) and messages.jsonl names who
+    wrote in that conversation. 11/28 20:02 (main repro): one customer's ask stayed in customer_asked_out_of_stock
+    after we bought the item and sold it to that customer (stock 0 -> 1 -> 0 made it a candidate again), so the same
+    ask was bought for again in the next supply window. Only a sale to the customer who asked counts as that ask
+    met; a sale to another customer, or one we cannot link, meets nothing (deploy6 C1). {} when unreadable."""
+    now = _clock() if now is None else now
+    who = {}
+    try:
+        with open(msgs, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - MSGS_TAIL))
+            data = f.read().decode('utf-8', 'replace')
+    except OSError:
+        return {}
+    for line in data.splitlines():
+        if '"dir": "in"' not in line:
+            continue
+        m, t = _SAYS.search(line), _TASK.search(line)
+        if m and t:
+            who[t.group(1)] = m.group(1)
+    if not who:
+        return {}
+    out = {}
+    try:
+        lines = open(sales, encoding='utf-8', errors='replace').read().splitlines()[-5000:]
+    except OSError:
+        return {}
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(r, dict):
+            continue
+        ts, sku, co = r.get('ts'), r.get('sku'), r.get('checkout_order')
+        if type(ts) not in (int, float) or not math.isfinite(ts) or not isinstance(sku, str) or not sku \
+                or not isinstance(co, str) or not now - hours * 3600 <= ts <= now + 60:
+            continue
+        c = who.get(co)
+        if c is None:
+            base = re.sub(r'-\d{1,3}$', '', co)          # task-2: a later checkout of the same conversation
+            c = who.get(base) if base != co else None
+        if c:
+            out.setdefault(c, []).append((float(ts), sku))
+    return out
+
+
+_served_real = served
 
 
 def out_of_stock(r):
@@ -359,7 +417,7 @@ def held_by_sku(inv, now):
     return out
 
 
-def asked_out_of_stock(lost, foods, held, now, sold=None):
+def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None):
     """Group recent out-of-stock asks by the item text (asks refusing substitutes apart) and attach the catalog food
     SKUs that match it best: matching letters minus letters glued on that the customer did not write ('생깻잎김치' for
     '생깻잎'); then a size the customer wrote; then fewer unmatched name words; [small amount asked: smaller known
@@ -367,6 +425,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
     only gets names where nothing is glued after the customer's words (origin, brand, words before it are fine:
     '충남 금산 생깻잎 200g', '흰우유' yes, '생깻잎김치' no); one refusal counts for that customer's every ask of the item, else buy_options [] (substitutes_refused)."""
     sold = sold or {}
+    served_to = served_to if isinstance(served_to, dict) else {}
     foods = [x for x in foods if isinstance(x.get('sku'), str)]
     by_sku = {x['sku']: x for x in foods}
     groups, rows = {}, []
@@ -414,7 +473,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
         g = groups.setdefault((key, refused), {'asks': 0, 'customers': set(), 'last': 0, 'items': [], 'sku': sku if sku in by_sku else None,
                                                'refused': refused, 'small': False, 'words': [], 'sizes': set(), 'heads': set(),
                                                'key': key, 'exact': False, 'must': set(), 'prefer': set(),
-                                               'size': [], 'exact_last': 0, 'heads2': set()})
+                                               'size': [], 'exact_last': 0, 'heads2': set(), 'when': {}})
         g['exact'] = g['exact'] or r['_exact']
         if r['_exact']:                                 # review M2: the time of the exact ask itself
             g['exact_last'] = max(g['exact_last'], ts)
@@ -433,6 +492,8 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
         g['asks'] += 1
         if r.get('customer'):
             g['customers'].add(str(r['customer']))
+            c = str(r['customer'])
+            g['when'][c] = max(g['when'].get(c, 0), ts)   # met only by a sale after this customer's last ask of it
         g['last'] = max(g['last'], ts)
         if item and item not in g['items'] and len(g['items']) < 3:
             g['items'].append(item)
@@ -558,6 +619,8 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
             e['asks'] += g['asks']
             e['_last'] = max(e['_last'], g['last'])
             e['_who'] |= g['customers']
+            for c, t in g['when'].items():
+                e['_when'][c] = max(e['_when'].get(c, 0), t)
             e['_sizes'] |= g['sizes']
             e['_iw'] |= _ask_words(g)
             e['_exact'] = e['_exact'] and bool(g['sku'])
@@ -571,7 +634,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
                 e['small_pack_asked'] = True
             continue
         e = {'asked': g['items'][:3], 'asks': g['asks'], 'customers': len(g['customers']), '_who': set(g['customers']),
-             '_both': len(both.get(g['key'], ())),
+             '_both': len(both.get(g['key'], ())), '_when': dict(g['when']),
              '_last': g['last'], '_sizes': set(g['sizes']), '_iw': _ask_words(g), '_exact': bool(g['sku']),
              '_must': set(g['must']), '_prefer': set(g['prefer']), '_size': list(g['size']),
              'buy_options': opts}
@@ -586,6 +649,20 @@ def asked_out_of_stock(lost, foods, held, now, sold=None):
         if opts:
             seen[top] = e
         out.append(e)
+    met_all = []
+    for e in out:
+        when = e.pop('_when', {})
+        skus = {o.get('sku') for o in e.get('buy_options') or [] if o.get('sku')}
+        met = {c for c in e['_who'] if any(s in skus and t >= when.get(c, float('inf')) for t, s in served_to.get(c, ()))}
+        if met:                                         # sold to that customer after the ask: that ask is met
+            e['_who'] -= met
+            e['customers'] = len(e['_who'])
+            e['_both'] = max(0, e.get('_both', 0) - len(met))
+            e['met_customers'] = len(met)
+            if not e['_who']:
+                met_all.append(e)                       # every customer who asked it has bought it since: not listed
+    if met_all:
+        out = [e for e in out if not any(e is m for m in met_all)]
     out.sort(key=lambda x: (-max(x['customers'], x.get('_both', 0)), -x['asks']))   # all who asked the item (r10 M2)
     listed = []
     for e in out:
@@ -720,7 +797,11 @@ def run(args, kit):
     except Exception:                                   # refill is advice; a bad file never hides the rest
         mine = {}
     try:
-        asked = asked_out_of_stock(read_lost(), foods, held, _clock(), market_sold())
+        try:
+            met = served(now=_clock())
+        except Exception:                               # advice only: an unreadable log meets nothing
+            met = {}
+        asked = asked_out_of_stock(read_lost(), foods, held, _clock(), market_sold(), met)
     except Exception as e:                              # a bad log line must not hide the catalog
         asked = {'error': type(e).__name__ + ': ' + str(e)[:120]}
     # refill (review M2): food SKUs of the catalog only; a SKU an asked item lists is marked asked (re-review I-2)
