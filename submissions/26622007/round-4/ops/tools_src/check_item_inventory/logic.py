@@ -738,8 +738,9 @@ def norm(text):
 
 
 # one food written two ways: the asked name and the shelf name read the same (11/27 aa298e19 15:04: '실크두부 300g' found
-# nothing while 실큰두부 300g x 11 was in stock). Only the whole word: 실크 alone (실크 스카프) stays as it is
-NAME_SAME = (('실크두부', '실큰두부'),)
+# nothing while 실큰두부 300g x 11 was in stock). Only the whole word: 실크 alone (실크 스카프) stays as it is.
+# 달걀 is 계란 (11/27 20:15 m069607 '달걀 20구' found nothing and heard '재고가 없습니다' with 30 계란 20구 held)
+NAME_SAME = (('실크두부', '실큰두부'), ('달걀', '계란'))
 
 
 SIZE_WORD = re.compile(r'^\d+(?:\.\d+)?(?:kg|g|l|ml|구|개입|입|팩|개|병|봉|매|t)?$', re.I)
@@ -776,6 +777,113 @@ def named(asked, name):
     if len(q) >= 2:
         return q in norm(name)
     return bool(re.fullmatch('[가-힣]', q)) and any(t.endswith(q) for t in re.findall(r'[가-힣]+', str(name or '')))
+
+
+def _has_word(w, h, bare):
+    """w in the name h; a word with a digit (60g, 20구, 100T) only whole within a word of the name (bare), outside brackets: 1kg is not 1.1kg, 5개 is not
+    15개, and 고춧가루 3kg(1kgx3개) or …(구매시 1kg 증정) is not 1kg (review r1 C1)."""
+    if not re.search(r'\d', w):
+        return w in h
+    return any(re.search(r'(?<![\d.])' + re.escape(w) + r'(?![\d.])', t) for t in bare)
+
+
+def all_words(asked, name):
+    """Every word of the asked name (two or more, each two letters or more, one with two Korean letters) is in the
+    catalog name: '둥굴레차 60g' is '동서 둥굴레차 50T 60g' (11/29 19:30 m86a423 heard '지금은 이 물건이 없어요' with 3
+    held). The catalog name only, never the shorter shown name (review r1 I1: 돼지고기 150g is not 족발)."""
+    ws = [norm(w) for w in re.split(r'[\s/·,()\[\]]+', str(asked or '')) if norm(w)]
+    if len(ws) < 2 or any(len(w) < 2 for w in ws) or not any(re.search('[가-힣]{2}', w) for w in ws) or not name:
+        return False
+    bare = [norm(t) for t in re.split(r'[\s/·,]+', re.sub(r'\([^)]*\)|\[[^\]]*\]', ' ', str(name))) if norm(t)]
+    h = norm(name)
+    return all(_has_word(w, h, bare) for w in ws)
+
+
+def find(asked, units, shown):
+    """(units, how) of the asked item, the first rule that finds any: SKU id or words of the catalog name (as before,
+    how None), then the whole name we show (11/29: '둥굴레차60g' is how we name '동서 둥굴레차 50T 60g' and found 0 of it;
+    only all of it, review r1 I1), then every word of the catalog name (how 'words': the agent checks it is the same
+    product, review r1 I1). A name that found units before finds the same units."""
+    q = norm(asked)
+    for how, hit in ((None, lambda u: u['sku'] == asked), (None, lambda u: named(asked, u.get('name'))),
+                     ('shown', lambda u: bool(q) and q == norm(shown.get(u['sku']))),
+                     ('words', lambda u: all_words(asked, u.get('name')))):
+        mine = [u for u in units if hit(u)]
+        if mine:
+            return mine, how
+    return [], None
+
+
+LONG_MIN = 12                  # h: shorter than this (or grade C, or 떨이) is 임박, as agent_kit_records.LONG_MIN
+LONG_NOTE = ('longest: C·떨이가 아니고 남은 기한이 가장 긴 unit(목록 밖일 수 있음). 손님이 C등급·기한 임박을 빼 달라거나 기한 넉넉한 '
+             '것을 원하면 이 unit을 먼저 안내·발급합니다. 손님 조건은 args {sku, not_grades:[등급], min_hours:시간, longest:true}로 '
+             '다시 조회하면 맞는 unit부터 나옵니다')
+MATCH_NOTE = ('match: 카탈로그 이름과 똑같지는 않고, 우리가 보여 주는 짧은 이름(shown)이나 손님 말의 단어가 모두 들어간(words) 품목입니다. '
+              'full_names로 손님이 말한 것과 같은 상품·맛·포장인지 보고, 다르면 "그건 없고 이건 있다"고 있는 상품을 사실대로 안내합니다')
+FIT_NOTE = ('fit: 손님 조건(not_grades 뺄 등급, min_hours 최소 남은 시간)에 맞는 unit 수 n. 맞는 unit이 앞에 남은 기한이 긴 순서로 '
+            '오고, 조건 밖 unit에는 fits:false가 붙습니다. 맞는 unit이 있으면 그 unit으로 내고, fits:false unit은 결제서를 먼저 내지 '
+            '말고 n이 0이면 맞는 게 없다고 사실대로 말한 뒤 손님이 고르면 냅니다')
+
+
+def cond_args(args):
+    """({not_grades, min_hours, longest}, ignored keys): the customer's conditions as the agent passed them. 'C등급' is
+    C and '24' is 24 (review r1 M3); a value still unread is named in ignored, never dropped without a word."""
+    c, ignored = {}, []
+    ng = args.get('not_grades')
+    if ng is not None:
+        if isinstance(ng, str):
+            ng = re.split(r'[\s,/·]+', ng)
+        got = []
+        for g in ng if isinstance(ng, list) else []:
+            t = re.sub(r'\s|등급|급|grade', '', str(g), flags=re.I).upper() if isinstance(g, str) else ''
+            if t in ('A', 'B', 'C'):
+                got.append(t)
+            elif isinstance(g, str) and not g.strip():
+                continue
+            else:
+                ignored.append('not_grades')
+        if got:
+            c['not_grades'] = sorted(set(got))
+        elif 'not_grades' not in ignored:
+            ignored.append('not_grades')
+    mh = args.get('min_hours')
+    if mh is not None:
+        if isinstance(mh, str):
+            m = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(?:h|시간)?\s*', mh)
+            mh = float(m.group(1)) if m else None
+        if not isinstance(mh, bool) and isinstance(mh, (int, float)) and math.isfinite(mh) and 0 < mh <= 24 * 365:
+            c['min_hours'] = int(mh) if float(mh).is_integer() else mh
+        else:
+            ignored.append('min_hours')
+    lo = args.get('longest')
+    if lo is True:
+        c['longest'] = True
+    elif lo is not None and lo is not False:
+        ignored.append('longest')
+    return c, sorted(set(ignored))
+
+
+def fits(u, cond, now):
+    """The unit meets the customer's conditions; an undated unit never meets min_hours (no date, no promise: r1 M2)."""
+    h = hours_left(u, now)
+    if str(u.get('grade') or '?')[:8].upper() in cond.get('not_grades', ()):
+        return False
+    return not ('min_hours' in cond and (h is None or h < cond['min_hours']))
+
+
+def good(u, now, on_clear=False):
+    """Not C, not on 떨이 as the answer shows it (on_clear), dated LONG_MIN h or more: what a customer who leaves out
+    C·임박 can be offered. Undated units are left out: no date, no '넉넉하다' (review r1 M2, M4)."""
+    if str(u.get('grade') or '?')[:8].upper() == 'C' or on_clear:
+        return False
+    h = hours_left(u, now)
+    return h is not None and h >= LONG_MIN
+
+
+def longer(u, now):
+    """Sort key, longest-dated first when reversed: undated last, then hours, then grade A (as held_result, r1 M4)."""
+    h = hours_left(u, now)
+    return (h is not None, h or 0, str(u.get('grade') or '')[:1].upper() == 'A')
 
 
 CLEAR_NOTE = ('기한 임박 할인: clearance는 "SKU 등급 할인가격/최저가 남은시간"이고 손님께는 할인 가격으로 그 price를 먼저 말합니다(곧 버리게 되는 재고). private_checkout을 price 없이 내면 '
@@ -893,7 +1001,8 @@ def answer(args, kit):
     units, expired = live(inv, now)
     if asked:
         names_shown = shop_names(units)    # what is on sale, as the forum and the card name it (M4, r3 I5)
-        mine = [u for u in units if u['sku'] == asked] or [u for u in units if named(asked, u.get('name'))]
+        mine, how = find(asked, units, names_shown)
+        cond, ignored = cond_args(args)
         def clear_first(u):
             try:
                 lr = clear_ratio(u, now)
@@ -902,6 +1011,10 @@ def answer(args, kit):
             return 0 if lr and lr[1] <= CLEAR_HALF else 1
         mine.sort(key=lambda u: (clear_first(u), str(u.get('grade') or '?'),     # clearance units are cut last (review M6)
                                  hours_left(u, now) if hours_left(u, now) is not None else 1e9))
+        if cond:                                        # 11/29 retention: the units that fit the customer come first
+            keep = mine[:]
+            mine.sort(key=lambda u: (not fits(u, cond, now),
+                                     tuple(-x for x in longer(u, now)) if fits(u, cond, now) else (keep.index(u),)))
         items = [{'unit': str(u.get('unit'))[:40], 'sku': str(u['sku'])[:20], 'name': names_shown[u['sku']],
                   'grade': str(u.get('grade') or '?')[:8], 'cost': num(u.get('cost')), 'floor': floor(u.get('cost')),
                   'hours_left': hours_left(u, now), 'list_price': num(u.get('list_price')) or None} for u in mine[:ITEMS]]
@@ -941,7 +1054,11 @@ def answer(args, kit):
         shown = {}
         for (s, g), f in gf.items():
             shown[(s, g)] = quote_prices(q, s, {g2: f2 for (s2, g2), f2 in gf.items() if s2 == s}, now).get(g)
-        on_clear = False
+        on_clear, cl_units = False, set()
+        for u in mine:                                  # 떨이 as the answer shows it, for longest (review r1 M4)
+            pr = shown.get((u['sku'], str(u.get('grade') or '?')[:8]))
+            if cash_clear(clear_safe(u, pr, now), pr, unit_cash(q, u, now)):
+                cl_units.add(id(u))
         for it, u in zip(items, mine):
             it['price'] = shown.get((it['sku'], it['grade']))
             cash = unit_cash(q, u, now)
@@ -977,6 +1094,29 @@ def answer(args, kit):
             else:
                 out['note'] = '이 이름·SKU와 맞는 재고가 없습니다. 다른 이름으로 들여놨을 수 있으니 args {}로 전체 재고를 확인하세요'
         fit_full(out, full_names(mine))                 # 11/29 e8dc1f1b; the new fields give way before any unit
+
+        def room(**kv):                                 # only in room left after the names: never a name or a unit
+            trial = dict(out, **kv)
+            if len(json.dumps(trial, ensure_ascii=False)) <= LIMIT:
+                out.update(kv)
+                return True
+            return False
+        if how and mine:                                # review r1 I1: a shown name or the words, not the catalog name
+            room(match=how, note_match=MATCH_NOTE) or room(match=how)
+        if cond and mine:                               # the customer's conditions, asked for
+            fit = dict({k: v for k, v in cond.items() if k != 'longest'}, n=sum(1 for u in mine if fits(u, cond, now)))
+            marked = [dict(it, fits=False) if not fits(u, cond, now) else it for it, u in zip(out['items'], mine)]
+            room(items=marked, fit=fit, note_fit=FIT_NOTE) or room(items=marked, fit=fit) or room(fit=fit)
+        if ignored and items:
+            room(cond_ignored=ignored, note_cond_ignored='읽지 못한 조건 값입니다(not_grades는 A·B·C, min_hours는 시간 숫자). 다시 조회합니다')
+        if not cond and items and any(not good(u, now, id(u) in cl_units) for u in mine):
+            best = max((u for u in mine if good(u, now, id(u) in cl_units)), key=lambda u: longer(u, now), default=None)
+            if best is not None:                        # 11/29 retention: notes 62 names it, nothing gave it before
+                lo = {'unit': str(best.get('unit'))[:40], 'grade': str(best.get('grade') or '?')[:8],
+                      'hours_left': hours_left(best, now)}
+                if until(best, now):
+                    lo['until'] = until(best, now)
+                room(longest=lo, note_longest=LONG_NOTE)
         while len(json.dumps(out, ensure_ascii=False)) > LIMIT and out['items']:
             out['items'].pop()
             out['more'] = len(mine) - len(out['items'])

@@ -71,9 +71,9 @@ def test(run, kit):
     assert run({'sku': '연두부', '_inventory': silk, '_now': now}, kit)['count'] == 0         # 연두부 is not 실크두부
     none = run({'sku': '샘표 쌀소면 400g x 3개', '_inventory': water, '_now': now}, kit)
     assert none['count'] == 0 and 'similar' not in none and 'args {}' in none['note'], none
-    milk = run({'sku': '우유 190ml 24팩', '_inventory': water, '_now': now}, kit)     # words apart: offered, not matched
-    assert milk['count'] == 0 and [s['sku'] for s in milk['similar']] == ['GMILK'], milk
-    assert near['similar'][0]['name'] == '생수2L×6병,1팩' and milk['similar'][0]['name'] == '우유190ml×24팩', (near, milk)   # shared display name
+    milk = run({'sku': '우유 190ml 24팩', '_inventory': water, '_now': now}, kit)     # 11/29: every word is in the name: matched
+    assert milk['count'] == 1 and milk['items'][0]['name'] == '우유190ml×24팩' and 'similar' not in milk, milk   # (was similar only:
+    assert near['similar'][0]['name'] == '생수2L×6병,1팩', near   # 87 such answers in 48 h were told '없어요' without a SKU look)
     assert run({'sku': '400g x 3', '_inventory': {'units': [{'unit': 'a', 'sku': 'S', 'grade': 'A', 'cost': 1,
                 'name': '샘표 쌀소면 400g x 3개'}]}, '_now': now}, kit)['count'] == 1
     cola = {'units': [{'unit': 'c1', 'sku': 'PEP', 'grade': 'A', 'cost': 1, 'name': '펩시콜라 제로슈거 MAX 2'}]}
@@ -261,4 +261,97 @@ def test(run, kit):
     assert cw(sato, 28) == '정식수입 사토노유키 실큰두부 300g 1팩 상온보관' and cw(sato, 27) == '정식수입 사토노유키 실큰두부 300g 1팩'
     assert cw('aaa bbb ccc', 7) == 'aaa bbb' and cw('짧은 이름', 30) == '짧은 이름' and cw('가' * 40, 30) == '가' * 30
     assert 'note_full_cut' not in k, k                                  # nothing cut: no cut note
+    # 11/29 retention: a shown name or the customer's words must find the stock we hold (19:30 m86a423 asked
+    # '둥굴레차 60g', the agent looked up its own shown name '둥굴레차60g', got 0 and said '지금은 이 물건이 없어요' with 3 held)
+    dg = {'units': [{'unit': 'd%d' % i, 'sku': 'G0746760c', 'grade': 'C', 'cost': 1161, 'name': '동서 둥굴레차 50T 60g',
+                     'expires_at': now + (100 + i) * 3600} for i in range(3)]
+          + [{'unit': 'e%d' % i, 'sku': 'Gab7c8b3d', 'grade': 'B', 'cost': 4000,
+              'name': '한계란 난각번호 1번 계란 무항생제 유정란 20구', 'expires_at': now + 50 * 3600} for i in range(2)]}
+    for ask, sku, n in (('둥굴레차60g', 'G0746760c', 3), ('둥굴레차 60g', 'G0746760c', 3), ('동서 둥굴레차 50T', 'G0746760c', 3),
+                        ('둥굴레차 동서 50T 60g', 'G0746760c', 3), ('계란20구', 'Gab7c8b3d', 2), ('달걀 20구', 'Gab7c8b3d', 2),
+                        ('달걀', 'Gab7c8b3d', 2), ('유정란 달걀 20구', 'Gab7c8b3d', 2)):
+        got = run({'sku': ask, '_inventory': dg, '_now': now}, kit)
+        assert got['count'] == n and {i['sku'] for i in got['items']} == {sku}, (ask, got.get('count'), got.get('note'))
+    for ask in ('둥굴레차 100g', '녹차 60g', '달걀 30구', '무'):           # a word we do not hold still finds nothing
+        assert run({'sku': ask, '_inventory': dg, '_now': now}, kit)['count'] == 0, ask
+    assert run({'sku': '먹을거리 7번', '_inventory': big, '_now': now}, kit)['count'] == 3     # a name hit stays as it was
+    words_hit = run({'sku': '둥굴레차 동서 50T 60g', '_inventory': dg, '_now': now}, kit)
+    assert words_hit['match'] == 'words' and '사실대로' in words_hit['note_match'], words_hit      # words: the agent checks
+    assert run({'sku': '둥굴레차60g', '_inventory': dg, '_now': now}, kit)['match'] == 'shown'        # the whole shown name
+    # review r1 C1: a size word is the size, never part of another one; I1: never a shorter shown name or another product
+    sz = {'units': [{'unit': 's%d' % i, 'sku': 'GS%d' % i, 'grade': 'B', 'cost': 3000, 'name': n, 'expires_at': now + 90 * 3600}
+                    for i, n in enumerate(('고메 소바바 양념순살치킨 1.1kg', '돼지고기 앞다리 1.1kg', '순살고등어 1.2kg', '시금치 1.5kg',
+                                           '신라면 120g 15개', '포기김치 3kg (5만원이상 구매시 1kg 증정)', '고춧가루 3kg(1kgx3개)',
+                                           '양념 돼지갈비 500g', '족발 150g×4팩', '맥심 모카골드 제로슈거 100T'))]}
+    for ask in ('치킨 1kg', '돼지고기 1kg', '고등어 2kg', '시금치 5kg', '라면 5개', '김치 1kg', '고춧가루 1kg', '돼지고기 150g'):
+        got = run({'sku': ask, '_inventory': sz, '_now': now}, kit)
+        assert got['count'] == 0, (ask, [i['name'] for i in got['items']])
+    for ask, n in (('순살치킨 1.1kg', 'GS0'), ('고등어 1.2kg', 'GS2'), ('라면 15개', 'GS4'), ('김치 3kg', 'GS5'),
+                   ('족발 150g', 'GS8')):
+        got = run({'sku': ask, '_inventory': sz, '_now': now}, kit)
+        assert {i['sku'] for i in got['items']} == {n}, (ask, got.get('count'))
+    pork = run({'sku': '돼지고기 500g', '_inventory': sz, '_now': now}, kit)   # all of a name we show: found, and said so
+    assert pork['count'] == 1 and pork['match'] == 'shown' and '양념 돼지갈비' in pork['full_names']['GS7'], pork
+    sauce = run({'sku': '갈비 양념', '_inventory': sz, '_now': now}, kit)       # every word is in it: found, said to be words
+    assert sauce['match'] == 'words' and '양념 돼지갈비' in sauce['full_names']['GS7'], sauce
+    mx = run({'sku': '맥심 모카골드 100T', '_inventory': sz, '_now': now}, kit)    # another taste: found, but said to be words
+    assert mx['count'] == 1 and mx['match'] == 'words' and '제로슈거' in mx['full_names']['GS9'], mx
+    # review r1 M1: 달걀 = 계란 widens an old 계란 ask to a 달걀 SKU, on purpose (11/27 m069607); a 달걀-only name is found
+    eggs = {'units': [{'unit': 'k1', 'sku': 'GK1', 'grade': 'B', 'cost': 3000, 'name': '계란 20구', 'expires_at': now + 90 * 3600},
+                      {'unit': 'k2', 'sku': 'GK2', 'grade': 'B', 'cost': 3000, 'name': '달걀 대란 30구', 'expires_at': now + 90 * 3600}]}
+    assert run({'sku': '계란', '_inventory': eggs, '_now': now}, kit)['count'] == 2
+    assert {i['sku'] for i in run({'sku': '계란 30구', '_inventory': eggs, '_now': now}, kit)['items']} == {'GK2'}
+    # 11/29 retention: a customer who leaves out C or short dates hears the unit that fits first (15:16 meebce2 '기한
+    # 넉넉한 걸로' got a C egg with 6 h left while a 12/01 one was held)
+    eg = {'units': [{'unit': 'g1', 'sku': 'GE', 'grade': 'C', 'cost': 3000, 'name': '계란 20구', 'expires_at': now + 6 * 3600},
+                    {'unit': 'g2', 'sku': 'GE', 'grade': 'C', 'cost': 3000, 'name': '계란 20구', 'expires_at': now + 60 * 3600},
+                    {'unit': 'g3', 'sku': 'GE', 'grade': 'B', 'cost': 3000, 'name': '계란 20구', 'expires_at': now + 30 * 3600},
+                    {'unit': 'g4', 'sku': 'GE', 'grade': 'B', 'cost': 3000, 'name': '계란 20구', 'expires_at': now + 70 * 3600},
+                    {'unit': 'g5', 'sku': 'GE', 'grade': 'A', 'cost': 3000, 'name': '계란 20구', 'expires_at': now + 8 * 3600}]}
+    plain = run({'sku': 'GE', '_inventory': eg, '_now': now}, kit)
+    order0 = [i['unit'] for i in plain['items']]
+    assert plain['longest']['unit'] == 'g4' and plain['longest']['grade'] == 'B' and 'until' in plain['longest'], plain.get('longest')
+    assert 'longest' in plain['note_longest'] and 'C' in plain['note_longest'], plain
+    assert not any('fits' in i for i in plain['items']) and 'fit' not in plain, plain
+    f = run({'sku': 'GE', 'not_grades': ['C'], 'min_hours': 24, '_inventory': eg, '_now': now}, kit)
+    assert [i['unit'] for i in f['items']][:2] == ['g4', 'g3'], [i['unit'] for i in f['items']]   # fits first, longest first
+    assert [i.get('fits', True) for i in f['items']] == [True, True, False, False, False], f['items']
+    assert f['fit'] == {'not_grades': ['C'], 'min_hours': 24, 'n': 2} and '먼저 내지' in f['note_fit'], f
+    assert 'longest' not in f, f                                       # the fit order already says it
+    lg = run({'sku': 'GE', 'longest': True, '_inventory': eg, '_now': now}, kit)
+    assert [i['unit'] for i in lg['items']] == ['g4', 'g2', 'g3', 'g5', 'g1'] and lg['fit']['n'] == 5, lg['items']
+    none = run({'sku': 'GE', 'not_grades': 'C,B,A', '_inventory': eg, '_now': now}, kit)
+    assert none['fit']['n'] == 0 and all(i.get('fits') is False for i in none['items']), none
+    for bad in ({'not_grades': 5}, {'min_hours': 'x'}, {'min_hours': -3}, {'longest': 'yes'}, {'not_grades': ['D']}):
+        r = run(dict({'sku': 'GE', '_inventory': eg, '_now': now}, **bad), kit)            # odd args: not used, and said (r1 M3)
+        assert r['ok'] and [i['unit'] for i in r['items']] == order0 and 'fit' not in r, (bad, r)
+        assert r['cond_ignored'] == sorted(bad) and 'note_cond_ignored' in r, (bad, r.get('cond_ignored'))
+    wr = run({'sku': 'GE', 'not_grades': ['C등급'], 'min_hours': '24시간', '_inventory': eg, '_now': now}, kit)
+    assert wr['fit'] == {'not_grades': ['C'], 'min_hours': 24, 'n': 2} and 'cond_ignored' not in wr, wr   # read as written
+    nd = {'units': [{'unit': 'n1', 'sku': 'GN', 'grade': 'B', 'cost': 3000, 'name': '두부'},
+                    {'unit': 'n2', 'sku': 'GN', 'grade': 'C', 'cost': 3000, 'name': '두부', 'expires_at': now + 5 * 3600},
+                    {'unit': 'n3', 'sku': 'GN', 'grade': 'B', 'cost': 3000, 'name': '두부', 'expires_at': now + 20 * 3600}]}
+    ndp = run({'sku': 'GN', '_inventory': nd, '_now': now}, kit)          # review r1 M2: undated is never 'longest'
+    assert ndp['longest']['unit'] == 'n3', ndp.get('longest')
+    ndf = run({'sku': 'GN', 'min_hours': 48, '_inventory': nd, '_now': now}, kit)
+    assert ndf['fit']['n'] == 0 and all(i.get('fits') is False for i in ndf['items']), ndf['items']
+    tie = {'units': [{'unit': 't%s' % g, 'sku': 'GT', 'grade': g, 'cost': 3000, 'name': '두부', 'expires_at': now + 40 * 3600}
+                     for g in 'BA'] + [{'unit': 'tc', 'sku': 'GT', 'grade': 'C', 'cost': 3000, 'name': '두부', 'expires_at': now + 3600}]}
+    assert run({'sku': 'GT', '_inventory': tie, '_now': now}, kit)['longest']['unit'] == 'tA'      # a tie: grade A (r1 M4)
+    allgood = {'units': [dict(u, grade='B') for u in eg['units'] if u['unit'] in ('g3', 'g4')]}
+    assert 'longest' not in run({'sku': 'GE', '_inventory': allgood, '_now': now}, kit)   # nothing to leave out: no pointer
+    onlyc = {'units': [u for u in eg['units'] if u['grade'] == 'C']}
+    assert 'longest' not in run({'sku': 'GE', '_inventory': onlyc, '_now': now}, kit)     # no good unit: no pointer
+    many_c = {'units': [{'unit': 'mc%02d' % i, 'sku': 'GM', 'grade': 'A', 'cost': 2000, 'name': '두부', 'expires_at': now + 3 * 3600 + i * 600}
+                        for i in range(30)] + [{'unit': 'mbest', 'sku': 'GM', 'grade': 'B', 'cost': 2000, 'name': '두부', 'expires_at': now + 90 * 3600}]}
+    mc = run({'sku': 'GM', '_inventory': many_c, '_now': now}, kit)
+    assert mc['longest']['unit'] == 'mbest' and 'mbest' not in [i['unit'] for i in mc['items']], mc.get('longest')   # past the 20 listed
+    mf = run({'sku': 'GM', 'min_hours': 12, '_inventory': many_c, '_now': now}, kit)
+    assert mf['items'][0]['unit'] == 'mbest' and mf['fit'] == {'min_hours': 12, 'n': 1} and mf['more'] == 11, mf['items'][0]
+    for big_one, sk in ((lone, 'G5c96ee78'), (lots, '국수')):          # the new fields never cost a unit or a name (r1 I2)
+        for extra in ({'not_grades': ['C'], 'min_hours': 1}, {'not_grades': ['A', 'B', 'C']}, {'min_hours': 'x'}):
+            a = run(dict({'sku': sk, '_inventory': big_one, '_now': now}, **extra), kit)
+            assert len(json.dumps(a, ensure_ascii=False)) <= 4800 and len(a['items']) == 20, (sk, len(a['items']))
+            b0 = run({'sku': sk, '_inventory': big_one, '_now': now}, kit)
+            assert set(a.get('full_names', {})) == set(b0.get('full_names', {})), (sk, extra)
     return 'ok'

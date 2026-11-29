@@ -41,12 +41,16 @@ SCRUB_TAIL = 256 << 10          # and blanked in the last bytes already written 
 SCRUBBED = ('react.jsonl', 'agent-kit.log', 'messages.jsonl', 'lost_deals.jsonl')
 NO_ROLLOVER = 1 << 40
 _lock = threading.Lock()
+SLOT = 1200                     # s: the market's supply slot; its window opens 0 to 300 s in and stays open 180 s (/rules)
+SLOT_POINTS = (150, 305)        # s into a slot: two wakes that catch any window of that slot when its time is not known
+time_now = time.time            # the clock the supply wake reads (a test sets it)
 PAR_MAX = 4                     # A2A conversations served at the same time, each in its own thread (대표님 11/27 00:55)
 WORKER_NO = ('buy_food_lot', 'forum_post', 'write_shop_card', 'refresh_full_card')   # not from a customer's run (r1 I2, r2 M3)
 REWRITE_ROOM = 25               # s: a reply this close to the A2A window goes with a line of the new values, not back
 RECHECK_MAX = 3                 # items looked up again (each on its own, at the same time) right before a reply
 RECHECK_BUDGET = 8              # s: look-ups not back by then count as no answer (the reply goes as written)
 RECHECK_ROOM = 30               # s: a customer with less of the A2A window left than this gets the reply as written
+FIRST_ROOM = 40                 # s: a first reply goes back for its checkout only with this much of the A2A window left
 STOCK_EVERY = 20                # s: a parallel run's live stock (check_item_inventory) is fetched again after this long
 PAR_NOTE = ("\n\nThis run serves only the customer message(s) listed above; other customers are answered at the same "
             "time by other runs of you. Item, price and stock: say only what the 'Live stock now' list in this run (fetched "
@@ -301,6 +305,27 @@ def _task_order(path, task, issued):
     return task if n == 1 else f'{task}-{n}'
 
 
+def _answered_before(logs, task, tail=1 << 20):
+    """True when this conversation already had an answer or a checkout (11/28 Top2: first answers only, never a
+    second checkout): an 'out' line of the task in messages.jsonl or any line of it in checkouts.jsonl (last 4 MB each).
+    Unreadable: True (nothing goes back)."""
+    try:
+        for name, out_only in (('messages.jsonl', True), ('checkouts.jsonl', False)):
+            p = logs / name
+            if not p.exists():
+                continue
+            with open(p, 'rb') as f:
+                f.seek(max(0, p.stat().st_size - tail))
+                data = f.read().decode('utf-8', 'replace')
+            key = ('"task": "%s"' % task) if out_only else task     # checkouts: the order id is the task (task-2 ...)
+            for line in data.splitlines():
+                if key in line and (not out_only or '"dir": "out"' in line):
+                    return True
+    except Exception:
+        return True
+    return False
+
+
 def _menu_hook(ak, shop_dir):
     """Start ops/forum_menu.py's thread once, after the kit has joined the market as the shop (it needs that token).
     Any failure to start leaves the kit as it was."""
@@ -505,6 +530,7 @@ def install(ak, logs, checkout=False):
         from a2a.helpers import get_message_text
         from a2a.types import Task
         from checkout_delivery import Checkout, attach_data, clean_reply, compose, grade_note, _ungraded_food, input_required, tokens, JWT, SIGNED, ORDER, HOLD_SECONDS
+        from checkout_delivery import FIRST_BACK, buy_now, offered_not_issued
         http_request = ContextVar('checkout_http', default=None)
         inquiry = ContextVar('checkout_inquiry', default=None)
         a2a_event = ContextVar('checkout_a2a_event', default=None)
@@ -882,6 +908,39 @@ def install(ak, logs, checkout=False):
         return ('error: not sent. Stock or price of an item in your reply changed since you looked (live, just now): '
                 + ' / '.join(changed[:6]) + '. Write the reply again with these values and send it with reply.')
 
+    def first_back(mind, ev, args):
+        """11/28 R4 Top2: the first answer of a conversation whose message asks for the checkout now, offering the one
+        item this run saw in stock without issuing it, goes back once to issue one checkout (the model decides it is
+        the exact item; a substitute goes as written). None: send as written."""
+        if not checkout or getattr(ev, 'first_back', 0) or getattr(ev, 'checkout_issued', ()):
+            return None
+        text = str((args or {}).get('text') or '')
+        if not buy_now(getattr(ev, 'text', '')) or not offered_not_issued(text):
+            return None
+        told = getattr(par, 'told', None)
+        if not isinstance(told, dict) or not told:
+            return None
+        age = time.time() - getattr(ev, 'at', time.time())
+        if getattr(ak, 'A2A_WAIT', 80) - age < FIRST_ROOM or time.time() > getattr(par, 'deadline', float('inf')) - FIRST_ROOM \
+                or getattr(par, 'calls', 0) >= int(mind.agent.get('max_steps') or 40) - 3:
+            return None                         # no time or steps for a checkout and another reply: as written
+        with _names_lock:
+            names = {k: v.get('name') or NAMES.get(k) for k, v in told.items()}
+        stocked = [k for k, v in told.items() if type(v.get('count')) is int and v['count'] > 0 and named_in(text, k, names[k])]
+        if len(stocked) != 1:
+            return None                         # one item offered, no guessing which
+        task = str(getattr(ev, 'task', '') or '')
+        if getattr(ev, 'history', None) or not task or _answered_before(logs, task):   # review M3: the kit's own history first
+            return None                         # not the first answer, or a checkout was already issued here
+        with _lock:
+            if getattr(ev, 'first_back', 0):
+                return None
+            ev.first_back = 1
+        sku = stocked[0]
+        write('missed-messages.jsonl', {'kind': 'first_reply_checkout_back', 'ids': [ev.id], 'tasks': [ev.task],
+                                        'sku': sku, 'waited': int(age)})
+        return FIRST_BACK.format(item=f"{names[sku] or sku}({sku})", count=told[sku]['count'])
+
     def reply_rec(self, args):
         try:
             ev = self.pending.get(str((args or {}).get('to')))
@@ -897,6 +956,14 @@ def install(ak, logs, checkout=False):
             fixed = None
         if isinstance(fixed, str) and fixed.startswith('error:'):
             return fixed
+        if fixed is None:
+            try:                                # never stops a reply: on any error it goes as written
+                if ev is not None and getattr(ev, 'kind', None) == 'a2a' and not ev.done.is_set():
+                    back = first_back(self, ev, args)
+                    if back:
+                        return back
+            except Exception:
+                pass
         if fixed:
             args = dict(args, text=str(args.get('text') or '') + fixed)
         issued = getattr(ev, 'checkout_issued', ()) if checkout else ()
@@ -1356,6 +1423,73 @@ def install(ak, logs, checkout=False):
         log = ak.log
         ak.log = lambda line='': log(safe(line))
         done.append('log')
+    # 11/29 18:05:59 the main run slept 3600 s and the 18:23, 18:43 and 19:00 supply windows had no buy call: the
+    # kit wakes it on its timer or a message, and since 11/27 customers' A2A messages go to parallel runs. The main
+    # run's wake now comes no later than 3 s after the next window opens (any tool's restock {opens_at, closes_at}),
+    # or, when that is not known, at 150 s and 305 s into the slot. Only the wake moves (never later); what the agent
+    # does when it wakes is its own, as before.
+    if all(callable(getattr(ak.Mind, n, None)) for n in ('run_once', 'loop')) and callable(getattr(ak.Toolbox, 'call', None)):
+        window, wlock2 = {'o': None}, threading.Lock()
+
+        def note_window(out, depth=0):
+            if depth > 4:
+                return
+            if isinstance(out, dict):
+                r = out.get('restock')
+                if isinstance(r, dict) and type(r.get('opens_at')) is int and type(r.get('closes_at')) is int:
+                    o, c = r['opens_at'], r['closes_at']
+                    if 0 < c - o <= 900 and o < float(time_now()) + 7200:
+                        with wlock2:
+                            if window['o'] is None or o > window['o']:
+                                window['o'] = o
+                for v in out.values():
+                    if isinstance(v, (dict, list)):
+                        note_window(v, depth + 1)
+            elif isinstance(out, list):
+                for v in out[:20]:
+                    note_window(v, depth + 1)
+
+        def next_wake(now):
+            o = window['o']
+            if o is not None and o + 3 > now:
+                return o + 3
+            cs = int(now // SLOT) * SLOT
+            seen = o is not None and cs <= o < cs + SLOT          # this slot's window was seen and has opened
+            points = ([] if seen else [cs + p for p in SLOT_POINTS]) + [cs + SLOT + p for p in SLOT_POINTS]
+            return min(p for p in points if p > now)
+
+        call_w = ak.Toolbox.call
+
+        def call_window(self, name, args):
+            out = call_w(self, name, args)
+            try:
+                note_window(out)
+            except Exception:                   # never stops a tool's answer
+                pass
+            return out
+
+        run_w = ak.Mind.run_once
+
+        def run_window(self, events):
+            try:
+                return run_w(self, events)
+            finally:
+                try:
+                    if getattr(self, 'par_home', None) is None and not getattr(par, 'worker', False):
+                        now = float(time_now())
+                        target = next_wake(now)
+                        asked = float(self.wake_at)
+                        if now < target < asked:
+                            self.wake_at = target
+                            lg2 = getattr(ak, 'log', None)
+                            if callable(lg2):
+                                lg2(f"[kit] supply window: the main run wakes at {time.strftime('%H:%M:%S', time.localtime(target))}"
+                                    f" (it asked {time.strftime('%H:%M:%S', time.localtime(asked))})")
+                except Exception:               # the kit's own wake stays
+                    pass
+
+        ak.Toolbox.call, ak.Mind.run_once = call_window, run_window
+        done.append('Mind.run_once(supply wake)')
     return done
 
 
