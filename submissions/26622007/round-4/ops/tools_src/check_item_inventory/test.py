@@ -207,4 +207,26 @@ def test(run, kit):
     old = run({'sku': 'G0000cash', '_inventory': cm, '_now': now + 25 * 3600}, kit)   # a day old: usual floor, no quote
     assert {i['grade']: i['floor'] for i in old['items']}.get('C') == 12778, old['items']
     os.remove(QF)
+    # 11/29 e8dc1f1b: the customer asked for 상온보관 멸균두부; the shown name had dropped it and the checkout was taken back
+    sato = '정식수입 사토노유키 실큰두부 300g 1팩 상온보관 멸균두부 연두부 순두부 단백질 식단관리'
+    tf = {'units': [{'unit': 'k%d' % i, 'sku': 'G5c96ee78', 'grade': 'C', 'cost': 1476, 'name': sato, 'kind': 'food',
+                     'expires_at': now + (8 + i) * 3600} for i in range(3)]
+          + [{'unit': 'y1', 'sku': 'Gd0204ca5', 'grade': 'B', 'cost': 5319, 'name': '[농협] 안동생명콩 국산콩 연두부 300g×5팩'}]}
+    k = run({'sku': '두부', '_inventory': tf, '_now': now}, kit)
+    assert {i['name'] for i in k['items']} == {'실큰두부300g×1팩', '연두부300g×5팩'}, k['items']   # shown names unchanged
+    assert k['full_names'] == {'G5c96ee78': sato[:90], 'Gd0204ca5': '[농협] 안동생명콩 국산콩 연두부 300g×5팩'}, k['full_names']
+    assert '상온보관 멸균두부' in k['full_names']['G5c96ee78'] and '확인되지 않았다' in k['note_full_name'], k
+    assert '먼저 내지 말고' in k['note_condition'] and '바로 냅니다' in k['note_condition'], k
+    assert len(json.dumps(k, ensure_ascii=False)) <= 4800
+    assert 'full_names' not in run({'sku': '없는것', '_inventory': tf, '_now': now}, kit)   # nothing listed: no notes
+    nameless = run({'sku': 'EGG', '_inventory': inv, '_now': now}, kit)                     # no catalog name: no notes
+    assert 'full_names' not in nameless and 'note_condition' not in nameless, nameless
+    w = run({'_inventory': tf, '_now': now}, kit)                                           # whole shop: unchanged
+    assert 'full_names' not in w and 'note_condition' not in w, w
+    lots = {'units': [{'unit': 'L%02d' % i, 'sku': 'G%08x' % i, 'grade': 'A', 'cost': 1000, 'expires_at': now + 9000,
+                       'name': '아주 긴 이름의 국수 %d번 ' % i + '가' * 120} for i in range(25)]}
+    cut = run({'sku': '국수', '_inventory': lots, '_now': now}, kit)                        # cut to fit: names follow items
+    assert len(json.dumps(cut, ensure_ascii=False)) <= 4800 and cut['more'] > 0, len(json.dumps(cut, ensure_ascii=False))
+    assert set(cut['full_names']) == {i['sku'] for i in cut['items']}, (cut['full_names'].keys(), cut['items'])
+    assert all(len(v) <= 90 for v in cut['full_names'].values())
     return 'ok'
