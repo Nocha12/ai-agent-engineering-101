@@ -245,6 +245,6 @@ def test(run, kit):
         assert ('note_full_cut' in got) == (skus > 1) and '다시 조회' in got.get('note_full_cut', '다시 조회'), (skus, list(got))
         assert (len(got['full_names']) < skus) == (skus > 1), (skus, len(got['full_names']))
     cw = run.__globals__['cut_words']                       # r2 M3: never half a word
-    assert cw(sato, 30) == '정식수입 사토노유키 실큰두부 300g 1팩' and cw('짧은 이름', 30) == '짧은 이름' and cw('가' * 40, 30) == '가' * 30
+    assert cw(sato, 30) == '정식수입 사토노유키 실큰두부 300g 1팩 상온보관' and cw(sato, 28) == '정식수입 사토노유키 실큰두부 300g 1팩' and cw('짧은 이름', 30) == '짧은 이름' and cw('가' * 40, 30) == '가' * 30
     assert 'note_full_cut' not in k, k                      # nothing cut: no cut note
     return 'ok'
