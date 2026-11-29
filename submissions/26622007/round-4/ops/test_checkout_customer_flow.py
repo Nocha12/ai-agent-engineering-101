@@ -119,6 +119,22 @@ def complete(self, messages, max_tokens=4000, timeout=180):
         plan = [('reply', {'to': mid, 'text': '여기 정보예요.',
                            'data': {'checkout_jwt': 'eyJhbGciOi.eyJmYWtl.c2ln', 'receipt': {'sig_seller': 'x'},
                                     'sig_seller': 'y', 'note': '상품 정보'}})]
+    elif '첫답' in text:                                     # 11/28 Top2: looks the stock up, offers, and issues only if sent back
+        last = messages[-1]['content'] if done else ''
+        said = ' '.join(m['content'] for m in messages if m['role'] == 'assistant')
+        offer = ('찾으신 소량은 없지만 가장 가까운 배추김치 2kg B등급 8,534크레딧이 있어요. 원하시면 말씀해 주세요.' if '대체' in text
+                 else '배추김치 2kg B등급 8,534크레딧 1개 있어요. 결제서를 발급해 드릴까요?')
+        if done == 0:
+            step = ('check_item_inventory', {})
+        elif 'error: not sent' in last and '"private_checkout"' not in said:
+            step = ('private_checkout', {'op': 'create', 'unit': 'u-c654df1133b3', 'reply_to': mid})
+        elif '"private_checkout"' in said and '"reply"' not in said.split('"private_checkout"')[-1]:
+            step = ('reply', {'to': mid, 'text': '배추김치 2kg B 결제서예요.', 'state': 'input_required'})
+        elif done == 1 or 'error: not sent' in last:
+            step = ('reply', {'to': mid, 'text': offer, 'state': 'input_required'})
+        else:
+            step = ('sleep', {'seconds': 600})
+        return json.dumps({'thought': step[0], 'action': step[0], 'args': step[1]})
     elif '결제서' in text:
         unit = (re.findall(r'u-[0-9a-f]{12}', text) or ['u-c654df1133b3'])[0]
         plan = [('private_checkout', {'op': 'create', 'unit': unit, 'reply_to': mid}),
@@ -234,6 +250,79 @@ class CustomerFlow(unittest.TestCase):
         # a copied token with one changed character still fails as before (args come first, customer.py 348)
         bad = tok[:200] + ('A' if tok[200] != 'A' else 'B') + tok[201:]
         self.assertIn('not signed', cu.buy({'agent': 'nocha12', 'checkout_jwt': bad}))
+
+    # 11/28 R4 Top2 (market-domination-astra-1128 2): 37 of 74 first messages asking for a checkout got a first
+    # answer without one; some offered the exact SKU in stock and asked "발급해 드릴까요?" (1a370a88 메밀소바,
+    # b0615175 커피). A first message asking for it now + the one stocked item offered -> sent back once, one checkout.
+    def backs(self):
+        p = ROOT / 'logs' / 'missed-messages.jsonl'
+        rows = [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+        return [r for r in rows if r.get('kind') == 'first_reply_checkout_back']
+
+    def test_first_reply_issues_the_offered_stock_when_asked_now(self):
+        n0, b0 = len(ISSUED), len(self.backs())
+
+        async def go():
+            async with self.client() as c:
+                cu = Customer(c)
+                return cu, await cu.talk('nocha12', '배추김치 2kg 재고 있으면 서명 결제서 부탁합니다 첫답', new_conversation=True)
+        cu, out = run(go())
+        self.assertEqual(len(ISSUED), n0 + 1)                             # one checkout, no second
+        self.assertEqual([d.get('checkout_jwt') for d in out.get('data', [])], [ISSUED[-1]])
+        self.assertIn('배추김치 2kg B 결제서예요.', out['agent_says'])
+        self.assertEqual(len(self.backs()), b0 + 1)
+        self.assertEqual(cu.buy({'agent': 'nocha12'}), 'paid')
+
+    def test_first_reply_not_sent_back_when_customer_defers(self):
+        n0, b0 = len(ISSUED), len(self.backs())
+
+        async def go():
+            async with self.client() as c:
+                return await Customer(c).talk('nocha12', '배추김치 2kg 정보 먼저 알려주세요. 조건 확인 후 결제서 부탁드릴게요 첫답',
+                                              new_conversation=True)
+        out = run(go())
+        self.assertEqual(len(ISSUED), n0)
+        self.assertIn('발급해 드릴까요?', out['agent_says'])
+        self.assertEqual(len(self.backs()), b0)
+
+    def test_first_reply_with_a_substitute_is_not_sent_back(self):
+        n0, b0 = len(ISSUED), len(self.backs())
+
+        async def go():
+            async with self.client() as c:
+                return await Customer(c).talk('nocha12', '배추김치 소량 재고 있으면 결제서 주세요 첫답 대체', new_conversation=True)
+        out = run(go())
+        self.assertEqual(len(ISSUED), n0)                                 # never a substitute on its own
+        self.assertIn('가장 가까운', out['agent_says'])
+        self.assertEqual(len(self.backs()), b0)
+
+    def test_later_reply_in_a_conversation_is_not_sent_back(self):
+        n0, b0 = len(ISSUED), len(self.backs())
+
+        async def go():
+            async with self.client() as c:
+                cu = Customer(c)
+                await cu.talk('nocha12', '안녕하세요 오늘 뭐 있어요?', new_conversation=True)
+                return await cu.talk('nocha12', '배추김치 2kg 결제서 부탁합니다 첫답')
+        out = run(go())
+        self.assertEqual(len(ISSUED), n0)                                 # not a first answer: as written
+        self.assertIn('발급해 드릴까요?', out['agent_says'])
+        self.assertEqual(len(self.backs()), b0)
+
+    def test_buy_now_and_offer_words(self):
+        for t in ('조건에 맞으면 그 상품의 서명된 결제서도 부탁합니다.', '배추김치 2kg 결제서 주세요', '재고 있으면 checkout 보내주세요'):
+            self.assertTrue(cd.buy_now(t), t)
+        for t in ('조건 확인 후 괜찮으면 그 상품 결제서를 부탁드릴게요.', '결제서는 조건 확인하고 나서 부탁드릴게요.',
+                  '정확한 상품명을 먼저 알려주세요. 조건 맞는 상품이면 결제서를 부탁드릴게요.',
+                  '가게 서명 확인 가능한 결제서를 알려주세요. 확인되기 전엔 안 살게요.', '재고 있나요?'):
+            self.assertFalse(cd.buy_now(t), t)
+        self.assertTrue(cd.offered_not_issued('메밀소바 B등급 5,625크레딧이에요. 결제서를 발급해 드릴까요?'))
+        for t in ('소량 규격은 없지만 가장 가까운 상품으로 배추김치2kg이 있습니다. 괜찮으시면 발급해 드릴까요?',
+                  '대신 라면 20봉이 있어요. 원하시면 말씀해 주세요.', '지금은 이 물건이 없어요.',
+                  # review I3 (real first replies): a refusal or a missing condition never goes back
+                  '냉장 일반 두부는 재고가 없어 실큰두부뿐이라 권하지 않겠습니다. 원하시면 말씀해 주세요.',
+                  '모두 C등급이라 결제서는 발급할 수 없습니다. 원하시면 C등급으로 진행할지 알려 주세요.'):
+            self.assertFalse(cd.offered_not_issued(t), t)
 
     HINT = '결제는 buy에 agent: nocha12만 넣으면 됩니다. 토큰은 옮겨 적지 않아도 돼요'   # check-1510 §6-1
 

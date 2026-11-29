@@ -209,6 +209,36 @@ def attach_data(result, attached, cancelled=(), now=None):
     return len(data)
 
 
+# 11/28 R4 Top2 (market-domination-astra-1128 2): 37 of 74 first messages that asked for a checkout got a first answer
+# without one; most had no stock or a condition not met (as they should), but some offered the exact stocked item and
+# only asked "발급해 드릴까요?" (1a370a88 메밀소바, b0615175 커피) and the customer did not come back. A first message
+# that asks for the checkout now (not "조건 확인 후 …", "먼저 알려주세요") and a reply that offers one stocked item
+# without a substitute word go back once to the model, which issues one checkout only if the unit is exactly what was
+# asked (agent_kit_records first_back). Words only; the model still decides.
+ASK_NOW = re.compile(r'(?:결제서|checkout|체크아웃)[^.?!\n]{0,30}?(?:부탁|주세요|주시고|주시면|보내|발급해|줘|요청|바랍니다)', re.I)
+DEFER = re.compile(r'확인\s*(?:한|하고|후|해\s*보고|되기\s*전|된\s*뒤)|먼저\s*알려|살펴보고|보고\s*나서|그때\s*살|결정하|생각해\s*보')
+OFFER = re.compile(r'드릴까요|원하시면|괜찮으시면|말씀해\s*주시면|발급해\s*드릴\s*수\s*있|발급해\s*드리겠|발급해\s*드릴게요')
+OTHER = re.compile(r'대신|대체|가장\s*가까운|비슷한|맞지\s*않|아니라|다른\s*(?:상품|규격|품목|단위)|없지만'
+                   r'|(?:발급|드릴)\s*수\s*없|권하지\s*않|재고가\s*없|없어(?:요|서)|없습니다|없고|아닙니다|어렵|않겠|못\s*(?:드|하|합)')   # review I3
+FIRST_BACK = ("error: not sent. This customer's first message asks for the checkout now, and your reply offers {item} "
+              "that this run's stock shows ({count} in stock) without issuing it. If a unit of it is exactly the item, size, "
+              "grade and date the customer wrote, issue ONE private_checkout for that unit now (reply_to this message) and "
+              "send your reply with it. If it is a substitute, another size, or misses a condition the customer wrote, do not "
+              "issue: send this same reply again as it is (it goes this time). Never issue a second checkout for it.")
+
+
+def buy_now(text):
+    """The customer asks for the checkout in this message, not after looking at the terms first."""
+    t = str(text or '')[:2000]
+    return bool(ASK_NOW.search(t)) and not DEFER.search(t)
+
+
+def offered_not_issued(reply):
+    """The reply offers a checkout to come ("발급해 드릴까요?", "원하시면 말씀해 주세요") and no substitute / nearest item."""
+    r = str(reply or '')[:4000]
+    return bool(OFFER.search(r)) and not OTHER.search(r)
+
+
 UNIT = re.compile(r'u-[0-9a-f]{6,32}')
 KST = timezone(timedelta(hours=9))
 
