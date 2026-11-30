@@ -1251,11 +1251,18 @@ def install(ak, logs, checkout=False):
             if isinstance(dup, str) and re.fullmatch(r'[A-Za-z0-9-]{1,80}', dup) and dup != order:
                 res['duplicate_of'] = dup       # 대표님 11/27: same buyer, same item and grade, 30 s
                 here = dup in {c.order for c in ev.checkout_issued}
-                res['duplicate_note'] = (f'이 문의에 30초 안에 같은 상품·같은 등급 결제서({dup})를 이미 냈습니다. 한 답장에는 결제서 1장만 '
-                                         '들어갑니다. '
+                # check-2110 후보 3 (92c07862 19:01): the customer turned the first down for a longer expiry, the second
+                # (another unit) was issued, and the note's only branch said to cancel it; the model did and said none
+                # was issued. The note says this one was issued, and that a replacement the customer asked for is kept.
+                # An earlier reply's checkout cannot be cancelled now (checkout_cancel takes this message's orders only).
+                res['duplicate_note'] = (f'이 문의에 30초 안에 같은 상품·같은 등급 결제서({dup})를 이미 냈습니다. 이번 결제서({order})도 '
+                                         '정상 발급됐습니다. 한 답장에는 결제서 1장만 들어갑니다. '
                                          + (f'답장에 checkout_cancel: ["{dup}"]를 넣어 이번 것 하나만 남기세요(손님이 두 개를 원했으면 둘째는 '
                                             '다음 메시지에 다시 냅니다)' if here else      # review 3 M3: one rule whether or not two were wanted
-                                            f'손님이 두 개를 원한 게 아니면 {dup}는 앞 답장으로 이미 갔으니 이번 답장에 '
+                                            f'{dup}는 앞 메시지에서 낸 것이라 이번 답장에서는 취소할 수 없습니다. 손님이 앞 결제서를 거절했거나 '
+                                            '다른 재고 유닛·기한으로 바꿔 달라고 해서 낸 것이면 checkout_cancel 없이 이번 결제서를 그대로 보내고, '
+                                            '이번 결과의 price(until이 있으면 그 소비기한도, 없으면 소비기한은 말하지 않음)로 안내하며 이번 결제서로 결제하시라고 말합니다. '   # review r1 I1
+                                            '손님 요청 없이 같은 상품을 한 장 더 낸 것이고 손님이 두 개를 원한 것도 아니면 이번 답장에 '
                                             f'checkout_cancel: ["{order}"]를 넣으세요'))   # r2 M2
             q = r.get('quote')
             if type(q) is int and 0 < q < 10 ** 9:      # the shown price for this SKU and grade (operator 11/26 12:40)

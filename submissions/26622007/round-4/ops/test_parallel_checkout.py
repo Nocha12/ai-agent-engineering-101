@@ -107,6 +107,8 @@ class Tools(ak.Toolbox):
         tok = f'eyJhbGciOiJFZERTQSJ9.{encoded}.c2ln'
         dg = hashlib.sha256(tok.encode()).digest()
         dup = {'duplicate_of': holder} if str(args.get('order')).endswith('-2') else {}
+        if holder == 't-swap':                              # check-2110 후보 3: the first one went in an earlier reply
+            dup = {'duplicate_of': 't-prev-swap'}
         # 't-badcert': a certificate grade_note turns down (claim not A/B/C), so the data part has no certificate line
         claim = '?' if args.get('order') == 't-badcert' else 'A'
         return {'ok': True, 'result': {'ok': True, 'order': args.get('order'), 'checkout_jwt': tok, **dup,
@@ -190,6 +192,21 @@ def main():
         ask(mind, 'unit U6 두 번 task t-dup twice', 't-dup', o4)
         got = SEEN['t-dup']
         assert '"duplicate_of": "t-dup"' in got[1] and 'checkout_cancel' in got[1] and 't-dup-2' in got[1], got[1]
+        assert '이번 결제서(t-dup-2)도 정상 발급됐습니다' in got[1] and 'checkout_cancel 없이' not in got[1], got[1]
+        # check-2110 후보 3 (92c07862 19:01): the customer turned the earlier reply's checkout down for a longer expiry and
+        # this one (another unit) is flagged as a 30 s duplicate of it. The note says this one was issued, the earlier
+        # one cannot be cancelled in this reply, a replacement the customer asked for is sent as is, a plain repeat is
+        # cancelled - and never the earlier reply's order
+        o7 = {}
+        ask(mind, '기한 더 긴 걸로 바꿔 주세요 unit U9 task t-swap', 't-swap', o7)
+        swap = SEEN['t-swap'][0]
+        assert '"duplicate_of": "t-prev-swap"' in swap and '이번 결제서(t-swap)도 정상 발급됐습니다' in swap, swap
+        assert '이번 답장에서는 취소할 수 없습니다' in swap, swap
+        assert '바꿔 달라고 해서 낸 것이면 checkout_cancel 없이 이번 결제서를 그대로 보내고' in swap, swap
+        assert 'until이 있으면 그 소비기한도, 없으면 소비기한은 말하지 않음' in swap, swap   # review r1 I1
+        assert '손님 요청 없이 같은 상품을 한 장 더 낸 것이고' in swap and 'checkout_cancel: [\\"t-swap\\"]' in swap, swap
+        assert 't-prev-swap\\"]' not in swap, swap
+        assert o7['t-swap'][0] and o7['t-swap'][1] == 'U9 결제서예요', o7
         # review 1 M1: no certificate line in the data part (no grade_evidence) -> the price only, no signed expiry
         assert '"price": 5000' in got[1] and '"until"' not in got[1] and '소비기한' not in got[1].split('reply_note')[-1][:60], got[1]
         # review 2 N1: grade_evidence is there but grade_note turns it down (no certificate line in the data part) ->
