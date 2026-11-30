@@ -24,9 +24,12 @@ the stock and the restock of every SKU whose name carries those words.
 
 Shown price (operator 11/26 12:40): restocked reads the one shown price per SKU and grade from logs/quotes.json (the
 shared quote block, also in check_item_inventory and private_checkout). A grade that has one keeps it; a grade that
-has none takes the price given here (raised to its floor, never below a lower grade's). The post and the notices then
-name every grade at its shown price, so the forum, a conversation and the checkout say the same number. price and
-prices may be left out when every grade in stock already has a shown price.
+has none takes the price given here for it (prices {grade: price}, raised to its floor, never below a lower grade's), or
+price (one number) when that is given; a grade with neither keeps no shown price (unpriced: it never takes another
+grade's price; owner-0315, 11/30 19:06 G78043c87 C stored at B's 7,003). A {grade: price} passed as price reads as
+prices. The post and the notices name every grade at the price the checkout signs now, so the forum, a conversation
+and the checkout say the same number. price and prices may be left out when every grade in stock already has a shown
+price.
 """
 import json
 import math
@@ -1077,15 +1080,21 @@ def _sales_orders():
     return out
 
 
+UNPRICED_NOTE = ('unpriced 등급은 안내가를 정하지 않았습니다(다른 등급 가격을 물려주지 않음). 떨이 단위는 private_checkout을 price 없이 '
+                 '내면 떨이가로 나가고, 아니면 check_item_inventory {sku, quote:{등급:가격}}로 그 등급 가격을 정합니다')
+
+
 def grade_prices(args):
-    """Optional {grade: price} from the agent, e.g. {'C': 7200, 'B': 10100}; ints only, grades A-C."""
-    g = args.get('prices') if isinstance(args, dict) else None
+    """Optional {grade: price} from the agent, e.g. {'C': 7200, 'B': 10100}; ints only, grades A-C. A {grade: price}
+    passed as price counts too (11/27 16:22 G1b172964: it was read as its first number); prices wins per grade."""
     out = {}
-    if isinstance(g, dict):
-        for k, v in g.items():
-            k = str(k).strip().upper()[:1]
-            if k in ('A', 'B', 'C') and _num(v, 0) > 0:
-                out[k] = int(_num(v))
+    for key in ('price', 'prices'):
+        g = args.get(key) if isinstance(args, dict) else None
+        if isinstance(g, dict):
+            for k, v in g.items():
+                k = str(k).strip().upper()[:1]
+                if k in ('A', 'B', 'C') and _num(v, 0) > 0:
+                    out[k] = int(_num(v))
     return out
 
 
@@ -1305,28 +1314,32 @@ def _op(op, args, kit, s, now, w=None):
         # announced and checked at its floor (review I3, r2 I-N2)
         shown = {g: max(v, st['floors'][g]) for g, v in quote_prices(quotes_load(_quotes_path(kit)), sku, st['floors'],
                                                                      now).items() if v}
-        pa = int(_num(args.get('price')))
+        pa = 0 if isinstance(args.get('price'), dict) else int(_num(args.get('price')))   # per-grade: read above
         if shown:                                       # a grade with a shown price keeps it; the rest take what was given
             merged = {g: shown.get(g) or prices.get(g) or pa for g in st['grades']}
             if all(merged.values()):                    # every grade priced: each is checked against its own floor (r2 I-1)
                 prices = merged
         price = pa or (max(prices.values()) if prices else 0)
-        if prices and set(st['grades']) <= set(prices):  # every grade is shown at its own price: each clears its own floor
+        if prices and (set(st['grades']) <= set(prices) or not pa):   # each priced grade at its own price: its own floor
+            # (no one price given: an unpriced grade gets no quote here, so its floor is not the bar; owner-0315)
             low = any(v < st['floors'].get(g, st['floor']) for g, v in prices.items())   # a grade not in stock: as before
         else:                                           # one '개당' price is shown for every grade: the highest floor
             low = price < st['floor'] or any(v < st['floor'] for v in prices.values())
         if low:
             return {'ok': False, 'error': '가격이 하한보다 낮습니다', 'floor': st['floor'], 'floors': st['floors']}
         try:                                            # one shown price per grade: stored ones stay, new ones are kept
-            stored = quote_set(_quotes_path(kit), sku, {g: prices.get(g) or price for g in st['grades']}, st['floors'],
-                               'restock_shoutout', now)
+            # a grade is quoted only at a price given for it (or the one price for all): never another grade's
+            # (owner-0315: C took max(B 7,003, A 7,464) cut to B, 24 h of C checkouts at the B price)
+            stored = quote_set(_quotes_path(kit), sku, {g: prices.get(g) or pa for g in st['grades'] if prices.get(g) or pa},
+                               st['floors'], 'restock_shoutout', now)
         except Exception:
             stored = {}
         if set(st['grades']) <= set(stored):
             prices = {g: max(stored[g], st['floors'][g]) for g in st['grades']}   # a cash-out quote: at its floor (r2 I-N2)
             price = max(prices.values())
         quote_note = None
-        asked_for = {g: given.get(g) or int(_num(args.get('price'))) for g in st['grades']}
+        asked_for = {g: given.get(g) or pa for g in st['grades']}
+        unpriced = [g for g in st['grades'] if not prices.get(g)]
         if any(v and prices.get(g) != v for g, v in asked_for.items()):         # only grades a price was given for
             quote_note = '안내가가 이미 있는 등급은 그 값으로 알립니다: ' + '·'.join(f'{g} {v:,}' for g, v in prices.items())
         wkey = _window(inv, s, now)
@@ -1370,6 +1383,7 @@ def _op(op, args, kit, s, now, w=None):
                             'names': dict(prev, **{p['customer']: p['why'] for p in picked if p['customer'] not in prev})}
         return {'ok': True, 'sku': sku, 'window': wkey, 'in_stock': st['count'], 'grades': st['grades'],
                 'picked': picked, 'skipped': skipped, 'prices': prices, **({'quote_note': quote_note} if quote_note else {}),
+                **({'unpriced': unpriced, 'unpriced_note': UNPRICED_NOTE} if unpriced else {}),
                 'next': 'announce once this supply window is done; notice at each picked customer\'s next message'}
 
     if op == 'announce':

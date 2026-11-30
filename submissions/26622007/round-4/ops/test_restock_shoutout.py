@@ -88,6 +88,32 @@ class Live(unittest.TestCase):
         os.remove('logs/quotes.json')                   # no shown price yet: a price under the floor is still refused
         self.assertFalse(self.call(op='restocked', sku='MILK', prices={'A': 26000, 'C': 1})['ok'])
 
+    def test_grade_given_no_price_does_not_take_another_grades_price(self):
+        # 11/30 19:06:24 G78043c87 (owner-0315): restocked {prices: {B: 7003, A: 7464}} with C units in stock and no C
+        # quote stored C at 7,003 (the max given, cut to B); 3 C checkouts at 7,003 on 12/1 02:08-02:49, 0 settled
+        q = {'MILK|A': {'price': 27464, 'ts': T0 - 3600, 'by': 'restock_shoutout'},
+             'MILK|B': {'price': 27003, 'ts': T0 - 60, 'by': 'private_checkout'}}
+        Path('logs/quotes.json').write_text(json.dumps(q), encoding='utf-8')
+        self.m.inv = {'units': [MILK, dict(MILK, unit='u8', grade='B'), dict(MILK, unit='u9', grade='C', cost=9000)],
+                      'restock': {'open': True, 'opens_at': T0}}
+        r = self.call(op='restocked', sku='MILK', prices={'B': 27003, 'A': 27464})
+        self.assertTrue(r['ok'], r)
+        stored = json.loads(Path('logs/quotes.json').read_text(encoding='utf-8'))
+        self.assertNotIn('MILK|C', stored)
+        self.assertEqual(r['prices'], {'A': 27464, 'B': 27003})
+        self.assertEqual(r['unpriced'], ['C'])
+        one = self.call(op='restocked', sku='MILK', price=27464)       # one price for every grade: C takes it (as before)
+        self.assertTrue(one['ok'], one)
+        self.assertIn('MILK|C', json.loads(Path('logs/quotes.json').read_text(encoding='utf-8')))
+
+    def test_grade_prices_passed_as_price_are_read_per_grade(self):
+        # 11/27 16:22 G1b172964: price {A: 20625, C: 16500} was read as one price 20,625 (its first number) for C too
+        self.m.inv = {'units': [MILK, dict(MILK, unit='u9', grade='C', cost=9000)], 'restock': {'open': True, 'opens_at': T0}}
+        r = self.call(op='restocked', sku='MILK', price={'A': 26000, 'C': 16500})
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(r['prices'], {'A': 26000, 'C': 16500})
+        self.assertEqual(json.loads(Path('logs/quotes.json').read_text(encoding='utf-8'))['MILK|C']['price'], 16500)
+
     def test_markdown_sku_restocked_at_its_price(self):
         # markdown (11/30 18:5x review M1): Gf94dc1cb is announced at 11,500 and checked against 9,500, not 31,533
         dj = dict(MILK, sku='Gf94dc1cb', name='안동제비원 전통된장 3kg', grade='B', cost=30802)
