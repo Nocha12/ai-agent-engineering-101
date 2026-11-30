@@ -244,6 +244,29 @@ def test(run, kit):
             m = dict(m, _inventory=dict(ki, units=[dict(um, unit='u-m4', cert={'unit': 'u-m4', 'grade': None})]), unit='u-m4')
             m4 = run(dict(m, order='o-m4', inquiry_task='t-m4', task='t-m4', price=11790), kit)
             assert not m4['ok'] and m4['floor'] == 12778, m4                    # a day old: the usual floor again
+            # markdown (재고 정리 11/30 18:5x): Gf94dc1cb, 22 days left, cost 30,802 -> shown 11,500, floor 9,500
+            ud = dict(um, unit='u-dj1', sku='Gf94dc1cb', name='안동제비원 전통된장 3kg', category='식품>장류>된장',
+                      cost=30802, grade='B', expires_at=T + 22 * 86400, cert={'unit': 'u-dj1', 'grade': None})
+            qd['Gf94dc1cb|B'] = {'price': 47175, 'ts': T - 60, 'by': 'check_item_inventory'}
+            json.dump(qd, open(FILES[3], 'w'))
+            def dk(n, **kv):                                                     # one fresh unit a case (no hold)
+                u = dict(ud, unit=f'u-dj{n}', cert={'unit': f'u-dj{n}', 'grade': None})
+                return run(dict(k, _inventory=dict(ki, units=[u]), unit=f'u-dj{n}', claim='B', order=f'o-dj{n}',
+                                inquiry_task=f't-dj{n}', task=f't-dj{n}', **kv), kit)
+            d1 = dk(1)
+            assert d1['ok'] and d1['payload']['price'] == 11500 and 'clearance' not in d1, d1   # not 47,175
+            d2 = dk(2, price=9500)
+            assert d2['ok'] and d2['payload']['price'] == 9500 and d2['cashout']['floor'] == 9500, d2
+            d3 = dk(3, price=9490)
+            assert not d3['ok'] and d3['floor'] == 9500, d3                     # never under the markdown floor
+            d4 = dk(4, price=47175)
+            assert d4['ok'] and d4['payload']['price'] == 47175, d4             # an agreed higher price still issues
+            uo = dict(ud, unit='u-dj5', sku='GX', cert={'unit': 'u-dj5', 'grade': None})
+            qd['GX|B'] = {'price': 47175, 'ts': T - 60, 'by': 'check_item_inventory'}
+            json.dump(qd, open(FILES[3], 'w'))
+            mo = dict(k, _inventory=dict(ki, units=[uo]), unit='u-dj5', claim='B')
+            d5 = run(dict(mo, order='o-dj5', inquiry_task='t-dj5', task='t-dj5', price=11500), kit)
+            assert not d5['ok'] and d5['floor'] == 31533, d5                    # another SKU: the cost floor as before
         finally:
             run.__globals__['time'] = clock
         mand = {'mandate': {'tx_hash': '0x' + 'a' * 64}}

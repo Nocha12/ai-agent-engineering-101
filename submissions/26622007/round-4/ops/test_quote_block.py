@@ -67,6 +67,34 @@ def main():
         assert ns['quote_prices'](cq, 'G4', {'C': 10000}, T) == {'C': 11790}                          # floor lower: price
         ns['quote_set'](p, 'G7', {'C': 9000}, {'C': 9500}, 't', T)                                    # quote_set never
         assert ns['quote_floor'](ns['quotes_load'](p), 'G7', 'C', T) is None                          # writes cashout
+        # markdown (재고 정리 11/30 18:5x): Gf94dc1cb only, shown 11,500 and floor 9,500 for every unit, any hours left
+        assert ns['MARKDOWN'] == {'Gf94dc1cb': (11500, 9500)}
+        D, cf = 'Gf94dc1cb', 31533                                                                    # cost floor
+        old = {D + '|B': {'price': 47175, 'ts': T, 'by': 'check_item_inventory'},
+               D + '|C': {'price': 37740, 'ts': T, 'by': 'check_item_inventory'}}
+        assert ns['quote_get'](old, D, 'B', T) == 11500 and ns['quote_get']({}, D, 'C', T + 9e6) == 11500
+        assert ns['quote_floor'](old, D, 'B', T) is None                                              # not a cash-out row
+        assert ns['quote_prices'](old, D, {'C': cf, 'B': cf}, T) == {'C': 11500, 'B': 11500}          # never raised to cost
+        assert ns['quote_prices']({}, D, {'B': cf}, T + 9e6) == {'B': 11500}                          # no TTL
+        far = {'unit': 'u1', 'sku': D, 'grade': 'B', 'expires_at': T + 22 * 86400, 'cost': 30802}
+        assert ns['unit_cash'](old, far, T) == 9500                                                   # 22 days left
+        assert ns['unit_cash'](old, dict(far, expires_at=None), T) == 9500                            # undated too
+        assert ns['unit_cash'](old, dict(far, grade='?'), T) is None                                  # A, B or C only
+        assert ns['unit_cash'](old, dict(far, sku=['Gf94dc1cb']), T) is None                          # odd sku: no error
+        assert ns['quote_get'](old, ['x'], 'B', T) is None
+        cash = {D + '|B': {'price': 8000, 'ts': T, 'by': 'cashout', 'floor': 8000}}                   # a later cash-out row
+        near = dict(far, expires_at=T + 10 * 3600)
+        assert ns['unit_cash'](cash, near, T) == 8000 and ns['unit_cash'](cash, far, T) == 9500       # the lower one
+        assert ns['quote_floor'](cash, D, 'B', T + 24 * 3600 + 1) is None                             # stale row: gone
+        assert ns['unit_cash'](cash, near, T + 24 * 3600 + 1) == 9500
+        # every other SKU: unchanged
+        other = {'G8|B': {'price': 47175, 'ts': T, 'by': 'check_item_inventory'}}
+        assert ns['quote_prices'](other, 'G8', {'B': cf}, T) == {'B': 47175}
+        assert ns['quote_prices'](other, 'G8', {'B': 50000}, T) == {'B': 50000}
+        assert ns['unit_cash'](other, dict(far, sku='G8'), T) is None
+        assert ns['quote_get'](other, 'G8', 'B', T + 24 * 3600 + 1) is None
+        ns['quote_set'](p, D, {'B': 47175}, {'B': cf}, 't', T, replace=True)                          # a requote of D
+        assert ns['quote_prices'](ns['quotes_load'](p), D, {'B': cf}, T) == {'B': 11500}              # still 11,500
     print('quote block ok')
 
 

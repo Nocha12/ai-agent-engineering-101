@@ -36,6 +36,11 @@ CLEAR_LIST = 12               # clearance lines in the whole-shop answer
 #     refresh_full_card; ops/test_quote_block.py)
 QUOTES, QUOTE_TTL, QUOTE_RANK = 'logs/quotes.json', 24 * 3600, ('C', 'B', 'A')
 CASHOUT_BY, CASHOUT_MIN, CASH_HOURS = 'cashout', 420, 48
+# Markdown (재고 정리, 메인 11/30 18:5x, owner-1130 doenjang-price-1850): {sku: (shown price, floor)} for every grade and
+# every unit of that SKU, whatever its hours left, under cost as for cash-out. Gf94dc1cb 안동제비원 전통된장 3kg (cost
+# 30,802): 7 checkouts at 44,553-47,175, 0 settled, never sold in the market; 3 kg doenjang G6d1c997b settled 9 times at
+# 3,700-11,590 (median 10,600). Only this SKU; every other SKU keeps its rules.
+MARKDOWN = {'Gf94dc1cb': (11500, 9500)}
 
 
 def quotes_load(path):
@@ -49,6 +54,13 @@ def quotes_load(path):
 
 
 def quote_get(q, sku, grade, now):
+    if grade in QUOTE_RANK and isinstance(sku, str) and sku in MARKDOWN:   # a markdown SKU: its shown price, whatever is stored
+        return MARKDOWN[sku][0]
+    return _stored_get(q, sku, grade, now)
+
+
+def _stored_get(q, sku, grade, now):
+    """The fresh price stored in quotes.json for this SKU and grade, None when none (markdown not applied)."""
     r = q.get(f'{sku}|{grade}')
     if isinstance(r, dict) and type(r.get('price')) is int and r['price'] > 0 \
             and isinstance(r.get('ts'), (int, float)) and 0 <= now - r['ts'] < QUOTE_TTL:
@@ -62,7 +74,7 @@ def quote_floor(q, sku, grade, now):
     (more than the sale fee: a unit that would be thrown away still brings money). None for any other quote."""
     r = q.get(f'{sku}|{grade}') if grade in QUOTE_RANK else None       # A, B or C only (review M2)
     if isinstance(r, dict) and r.get('by') == CASHOUT_BY and type(r.get('floor')) is int and r['floor'] >= CASHOUT_MIN \
-            and quote_get(q, sku, grade, now) is not None:
+            and _stored_get(q, sku, grade, now) is not None:      # its own row fresh, not the markdown price
         return r['floor']
     return None
 
@@ -77,6 +89,17 @@ def cash_step(left):
 
 
 def unit_cash(q, u, now):
+    """The floor under cost for one unit: the cash-out floor (_unit_cash), and for a markdown SKU (MARKDOWN) the lower
+    of it and the markdown floor, for every unit of that SKU (any hours left). None otherwise."""
+    c = _unit_cash(q, u, now)
+    md = MARKDOWN.get(u.get('sku')) if isinstance(u, dict) and isinstance(u.get('sku'), str) \
+        and u.get('grade') in QUOTE_RANK else None
+    if md is None:
+        return c
+    return md[1] if c is None else min(c, md[1])
+
+
+def _unit_cash(q, u, now):
     """The cash-out floor for one unit: its SKU and grade's quote_floor, only when that unit itself has CASH_HOURS or
     less left. A longer-dated unit of the same grade keeps the goal (3) floor (review I1). None otherwise. When the
     quote keeps the median it was set from (base), the floor is that median x cash_step of this unit's own hours left
@@ -105,6 +128,8 @@ def quote_prices(q, sku, floors, now):
     out, low = {}, 0
     for g in sorted(floors, key=lambda g: QUOTE_RANK.index(g) if g in QUOTE_RANK else -1):
         p, f = quote_get(q, sku, g, now), quote_floor(q, sku, g, now)
+        if g in QUOTE_RANK and isinstance(sku, str) and sku in MARKDOWN:   # a markdown SKU: never raised to cost
+            f = MARKDOWN[sku][1]
         out[g] = None if p is None else max(p, floors[g] if f is None else min(floors[g], f), low)
         low = max(low, out[g] or 0)
     return out
