@@ -1080,6 +1080,16 @@ def _sales_orders():
     return out
 
 
+def _grade_dict(v):
+    """A {grade: price} given as a dict or as its JSON text (review r1 M1); None for anything else."""
+    if isinstance(v, str) and v.strip().startswith('{'):
+        try:
+            v = json.loads(v)
+        except (ValueError, RecursionError):
+            return None
+    return v if isinstance(v, dict) else None
+
+
 UNPRICED_NOTE = ('unpriced 등급은 안내가를 정하지 않았습니다(다른 등급 가격을 물려주지 않음). 떨이 단위는 private_checkout을 price 없이 '
                  '내면 떨이가로 나가고, 아니면 check_item_inventory {sku, quote:{등급:가격}}로 그 등급 가격을 정합니다')
 
@@ -1089,7 +1099,7 @@ def grade_prices(args):
     passed as price counts too (11/27 16:22 G1b172964: it was read as its first number); prices wins per grade."""
     out = {}
     for key in ('price', 'prices'):
-        g = args.get(key) if isinstance(args, dict) else None
+        g = _grade_dict(args.get(key)) if isinstance(args, dict) else None
         if isinstance(g, dict):
             for k, v in g.items():
                 k = str(k).strip().upper()[:1]
@@ -1314,11 +1324,13 @@ def _op(op, args, kit, s, now, w=None):
         # announced and checked at its floor (review I3, r2 I-N2)
         shown = {g: max(v, st['floors'][g]) for g, v in quote_prices(quotes_load(_quotes_path(kit)), sku, st['floors'],
                                                                      now).items() if v}
-        pa = 0 if isinstance(args.get('price'), dict) else int(_num(args.get('price')))   # per-grade: read above
+        pa = 0 if _grade_dict(args.get('price')) is not None else int(_num(args.get('price')))   # per-grade: read above
         if shown:                                       # a grade with a shown price keeps it; the rest take what was given
             merged = {g: shown.get(g) or prices.get(g) or pa for g in st['grades']}
             if all(merged.values()):                    # every grade priced: each is checked against its own floor (r2 I-1)
                 prices = merged
+            elif not prices and not pa:                 # nothing given: the shown grades go, the rest unpriced (r1 M3)
+                prices = dict(shown)
         price = pa or (max(prices.values()) if prices else 0)
         if prices and (set(st['grades']) <= set(prices) or not pa):   # each priced grade at its own price: its own floor
             # (no one price given: an unpriced grade gets no quote here, so its floor is not the bar; owner-0315)
@@ -1334,12 +1346,13 @@ def _op(op, args, kit, s, now, w=None):
                                st['floors'], 'restock_shoutout', now)
         except Exception:
             stored = {}
-        if set(st['grades']) <= set(stored):
-            prices = {g: max(stored[g], st['floors'][g]) for g in st['grades']}   # a cash-out quote: at its floor (r2 I-N2)
-            price = max(prices.values())
+        known = dict(shown, **stored)                   # what the checkout signs for each grade (review r1 I1)
+        prices = {g: max(known.get(g) or prices.get(g) or pa, st['floors'][g]) for g in st['grades']
+                  if known.get(g) or prices.get(g) or pa}   # a cash-out quote: at its floor (r2 I-N2)
+        price = max(prices.values()) if prices else price
         quote_note = None
         asked_for = {g: given.get(g) or pa for g in st['grades']}
-        unpriced = [g for g in st['grades'] if not prices.get(g)]
+        unpriced = [g for g in st['grades'] if g not in prices]
         if any(v and prices.get(g) != v for g, v in asked_for.items()):         # only grades a price was given for
             quote_note = '안내가가 이미 있는 등급은 그 값으로 알립니다: ' + '·'.join(f'{g} {v:,}' for g, v in prices.items())
         wkey = _window(inv, s, now)

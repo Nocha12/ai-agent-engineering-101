@@ -114,6 +114,37 @@ class Live(unittest.TestCase):
         self.assertEqual(r['prices'], {'A': 26000, 'C': 16500})
         self.assertEqual(json.loads(Path('logs/quotes.json').read_text(encoding='utf-8'))['MILK|C']['price'], 16500)
 
+    def test_partial_prices_answer_the_stored_shown_prices(self):
+        # review r1 I1: stored A 28,000 (not the A given), C none -> the answer says A 28,000 (what the checkout signs)
+        q = {'MILK|A': {'price': 28000, 'ts': T0 - 3600, 'by': 'restock_shoutout'},
+             'MILK|B': {'price': 27003, 'ts': T0 - 60, 'by': 'private_checkout'}}
+        Path('logs/quotes.json').write_text(json.dumps(q), encoding='utf-8')
+        self.m.inv = {'units': [MILK, dict(MILK, unit='u8', grade='B'), dict(MILK, unit='u9', grade='C', cost=9000)],
+                      'restock': {'open': True, 'opens_at': T0}}
+        r = self.call(op='restocked', sku='MILK', prices={'B': 27003, 'A': 27464})
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(r['prices'], {'A': 28000, 'B': 27003})
+        self.assertIn('A 28,000', r['quote_note'])
+        self.assertEqual(r['unpriced'], ['C'])
+        # a grade with a stored shown price is not unpriced, though no price was given for it here
+        Path('logs/quotes.json').write_text(json.dumps({'MILK|C': {'price': 15000, 'ts': T0 - 60, 'by': 'cashout'}}),
+                                            encoding='utf-8')
+        r = self.call(op='restocked', sku='MILK', prices={'A': 27464})
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(r['prices'], {'A': 27464, 'C': 15000})
+        self.assertEqual(r['unpriced'], ['B'])
+        # nothing given: the grades with a shown price go, the rest unpriced (review r1 M3; was '가격이 하한보다 낮습니다')
+        r = self.call(op='restocked', sku='MILK')
+        self.assertTrue(r['ok'], r)
+        self.assertEqual((r['prices'], r['unpriced']), ({'A': 27464, 'C': 15000}, ['B']))
+
+    def test_grade_prices_passed_as_json_text_are_read_per_grade(self):
+        # review r1 M1: price '{"A": 26000, "C": 16500}' (JSON text) was read as its first number for every grade
+        self.m.inv = {'units': [MILK, dict(MILK, unit='u9', grade='C', cost=9000)], 'restock': {'open': True, 'opens_at': T0}}
+        r = self.call(op='restocked', sku='MILK', price='{"A": 26000, "C": 16500}')
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(r['prices'], {'A': 26000, 'C': 16500})
+
     def test_markdown_sku_restocked_at_its_price(self):
         # markdown (11/30 18:5x review M1): Gf94dc1cb is announced at 11,500 and checked against 9,500, not 31,533
         dj = dict(MILK, sku='Gf94dc1cb', name='안동제비원 전통된장 3kg', grade='B', cost=30802)
