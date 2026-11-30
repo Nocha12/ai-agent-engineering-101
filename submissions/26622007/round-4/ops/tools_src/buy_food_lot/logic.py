@@ -247,7 +247,9 @@ def own_prices(sku, now):
                 amount, ts = row.get('amount'), row.get('ts')
                 if (row.get('sku') == sku and row.get('grade') in ('A', 'B', 'C') and _num(amount) and amount > 0
                         and _num(ts)):
-                    by_unit[row.get('unit') or len(by_unit)] = (row['grade'], ts, amount)
+                    unit = row.get('unit')
+                    key = unit if isinstance(unit, str) and unit else ('row', len(by_unit))
+                    by_unit[key] = (row['grade'], ts, amount)
     except OSError:
         return {}
     seen = {}
@@ -263,14 +265,15 @@ def own_prices(sku, now):
 
 
 def expected_sells(sku, units, now, shelf, base):
-    """Expected sale price of each unit: the grade it will have SALE_HOURS (of its grade now) from now, or the quote's
-    grade when the shelf life or expiry is unknown (B when both are). Our own median for that SKU and grade when we
+    """Expected sale price of each unit: the grade it will have SALE_HOURS (of its grade now) from now. Its grade now is
+    the worse of the quote's grade and the one its share of shelf life left gives; the quote's grade alone when the shelf
+    life or expiry is unknown (B when both are). Our own median for that SKU and grade when we
     have one, never above `base` (the market median, or list x 0.6); without one, base, x C_RATIO for C."""
     own, out = None, []
     for u in units:
         grade = u.get('grade') if u.get('grade') in ('A', 'B', 'C') else None
         expires = u.get('expires_at')
-        if shelf and isinstance(expires, (int, float)):
+        if shelf and _num(expires):
             left = (expires - now) / 3600
             grade = max(grade or 'A', grade_at(left, shelf))                # 'C' > 'B' > 'A': the worse one
             grade = max(grade, grade_at(left - SALE_HOURS[grade], shelf))

@@ -335,13 +335,14 @@ class BuyPriceKnowsGradeAndTimeLeft(unittest.TestCase):
         rows += [{'ts': now - 40 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(med * p), 'unit': 'o%d' % i}
                  for i, p in enumerate((0.2, 0.3, 0.4))]
         rows += [{'ts': now - 40 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': True, 'unit': 'bad'},
-                 {'ts': now - 40 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(med * 0.1), 'unit': 'o0'}]  # o0 corrected
+                 {'ts': True, 'sku': self.sku, 'grade': 'C', 'amount': int(med * 0.05), 'unit': 'bad-ts'},
+                 {'ts': now - 40 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(med * 0.1), 'unit': 'o2'}]  # o2 corrected
         with open(self.sales, 'w', encoding='utf-8') as f:
             f.write('not json ' + self.sku + '\n["' + self.sku + '"]\n')
             for r in rows:
                 f.write(json.dumps(r) + '\n')
         sells = self.g['expected_sells'](self.sku, [self.unit(0.3, now)], now, self.item[3], med)
-        self.assertEqual(sells[0], int(med * 0.4))       # 2 in 24 h: the round's 5 units 0.1, 0.3, 0.4, 0.9, 0.9 -> 0.4
+        self.assertEqual(sells[0], int(med * 0.3))       # 2 in 24 h: the round's 5 units 0.2, 0.3, 0.1 (o2 later row), 0.9, 0.9
 
     def test_units_the_quote_does_not_describe_sell_at_the_median(self):
         import time
