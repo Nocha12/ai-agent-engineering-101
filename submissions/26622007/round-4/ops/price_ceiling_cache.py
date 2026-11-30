@@ -21,6 +21,13 @@ from pathlib import Path
 FIRST_HASH = '63363a384a5fc9f697413597cfd90874bbeaccf8fa69da9c96ceaf9fc442995b'
 ESSENTIAL_LEAVES = ('곡물', '계란', '우유/두유', '국수/파스타/누들', '신선과일(부패주의)', '신선야채(부패주의)')
 KINDS = ('food', 'goods')
+# The expected sale price (items[sku][5], price_ceiling's market_sell, the sell of buy_food_lot's break-even ceiling) is
+# the median of the last SELL_RECENT_H hours of public settles of the SKU when there are SELL_RECENT_MIN or more, the
+# whole round's median otherwise. margin-1855 (11/30 15:40-18:40): the round's median stood above what the market paid
+# in the last day (계란 20구 8,158 vs 7,670, 실큰두부 3,101 vs 2,939, 총각김치 9,205 vs 8,518), so lots were bought at
+# costs only a floor sale (+206 credits) or a cash-out under cost could clear: 10 of 40 sales at the floor, 4 under cost.
+SELL_RECENT_H = 24
+SELL_RECENT_MIN = 3
 
 
 def require(valid, message):
@@ -69,6 +76,7 @@ def build(catalog, ledger):
     last_seq = batches = 0
     units, sold = {}, set()
     costs, counts, prices = defaultdict(list), Counter(), defaultdict(list)
+    stamps = defaultdict(list)                   # settle times, beside prices
     for seq, event in enumerate(ledger, 1):
         timestamp, digest = event['ts'], text(event['hash'])
         require(integer(event['seq'], 1) == seq and event['prev'] == previous_hash and
@@ -104,19 +112,23 @@ def build(catalog, ledger):
             require(units.get(unit) == sku and unit not in sold, f'unmatched settlement at {seq}')
             sold.add(unit)
             prices[sku].append(integer(data['amount']))
+            stamps[sku].append(timestamp)
 
     require(start is not None, 'no Round 4 activity')
     rates = {kind: [0, 0] for kind in KINDS}
     for sku, row in items.items():
         sales, count = len(prices[sku]), counts[sku]
-        row[5:] = [statistics.median(prices[sku]) if sales else None,
+        recent = [p for p, t in zip(prices[sku], stamps[sku]) if t >= end - SELL_RECENT_H * 3600]
+        sell = recent if len(recent) >= SELL_RECENT_MIN else prices[sku]
+        row[5:] = [statistics.median(sell) if sales else None,
                    statistics.median(costs[sku]) if count else None, sales, count]
         rates[row[1]][0] += sales
         rates[row[1]][1] += count
     return {'schema_version': 2, 'items': items, 'rates': rates,
             'sample': {'round': 4, 'start': kst(start), 'end': kst(end), 'last_seq': last_seq,
                        'observed_minutes': round((end - start) / 60, 3),
-                       'supply_batches': batches},
+                       'supply_batches': batches,
+                       'sell_recent': {'hours': SELL_RECENT_H, 'min_settles': SELL_RECENT_MIN}},
             'fallback': {'sell_list_multiplier': 0.60, 'cost_list_multiplier': 0.54},
             'essential_rule': {'food_category_leaves': ESSENTIAL_LEAVES,
                                'food_leaf_and_name_contains': {'즉석조리식품': '라면', '주스/코코아/생수': '생수'}}}
