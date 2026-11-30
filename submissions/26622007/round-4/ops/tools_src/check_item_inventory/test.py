@@ -137,6 +137,18 @@ def test(run, kit):
         ok = run({'sku': 'BUN', 'quote': {'C': 6400}, '_inventory': bun, '_now': now}, kit)
         assert 'quote_error' not in ok and ok['quoted_sku'] == 'BUN', ok
         assert {i['price'] for i in ok['items']} == {6400}, ok
+        assert '5,170~7,463' in hi['quote_error'], hi                         # r1 M1: the range to ask again
+        rq = run({'sku': 'BUN', 'quote': {'C': 9000}, 'requote': True, '_inventory': bun, '_now': now}, kit)
+        assert '기존 C 6,400 유지' in rq['quote_error'] and {i['price'] for i in rq['items']} == {6400}, rq   # r1 M3
+        # review r1 I1: a floor at or over the cap cannot go under it; the old path stores the floor, nothing refused
+        dear = {'units': [{'unit': 'd1', 'sku': 'BUN2', 'grade': 'C', 'cost': 7000, 'name': '단팥빵90g×6개입'}]}
+        with open(QF, encoding='utf-8') as f:
+            qq = json.load(f)
+        qq['BUN2|A'] = {'price': 7464, 'ts': now - 36000, 'by': 'restock_shoutout'}
+        with open(QF, 'w', encoding='utf-8') as f:
+            json.dump(qq, f)
+        fd = run({'sku': 'BUN2', 'quote': {'C': 8000}, '_inventory': dear, '_now': now}, kit)
+        assert 'quote_error' not in fd and fd['items'][0]['price'] == 8197, fd
         two = {'units': rice['units'] + [{'unit': 'k9', 'sku': 'R10', 'grade': 'B', 'cost': 9000, 'name': '쌀 10kg'}]}
         amb = run({'sku': '쌀', 'quote': {'B': 20000}, '_inventory': two, '_now': now + 2}, kit)
         assert 'R10' in amb['quote_error'] and 'quoted_sku' not in amb, amb         # review r1 M9: no silent pick

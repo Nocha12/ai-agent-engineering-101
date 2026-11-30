@@ -256,19 +256,31 @@ def clearance(u, base, now):
 # --- end shared clearance block
 
 
-def _over_higher(q, sku, want, now, replace):
-    """{grade: (asked, higher grade, its quote)} for each asked grade that would be stored (none stored yet, or
-    requote) at or over a stored higher grade's quote (the lowest of them): quote_fit would cut it to that quote,
-    so a C unit would be shown at a B or A price (owner-0620: 단팥빵 C 8,175 -> A 7,464, 12/1 04:56)."""
+def _over_higher(q, sku, want, floors, now, replace):
+    """{grade: note} for each asked grade that would be stored (none stored yet, or requote) at or over a stored higher
+    grade's quote (the lowest of them) while its own floor and the lower grades' quotes are under it: quote_fit would
+    cut it down to that quote, so a C unit would be shown at a B or A price (owner-0620: 단팥빵 C 8,175 -> A 7,464,
+    12/1 04:56). A floor at or over the cap keeps the old path (quote_fit stores the floor; review r1 I1)."""
     out = {}
     for g, p in want.items():
-        if g not in QUOTE_RANK or (not replace and quote_get(q, sku, g, now) is not None):
+        if g not in QUOTE_RANK:
             continue
-        hs = [(c, h) for h in QUOTE_RANK[QUOTE_RANK.index(g) + 1:] for c in [quote_get(q, sku, h, now)] if c]
-        if hs:
-            c, h = min(hs)
-            if p >= c:
-                out[g] = (p, h, c)
+        have = quote_get(q, sku, g, now)
+        if have is not None and not replace:
+            continue
+        r = QUOTE_RANK.index(g)
+        hs = [(c, h) for h in QUOTE_RANK[r + 1:] for c in [quote_get(q, sku, h, now)] if c]
+        if not hs:
+            continue
+        c, h = min(hs)
+        low = max([int(floors.get(g, 0))] + [x for x in (quote_get(q, sku, x2, now) for x2 in QUOTE_RANK[:r]) if x])
+        if p >= c and low < c:
+            n = f'{g} {p:,} 저장 안 함: {g}는 {h} 안내가 {c:,}보다 낮아야 합니다({low:,}~{c - 1:,}로 다시 quote)'
+            if have is not None:                        # review r1 M3: a refused requote keeps the old price
+                n += f', 기존 {g} {have:,} 유지'
+            if replace and h in want:                   # review r1 M2: the cap is the stored one, before this call
+                n += f', {h}를 먼저 requote한 뒤 {g}를 다시 quote'
+            out[g] = n
     return out
 
 
@@ -1089,12 +1101,12 @@ def answer(args, kit):
             elif not want:
                 set_note = 'quote는 이 SKU에 있는 등급과 양의 정수 가격만 받습니다'
             else:
-                over = _over_higher(quotes_load(_quotes_path(kit)), sku, want, now, bool(args.get('requote')))
+                over = _over_higher(quotes_load(_quotes_path(kit)), sku, want,
+                                    {g: f for (s, g), f in gf.items() if s == sku}, now, bool(args.get('requote')))
                 for g in over:
                     want.pop(g)
                 if over:                                # owner-0620: said, never cut to the higher grade's price
-                    set_note = ', '.join(f'{g} {p:,}은 {h} 안내가 {c:,}보다 낮아야 합니다(저장 안 함)'
-                                         for g, (p, h, c) in sorted(over.items()))
+                    set_note = '; '.join(over[g] for g in sorted(over))
             if want and len(skus) == 1:
                 try:
                     got = quote_set(_quotes_path(kit), sku, want, {g: f for (s, g), f in gf.items() if s == sku},
