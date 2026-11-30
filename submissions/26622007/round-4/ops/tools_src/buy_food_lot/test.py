@@ -261,7 +261,8 @@ def test(run, kit):
         if os.path.exists('ops/price_ceiling.py'):      # the kit runs this test in the shop root
             from runpy import run_path
             m, src = be('not-a-sku', 2, q, 12000, g['_clock']())
-            assert src.startswith('list') and m == 12000 * 0.6 * 0.99 * 2 - 420 - 206 - 1000, (m, src)
+            even = (12000 * 0.6 * 0.99 * 2 - 420 - 206 - 1000) / 2          # break-even per unit, 6,315
+            assert src.startswith('list') and abs(m - min(even - 300, even / 1.10) * 2) < 1e-6, (m, src)   # 11/30 margin-2040: + max(300, 10%)
             sku = next(iter(run_path('ops/price_ceiling.py')['DATA']['items']))
             assert be(sku, 2, q, 12000, g['_clock']())[0] == -1
         g['append'](files[0], {'quote': 'q9', 'state': 'paying'})     # an operator 'resolved' row closes an open one
