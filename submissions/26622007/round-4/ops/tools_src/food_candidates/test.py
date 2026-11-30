@@ -721,6 +721,42 @@ def _test_held(g, K, now):
         e5 = find(ask(FI, units(('G65152ab6', 2, False)), FISH)['customer_asked_out_of_stock'], 'G65152ab6')
         assert [h['sku'] for h in e5[0].get('held_maybe', [])] == ['G65152ab6'], e5
         assert 'bought_after_ask' in r1['note'], r1['note']
+        #    review r1 I2: only a buy within BOUGHT_FOR_H of the last ask is taken as bought for it
+        hist['G65152ab6']['last'] = now - 5 * 3600 + g['BOUGHT_FOR_H'] * 3600 + 60
+        e6 = find(ask(FI, units(('G65152ab6', 2, False)), FISH)['customer_asked_out_of_stock'], 'G65152ab6')
+        assert [h['sku'] for h in e6[0].get('held_maybe', [])] == ['G65152ab6'] and 'held' not in e6[0], e6
+        #    review r1 M1: a customer served since does not hold the time back (the third asked at now-4.5h and bought it)
+        hist['G65152ab6']['last'] = now - 4 * 3600
+        late = dict(row('fish7', '생선', '생선 있나요'), ts=now - 3.5 * 3600)
+        g['served'] = lambda now=None, **k: {'fish7': [(now - 3 * 3600, 'G65152ab6')]}
+        try:
+            e7 = find(ask(FI + [late], units(('G65152ab6', 2, False)), FISH)['customer_asked_out_of_stock'], 'G65152ab6')
+        finally:
+            g['served'] = lambda now=None, **k: {}
+        assert e7 and e7[0].get('met_customers') == 1 and [h['sku'] for h in e7[0].get('held', [])] == ['G65152ab6'], e7
+        assert e7[0]['last_asked'] == g['time'].strftime('%m-%d %H:%M', g['time'].localtime(now - 3.5 * 3600)), e7  # shown as before
+        #    review r1 I1: a first option held only by this mark never moves the ask or its cut; a 'near' option is not marked
+        FISH1 = FISH[1:]                                 # the 볼락 is the first option now (its name lacks 생선: not named)
+        g['ours'] = lambda now=None, **k: {}
+        base = ask(FI + [MILK_ASK], units(('G65152ab6', 2, False)), FISH1 + MILK)
+        fe = find(base['customer_asked_out_of_stock'], 'G65152ab6')
+        assert fe and fe[0]['buy_options'][0]['sku'] == 'G65152ab6' and fe[0].get('held_maybe'), fe
+        g['ours'] = lambda now=None, **k: hist
+        marked = ask(FI + [MILK_ASK], units(('G65152ab6', 2, False)), FISH1 + MILK)
+        fm = find(marked['customer_asked_out_of_stock'], 'G65152ab6')
+        assert fm[0].get('held') and fm[0]['held'][0].get('bought_after_ask') and not g['held_first'](fm[0]), fm
+        assert [x['asked'] for x in marked['customer_asked_out_of_stock']] == [x['asked'] for x in base['customer_asked_out_of_stock']]
+        PA = [f('G-onion', '국내산 양파 1kg'), f('G-garlic', '국내산 깐마늘 1kg')]
+        PAS = [dict(row('pa%d' % k, '파', '파 있나요'), ts=now - 5 * 3600) for k in range(2)]
+        g['ours'] = lambda now=None, **k: {'G-onion': {'bought': 1, 'sold': 0, 'expired': 0, 'last': now - 4 * 3600}}
+        pe = find(ask(PAS, units(('G-onion', 1, False)), PA)['customer_asked_out_of_stock'], 'G-onion')
+        assert pe and pe[0]['buy_options'][0]['sku'] == 'G-onion' and pe[0]['buy_options'][0].get('near'), pe
+        assert pe and not any(h.get('bought_after_ask') for h in pe[0].get('held', []) + pe[0].get('held_maybe', [])), pe
+        #    review r1 M2: an ours() that is not a dict hides nothing and marks nothing
+        for odd in (None, [], 'x', {'G65152ab6': None}, {'G65152ab6': {'last': None}}):
+            g['ours'] = lambda now=None, odd=odd, **k: odd
+            eo = find(ask(FI, units(('G65152ab6', 2, False)), FISH)['customer_asked_out_of_stock'], 'G65152ab6')
+            assert eo and 'held' not in eo[0] and eo[0].get('held_maybe'), (odd, eo)
     finally:
         g['ours'] = saved_ours
     #    held by a later option, the ask keeps its rank (it is not moved behind the stock-0 asks)

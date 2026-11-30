@@ -66,6 +66,8 @@ SMALL_N = 4                          # ... or at most this many pieces; an unkno
 FRESH_H = 3                          # an exact-spec ask this recent is matched and listed on its own (v3)
 FRESH_MAX = 5                        # ... at most this many matched, the most recent first
 FRESH_KEEP = 2                       # ... and at most this many kept beside the most asked / in fit() (review I2)
+BOUGHT_FOR_H = 3                     # a held option bought this soon after an item's last ask was bought for it (owner-0020:
+                                    # the 볼락 for '생선' 1.5 h after; review r1 I2: a later buy is not taken as one for it)
 # words that are not the thing itself when last in an ask ('작은 포장', '평소 마시기 좋은 제품', '300g 단품', '저염 양념')
 GENERIC = {'작은', '포장', '제품', '단품', '재료', '종류', '반찬', '양념', '간식', '상품', '정도', '용품', '것들', '종류별',
            '묶음', '낱개', '한팩', '한개', '세트', '소량', '대용', '위주', '구성', '제외', '오리지널', '평소', '좋은', '모둠', '모듬'}
@@ -188,7 +190,7 @@ def _tail(path, limit):
 
 
 def ours(now=None, hours=HIST_H, decs=DECS, sales=OWN):
-    """{sku: {'bought', 'sold', 'expired'}}: our own history of a SKU in the last `hours`, shown beside it as information.
+    """{sku: {'bought', 'sold', 'expired'[, 'last']}}: our own history of a SKU in the last `hours`, shown beside it as information.
     check-0310 (11/30): chicken 14 bought -> 6 sold, 8 expired, then 2 bought again for 27,581 on asks alone; the tool
     showed market_sold and we_hold but not this. bought: units of our ok buy_food_lot results; sold: our sales of the
     SKU; expired: units bought then whose expires_at passed with no sale of that unit. It limits, blocks or leaves out
@@ -741,6 +743,8 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         met = {c for c in e['_who'] if any(s in skus and t >= when.get(c, float('inf')) for t, s in served_to.get(c, ()))}
         if met:                                         # sold to that customer after the ask: that ask is met
             e['_who'] -= met
+            if e['_who'] and all(c in when for c in e['_who']):   # review r1 M1: the open asks' time for bought_after_ask
+                e['_open_last'] = max(when[c] for c in e['_who'])
             e['customers'] = len(e['_who'])
             e['_both'] = max(0, e.get('_both', 0) - len(met))
             e['met_customers'] = len(met)
@@ -755,6 +759,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         e.pop('_both', None)
         last = e.pop('_last')
         e['last_asked'] = time.strftime('%m-%d %H:%M', time.localtime(last))
+        last = e.pop('_open_last', last)
         must, pref, sz = e.pop('_must', set()), e.pop('_prefer', set()), e.pop('_size', [])
         if must or sz:                                  # v3: the spec the customer wrote (must) / said in the chat (prefer)
             e['spec'] = {k: v for k, v in (('must', [w for w in SPEC_WORDS if w in must]),
@@ -781,10 +786,12 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
                      and _names_item(str((by_sku.get(h['sku']) or {}).get('name') or (opt.get(h['sku']) or {}).get('name') or ''), iw)]
         # owner-0020 (12/1 23:05): '생선' asked by 2 before 19:03, when we bought 2 반건조 볼락 (the 2nd option, 생선
         # only in [바다생선가게]) for them; held_maybe -> 2 more bought, the SKU sold 0 all round. A held option we
-        # bought after the item's last ask was bought for it: held, bought_after_ask (a mark only, as every mark here)
+        # bought within BOUGHT_FOR_H after the item's last open ask, not a 'near' option, was bought for it: held,
+        # bought_after_ask. A mark only: held_first() does not count it, so the ask's rank and cuts stay (review r1 I1, I2)
         for h in fits:
             t = bought.get(h['sku'])
-            if h not in held_now and type(t) in (int, float) and math.isfinite(t) and t > last:
+            if (h not in held_now and not (opt.get(h['sku']) or {}).get('near') and type(t) in (int, float)
+                    and math.isfinite(t) and last < t <= last + BOUGHT_FOR_H * 3600):
                 h['bought_after_ask'] = True
                 held_now.append(h)
         if held_now:                                    # we look to hold what was asked: sell it first
@@ -806,11 +813,13 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
 
 def held_first(e):
     """The ask's first option is held (the rule of the rank and the cuts before check-0610 7-1): a later held option
-    marked held changes the mark only, never where the ask goes or whether it is kept."""
+    marked held changes the mark only, never where the ask goes or whether it is kept; nor does a hold marked only
+    bought_after_ask (owner-0020 review r1 I1)."""
     opts = e.get('buy_options') if isinstance(e, dict) else None
     first = opts[0].get('sku') if isinstance(opts, list) and opts and isinstance(opts[0], dict) else None
     held = e.get('held') if isinstance(e, dict) else None
-    return bool(first) and isinstance(held, list) and any(isinstance(h, dict) and h.get('sku') == first for h in held)
+    return bool(first) and isinstance(held, list) and any(isinstance(h, dict) and h.get('sku') == first
+                                                          and not h.get('bought_after_ask') for h in held)
 
 
 def _ask_words(g):
