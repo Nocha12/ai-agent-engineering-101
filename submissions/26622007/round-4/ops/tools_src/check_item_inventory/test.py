@@ -116,6 +116,27 @@ def test(run, kit):
         assert low['ok'] and 'quote_error' in low, low                    # unknown grade: said, stock still shown
         fl = run({'sku': 'R5', 'quote': {'C': 100}, 'requote': True, '_inventory': rice, '_now': now + 1}, kit)
         assert {i['grade']: i['price'] for i in fl['items']}['C'] == 10420, fl     # never below the grade floor (11/30: with profit)
+        # owner-0620 (12/1 04:56 단팥빵 G78043c87): stored A 7,464 (stale, under B) and B 7,573; a C quote of 8,175 was
+        # cut to A's 7,464 and stored, so C sold at A's price. A lower grade asked at or over a higher grade's quote is
+        # not stored and the answer says the price it must stay under; under it is stored as asked.
+        with open(QF, encoding='utf-8') as f:
+            qq = json.load(f)
+        qq['BUN|A'] = {'price': 7464, 'ts': now - 36000, 'by': 'restock_shoutout'}
+        qq['BUN|B'] = {'price': 7573, 'ts': now - 3600, 'by': 'private_checkout'}
+        with open(QF, 'w', encoding='utf-8') as f:
+            json.dump(qq, f)
+        bun = {'units': [{'unit': 'b1', 'sku': 'BUN', 'grade': 'C', 'cost': 4275, 'name': '단팥빵90g×6개입'},
+                         {'unit': 'b2', 'sku': 'BUN', 'grade': 'C', 'cost': 2852, 'name': '단팥빵90g×6개입'}]}
+        hi = run({'sku': 'BUN', 'quote': {'C': 8175}, '_inventory': bun, '_now': now}, kit)
+        assert hi['ok'] and all(i['price'] is None for i in hi['items']), hi           # not stored, not shown
+        assert 'quoted_sku' not in hi and 'quote_kept' not in hi and '7,464' in hi['quote_error'], hi
+        with open(QF, encoding='utf-8') as f:
+            assert 'BUN|C' not in json.load(f)
+        eq = run({'sku': 'BUN', 'quote': {'C': 7464}, '_inventory': bun, '_now': now}, kit)
+        assert all(i['price'] is None for i in eq['items']) and '7,464' in eq['quote_error'], eq   # equal: not stored either
+        ok = run({'sku': 'BUN', 'quote': {'C': 6400}, '_inventory': bun, '_now': now}, kit)
+        assert 'quote_error' not in ok and ok['quoted_sku'] == 'BUN', ok
+        assert {i['price'] for i in ok['items']} == {6400}, ok
         two = {'units': rice['units'] + [{'unit': 'k9', 'sku': 'R10', 'grade': 'B', 'cost': 9000, 'name': '쌀 10kg'}]}
         amb = run({'sku': '쌀', 'quote': {'B': 20000}, '_inventory': two, '_now': now + 2}, kit)
         assert 'R10' in amb['quote_error'] and 'quoted_sku' not in amb, amb         # review r1 M9: no silent pick

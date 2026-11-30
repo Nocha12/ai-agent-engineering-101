@@ -13,7 +13,8 @@ ok:false, never zero stock.
 Shown price (operator 11/26 12:40): each grade carries price, the one shown price for that SKU and grade kept in
 logs/quotes.json by the shared quote block (also in private_checkout and restock_shoutout): never below the grade's
 floor, never below a lower grade's. args {sku, quote: {grade: price}} sets the shown price for a grade that has none;
-requote: true replaces it. Answers and checkouts quote that price, so one unit is not offered at two prices.
+requote: true replaces it. A lower grade asked at or over a higher grade's stored quote is not stored (quote_error
+names the price to stay under; owner-0620). Answers and checkouts quote that price, so one unit is not offered at two prices.
 
 Clearance (떨이, 대표님 11/26 19:05; shared clearance block): units whose time left is half or less of min(shelf life,
 48 h) carry clearance {price, floor}; args {} lists them first (clearance, soonest first, CLEAR_LIST at most). The
@@ -253,6 +254,22 @@ def clearance(u, base, now):
     return {'price': price, 'floor': floor, 'hours_left': round(left, 1), 'r': round(r, 3),
             'loss': price < math.ceil((cost + CLEAR_GAS + CLEAR_FEE) / 0.99)}
 # --- end shared clearance block
+
+
+def _over_higher(q, sku, want, now, replace):
+    """{grade: (asked, higher grade, its quote)} for each asked grade that would be stored (none stored yet, or
+    requote) at or over a stored higher grade's quote (the lowest of them): quote_fit would cut it to that quote,
+    so a C unit would be shown at a B or A price (owner-0620: 단팥빵 C 8,175 -> A 7,464, 12/1 04:56)."""
+    out = {}
+    for g, p in want.items():
+        if g not in QUOTE_RANK or (not replace and quote_get(q, sku, g, now) is not None):
+            continue
+        hs = [(c, h) for h in QUOTE_RANK[QUOTE_RANK.index(g) + 1:] for c in [quote_get(q, sku, h, now)] if c]
+        if hs:
+            c, h = min(hs)
+            if p >= c:
+                out[g] = (p, h, c)
+    return out
 
 
 def _quotes_path(kit):
@@ -1072,13 +1089,19 @@ def answer(args, kit):
             elif not want:
                 set_note = 'quote는 이 SKU에 있는 등급과 양의 정수 가격만 받습니다'
             else:
+                over = _over_higher(quotes_load(_quotes_path(kit)), sku, want, now, bool(args.get('requote')))
+                for g in over:
+                    want.pop(g)
+                if over:                                # owner-0620: said, never cut to the higher grade's price
+                    set_note = ', '.join(f'{g} {p:,}은 {h} 안내가 {c:,}보다 낮아야 합니다(저장 안 함)'
+                                         for g, (p, h, c) in sorted(over.items()))
+            if want and len(skus) == 1:
                 try:
                     got = quote_set(_quotes_path(kit), sku, want, {g: f for (s, g), f in gf.items() if s == sku},
                                     'check_item_inventory', now, replace=bool(args.get('requote')))
                     quoted = sku
                     kept = {g: v for g, v in got.items() if v != want.get(g)}
                     if kept:                            # say what is shown instead (r2 M-5); requote: true changes it
-                        set_note = None
                         quoted = {'sku': sku, 'kept': kept}
                 except Exception as e:                  # the stock answer still goes out
                     set_note = '가격 저장 실패: ' + type(e).__name__
