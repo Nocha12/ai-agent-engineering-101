@@ -632,7 +632,8 @@ def clear_card(units, now, qpath, limit=300):
             e = _clear_num(u.get('expires_at')) if isinstance(u, dict) else None
             if isinstance(u, dict) and u.get('sku') and (e is None or e > now):   # live units, as private_checkout (M8)
                 k = (u['sku'], str(u.get('grade') or '?')[:1])
-                gf[k] = max(gf.get(k, 0), math.ceil(((_clear_num(u.get('cost')) or 0) + CLEAR_GAS + CLEAR_FEE) / 0.99))
+                c = _clear_num(u.get('cost')) or 0      # the checkout's floor, with the profit (margin-2040, review 571b376b I3)
+                gf[k] = max(gf.get(k, 0), math.ceil((c + CLEAR_GAS + CLEAR_FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99))
         best = {}
         for u in units:
             if not (isinstance(u, dict) and u.get('sku')):

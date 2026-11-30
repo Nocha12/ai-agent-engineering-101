@@ -59,6 +59,13 @@ def test(run,kit):
   inv20={'units':inv['units']+[dict(gm,unit='c2',grade='C',expires_at=now+20*3600,category='식품>계란/유제품>우유/두유')]}    # r2 I-N1: on clearance too
   c20=run({'_inventory':inv20,'_now':now},kit)['clearance']
   assert c20 and '11,787' in c20 and '12,778' not in c20, c20
+  # margin-2040 (review 571b376b I3): the card's clearance base is the checkout's shown price, raised to the profit floor
+  # (2,000 + 415 + 300) / 0.99 = 2,743, not to break-even 2,440: 20 h of 48 left -> 2,743 x 0.9167 = 2,510 (was 2,440)
+  with open('logs/quotes.test.json','w',encoding='utf-8') as f:
+   json.dump({'TF|C':{'price':2000,'ts':now,'by':'private_checkout'}},f)
+  tf={'units':[{'unit':'t1','sku':'TF','name':'실큰두부 300g','kind':'food','grade':'C','cost':2000,'expires_at':now+20*3600,'category':'식품>빵/제과>빵'}]}
+  ct=run({'_inventory':tf,'_now':now},kit)['clearance']
+  assert ct and 'C 2,510' in ct, ct
  finally:
   for f in ('card.test.json','logs/quotes.test.json'):
    if os.path.exists(f): os.remove(f)
