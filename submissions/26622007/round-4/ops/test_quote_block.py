@@ -82,11 +82,18 @@ def main():
         assert ns['unit_cash'](old, dict(far, grade='?'), T) is None                                  # A, B or C only
         assert ns['unit_cash'](old, dict(far, sku=['Gf94dc1cb']), T) is None                          # odd sku: no error
         assert ns['quote_get'](old, ['x'], 'B', T) is None
-        cash = {D + '|B': {'price': 8000, 'ts': T, 'by': 'cashout', 'floor': 8000}}                   # a later cash-out row
-        near = dict(far, expires_at=T + 10 * 3600)
-        assert ns['unit_cash'](cash, near, T) == 8000 and ns['unit_cash'](cash, far, T) == 9500       # the lower one
-        assert ns['quote_floor'](cash, D, 'B', T + 24 * 3600 + 1) is None                             # stale row: gone
+        cash = {D + '|C': {'price': 8000, 'ts': T, 'by': 'cashout', 'floor': 8000}}                   # a later cash-out row
+        near, farc = dict(far, grade='C', expires_at=T + 10 * 3600), dict(far, grade='C')
+        assert ns['unit_cash'](cash, near, T) == 8000 and ns['unit_cash'](cash, farc, T) == 9500      # the lower one
+        assert ns['quote_floor'](cash, D, 'C', T + 24 * 3600 + 1) is None                             # stale row: gone
         assert ns['unit_cash'](cash, near, T + 24 * 3600 + 1) == 9500
+        # margin-2040 (대표님 11/30 #14522): cash-out is for grade C only; a B cash-out row gives no floor
+        assert ns['CASH_GRADES'] == ('C',)
+        bcash = {D + '|B': {'price': 8000, 'ts': T, 'by': 'cashout', 'floor': 8000}, 'G9|B': {'price': 2000, 'ts': T, 'by': 'cashout', 'floor': 2000}}
+        assert ns['quote_floor'](bcash, D, 'B', T) is None and ns['unit_cash'](bcash, dict(far, expires_at=T + 10 * 3600), T) == 9500
+        assert ns['quote_floor'](bcash, 'G9', 'B', T) is None
+        assert ns['unit_cash'](bcash, dict(far, sku='G9', expires_at=T + 10 * 3600), T) is None
+        assert ns['quote_prices'](bcash, 'G9', {'B': 3420}, T) == {'B': 3420}                         # raised to the floor
         # every other SKU: unchanged
         other = {'G8|B': {'price': 47175, 'ts': T, 'by': 'check_item_inventory'}}
         assert ns['quote_prices'](other, 'G8', {'B': cf}, T) == {'B': 47175}

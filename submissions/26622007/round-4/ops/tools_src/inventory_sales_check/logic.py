@@ -15,7 +15,7 @@ PAGE = 500                     # rows /api/ledger gives a call
 GAS, FEE = 205, 210
 # 11/30 19:18 (대표님 #14522 "좀 남기자"): a normal sale keeps a profit on top of cost + gas + fee:
 # max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
-PROFIT_MIN, PROFIT_RATE = 300, 0.08
+PROFIT_MIN, PROFIT_RATE = 300, 0.10   # 20:4x (owner-1130 margin-2040): 8% -> 10%
 LIMIT = 5200
 
 

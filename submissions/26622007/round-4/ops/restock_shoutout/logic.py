@@ -46,7 +46,7 @@ NAME_REGULARS = True         # name regulars on the forum too (operator's choice
 GAS, FEE = 205, 210          # per-lot gas and per-sale fee, credits (agent.json (3))
 # 11/30 19:18 (대표님 #14522 "좀 남기자"): a normal sale keeps a profit on top of cost + gas + fee:
 # max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
-PROFIT_MIN, PROFIT_RATE = 300, 0.08
+PROFIT_MIN, PROFIT_RATE = 300, 0.10   # 20:4x (owner-1130 margin-2040): 8% -> 10%
 POST_GAP_DISLIKED = 6 * 3600 # after a dislike on one of our posts, at most one post per 6 h
 DISLIKE_PAUSE = 3            # this many dislikes on our posts in the last hour: no post for 24 h
 PENDING_RECHECK = 600        # a post whose outcome is unknown blocks a new one this long, unless the forum shows it
@@ -60,6 +60,9 @@ WAIT_PER_CONTACT = 5         # entries one contact may stand in (and only for on
 #     refresh_full_card; ops/test_quote_block.py)
 QUOTES, QUOTE_TTL, QUOTE_RANK = 'logs/quotes.json', 24 * 3600, ('C', 'B', 'A')
 CASHOUT_BY, CASHOUT_MIN, CASH_HOURS = 'cashout', 420, 48
+# Cash-out under cost is for grade C only (대표님 11/30 19:18 #14522 "좀 남기자"; owner-1130 margin-2040): two B 실큰두부
+# with about 11 h left sold under cost at a 48 h cash-out quote. A and B keep the profit floor (clearance still applies).
+CASH_GRADES = ('C',)
 # Markdown (재고 정리, 메인 11/30 18:5x, owner-1130 doenjang-price-1850): {sku: (shown price, floor)} for every grade and
 # every unit of that SKU, whatever its hours left, under cost as for cash-out. Gf94dc1cb 안동제비원 전통된장 3kg (cost
 # 30,802): 7 checkouts at 44,553-47,175, 0 settled, never sold in the market; 3 kg doenjang G6d1c997b settled 9 times at
@@ -96,7 +99,7 @@ def quote_floor(q, sku, grade, now):
     """Cash-out (현금화, 11/27): a fresh quote stored by 'cashout' (ops/forum_menu.py, a food grade with CASH_HOURS or less left
     whose market median is under the goal (3) floor) carries its own floor, the market median, never under CASHOUT_MIN
     (more than the sale fee: a unit that would be thrown away still brings money). None for any other quote."""
-    r = q.get(f'{sku}|{grade}') if grade in QUOTE_RANK else None       # A, B or C only (review M2)
+    r = q.get(f'{sku}|{grade}') if grade in CASH_GRADES else None      # C only (margin-2040; review M2)
     if isinstance(r, dict) and r.get('by') == CASHOUT_BY and type(r.get('floor')) is int and r['floor'] >= CASHOUT_MIN \
             and _stored_get(q, sku, grade, now) is not None:      # its own row fresh, not the markdown price
         return r['floor']

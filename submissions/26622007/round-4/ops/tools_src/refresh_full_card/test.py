@@ -30,7 +30,7 @@ def test(run,kit):
  md={'units':[{'sku':'Gf94dc1cb','name':'안동제비원 전통된장 3kg','grade':'B','cost':30802,'expires_at':now+22*86400},{'sku':'B2','name':'쌀 5kg','grade':'C','cost':2000}]}
  try:
   out=run({'_inventory':md,'_now':now},kit)
-  assert 'B11,500' in out['stock'] and '31,533' not in out['stock'] and 'C2,440' in out['stock'], out
+  assert 'B11,500' in out['stock'] and '31,533' not in out['stock'] and 'C2,743' in out['stock'], out   # 2,000 + 415 + 300 profit (11/30 #14522)
  finally:
   if os.path.exists('card.test.json'): os.remove('card.test.json')
  def alike(d):

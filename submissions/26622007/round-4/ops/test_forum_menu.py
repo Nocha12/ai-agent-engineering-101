@@ -90,7 +90,7 @@ class CashOut(unittest.TestCase):
         qb = self.QB
         plan = fm.requote_plan(qb, self.INV, {}, settles(self.S), NOW)
         self.assertEqual(plan[self.MILK]['C'], {'price': 11190, 'floor': 11190, 'base': 11787})   # 29 h left: median 11,787 x 0.95
-        self.assertEqual(plan[self.MILK]['B'], 13767)    # 60 h left: the old rule, max(floor, median)
+        self.assertEqual(plan[self.MILK]['B'], 14015)    # 60 h left: the old rule, max(floor, median)
         self.assertNotIn(WATER, plan)                     # water never
         self.assertEqual(plan[TEA]['B'], 2813)            # median over the floor: the old rule
 
@@ -117,30 +117,30 @@ class CashOut(unittest.TestCase):
         floors = qb['stock'](self.INV, self.MILK, NOW)['floors']
         self.assertEqual(qb['quote_prices'](q, self.MILK, floors, NOW)['C'], 11787)
         q2 = {f'{self.MILK}|C': {'price': 11787, 'ts': NOW - 10, 'by': 'forum_menu', 'floor': 11787}}
-        self.assertEqual(qb['quote_prices'](q2, self.MILK, floors, NOW)['C'], 13767)   # floor key alone: ignored
+        self.assertEqual(qb['quote_prices'](q2, self.MILK, floors, NOW)['C'], 14015)   # floor key alone: ignored
 
     def test_stray_low_median_moves_nothing(self):
         plan = fm.requote_plan(self.QB, self.INV, {}, settles([(self.MILK, 'C', 5000)] * 5), NOW)   # 0.39 x 12,778
-        self.assertEqual(plan[self.MILK]['C'], 13767)   # the old rule: max(floor, median)
+        self.assertEqual(plan[self.MILK]['C'], 14015)   # the old rule: max(floor, median)
 
     def test_taken_back_when_gone(self):                 # review I2: sold, longer-dated only, median up, off
         qb = self.QB
         q = {f'{self.MILK}|C': {'price': 11787, 'ts': NOW - 10, 'by': 'cashout', 'floor': 11787}}
         long_only = {'units': [dict(u, expires_at=NOW + 200 * 3600) if u['unit'] == 'm1' else u for u in self.INV['units']]}
         plan = fm.requote_plan(qb, long_only, q, settles(self.S), NOW)
-        self.assertEqual(plan[self.MILK]['C'], {'price': 13767, 'revoke': True})
-        up = [(self.MILK, 'C', 14000)] * 5 + [(self.MILK, 'B', 11000)] * 3
-        self.assertEqual(fm.requote_plan(qb, self.INV, q, settles(up), NOW)[self.MILK]['C'], {'price': 14000, 'revoke': True})
+        self.assertEqual(plan[self.MILK]['C'], {'price': 14015, 'revoke': True})
+        up = [(self.MILK, 'C', 14500)] * 5 + [(self.MILK, 'B', 11000)] * 3
+        self.assertEqual(fm.requote_plan(qb, self.INV, q, settles(up), NOW)[self.MILK]['C'], {'price': 14500, 'revoke': True})
         self.assertEqual(fm.requote_plan(qb, self.INV, q, settles(self.S), NOW, on=False)[self.MILK]['C'],
-                         {'price': 13767, 'revoke': True})
-        self.assertEqual(fm.requote_plan(qb, self.INV, q, settles([]), NOW)[self.MILK]['C'], {'price': 13767, 'revoke': True})
+                         {'price': 14015, 'revoke': True})
+        self.assertEqual(fm.requote_plan(qb, self.INV, q, settles([]), NOW)[self.MILK]['C'], {'price': 14015, 'revoke': True})
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'quotes.json'
             p.write_text(json.dumps(q))
             out = fm.apply_plan(qb, p, long_only, plan, NOW)
-            self.assertEqual(out[self.MILK]['C'], 13767)
+            self.assertEqual(out[self.MILK]['C'], 14015)
             got = json.loads(p.read_text())[f'{self.MILK}|C']
-            self.assertEqual((got['price'], got['by']), (13767, 'forum_menu'))
+            self.assertEqual((got['price'], got['by']), (14015, 'forum_menu'))
             self.assertIsNone(qb['quote_floor'](json.loads(p.read_text()), self.MILK, 'C', NOW))
 
     def test_follows_median_both_ways(self):
@@ -162,7 +162,21 @@ class CashOut(unittest.TestCase):
         s = [(self.MILK, 'C', 12000)] * 5 + [(self.MILK, 'B', 11000)] * 5
         plan = fm.requote_plan(qb, inv, q, settles(s), NOW)
         self.assertEqual(plan[self.MILK]['C'], {'price': 11400, 'floor': 11400, 'base': 12000})   # 12,000 x 0.95
-        self.assertEqual(plan[self.MILK]['B'], {'price': 11400, 'floor': 11400, 'base': 11000})   # B 10,450 raised to C
+        # margin-2040 (대표님 11/30 #14522): B never goes on cash-out; its 30 h unit keeps the profit floor
+        self.assertEqual(plan[self.MILK]['B'], 14015)
+
+    def test_b_never_on_cash_out(self):                  # margin-2040: two B 실큰두부 with ~11 h left sold under cost
+        qb = self.QB
+        self.assertEqual(qb['CASH_GRADES'], ('C',))
+        inv = {'units': [unit('m2', self.MILK, '서울우유 멸균우유 190ml 24팩', 'B', 12235, exp=NOW + 11 * 3600)]}
+        s = [(self.MILK, 'B', 11000)] * 5
+        self.assertEqual(fm.requote_plan(qb, inv, {}, settles(s), NOW)[self.MILK]['B'], 14015)   # max(floor, median)
+        q = {f'{self.MILK}|B': {'price': 10450, 'ts': NOW - 10, 'by': 'cashout', 'floor': 10450, 'base': 11000}}
+        self.assertIsNone(qb['quote_floor'](q, self.MILK, 'B', NOW))           # an old B cash-out row: no floor any more
+        self.assertIsNone(qb['unit_cash'](q, inv['units'][0], NOW))
+        floors = qb['stock'](inv, self.MILK, NOW)['floors']
+        self.assertEqual(qb['quote_prices'](q, self.MILK, floors, NOW)['B'], 14015)   # shown at the profit floor
+        self.assertEqual(fm.requote_plan(qb, inv, q, settles(s), NOW)[self.MILK]['B'], 14015)   # and rewritten to it
 
     def test_steps_by_hours_left(self):                  # 메인 11/27 15:2x: median x step, 420 at least
         qb = self.QB
@@ -178,7 +192,7 @@ class CashOut(unittest.TestCase):
 
     def test_entry_at_48h_exact(self):                   # review r4-price2 I-1: 48.03 h rounds to 48.0, no TypeError
         qb = self.QB
-        for h, want in ((48.03, 13767), (48.06, 13767), (47.99, {'price': 11190, 'floor': 11190, 'base': 11787})):
+        for h, want in ((48.03, 14015), (48.06, 14015), (47.99, {'price': 11190, 'floor': 11190, 'base': 11787})):
             inv = {'units': [unit('m1', self.MILK, '서울우유 멸균우유 190ml 24팩', 'C', 12235, exp=NOW + h * 3600)]}
             self.assertEqual(fm.requote_plan(qb, inv, {}, settles(self.S), NOW)[self.MILK]['C'], want, h)
 
@@ -188,7 +202,7 @@ class CashOut(unittest.TestCase):
         qb = self.QB
         inv = {'units': [unit('m1', self.MILK, '서울우유 멸균우유 190ml 24팩', 'C', 12235, exp=NOW + 47.99 * 3600)]}
         self.assertEqual(qb['stock'](inv, self.MILK, NOW)['even'], {'C': 12778})
-        self.assertEqual(fm.requote_plan(qb, inv, {}, settles([(self.MILK, 'C', 13000)] * 5), NOW)[self.MILK]['C'], 13767)
+        self.assertEqual(fm.requote_plan(qb, inv, {}, settles([(self.MILK, 'C', 13000)] * 5), NOW)[self.MILK]['C'], 14015)
 
     def test_step_per_unit(self):                        # review r4-price I-1: each unit its own hours left
         qb = self.QB
@@ -238,8 +252,8 @@ class CashOut(unittest.TestCase):
         self.assertNotIn('C', fm.requote_plan(qb, inv, q, s, NOW).get(self.MILK, {}))   # kept on the 48 h median
         q48 = {f'{self.MILK}|C': {'price': 11190, 'ts': NOW - 10, 'by': 'cashout', 'floor': 11190, 'base': 11787}}
         gone = fm.Settles()                                 # the 48 h rows expire: taken back to the floor
-        self.assertEqual(fm.requote_plan(qb, inv, q48, gone, NOW)[self.MILK]['C'], {'price': 13767, 'revoke': True})
-        self.assertEqual(fm.requote_plan(qb, inv, q48, s, NOW, on=False)[self.MILK]['C'], {'price': 13767, 'revoke': True})
+        self.assertEqual(fm.requote_plan(qb, inv, q48, gone, NOW)[self.MILK]['C'], {'price': 14015, 'revoke': True})
+        self.assertEqual(fm.requote_plan(qb, inv, q48, s, NOW, on=False)[self.MILK]['C'], {'price': 14015, 'revoke': True})
         old = fm.Settles()
         old.add([{'seq': 1, 'ts': NOW - 49 * 3600, 'kind': 'settle', 'data': {'sku': self.MILK, 'grade': 'C', 'amount': 1}}], NOW)
         self.assertEqual(old.rows, {})                     # over 48 h: dropped
@@ -267,10 +281,10 @@ class CashOut(unittest.TestCase):
         qb = dict(self.QB)
         qb.pop('CASHOUT_MIN')                               # a stale forged block: nothing goes under the floor
         plan = fm.requote_plan(qb, self.INV, {}, settles(self.S), NOW)
-        self.assertEqual(plan[self.MILK]['C'], 13767)
+        self.assertEqual(plan[self.MILK]['C'], 14015)
         qb = dict(self.QB)
         qb.pop('unit_cash')                                 # partly stale (review M5): no cash-out, no KeyError
-        self.assertEqual(fm.requote_plan(qb, self.INV, {}, settles(self.S), NOW)[self.MILK]['C'], 13767)
+        self.assertEqual(fm.requote_plan(qb, self.INV, {}, settles(self.S), NOW)[self.MILK]['C'], 14015)
 
 
 class Requote(unittest.TestCase):
@@ -289,12 +303,17 @@ class Requote(unittest.TestCase):
         self.assertEqual(plan[TEA]['B'], max(QB['stock'](INV, TEA, NOW)['floors']['B'], 2813))
         self.assertNotIn(RICE, plan)                     # no settles: no median, nothing changes
 
-    def test_cheaper_quote_is_kept(self):
-        q = {f'{TEA}|B': {'price': 2500, 'ts': NOW - 10, 'by': 'x'}}
+    def test_cheaper_quote_is_raised_to_median(self):   # margin-2040: was kept (a floor checkout stuck for 24 h)
+        q = {f'{TEA}|B': {'price': 2500, 'ts': NOW - 10, 'by': 'private_checkout'}}
         floor = QB['stock'](INV, TEA, NOW)['floors']['B']
         plan = fm.requote_plan(QB, INV, q, settles(MARKET_SETTLES), NOW)
-        if 2500 >= floor:
-            self.assertNotIn(TEA, plan)
+        self.assertEqual(plan[TEA]['B'], max(floor, 2813))
+        same = {f'{TEA}|B': {'price': max(floor, 2813), 'ts': NOW - 10, 'by': 'forum_menu'}}
+        self.assertNotIn(TEA, fm.requote_plan(QB, INV, same, settles(MARKET_SETTLES), NOW))   # already there
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'quotes.json'
+            p.write_text(json.dumps(q))
+            self.assertEqual(fm.apply_plan(QB, p, INV, plan, NOW)[TEA]['B'], max(floor, 2813))
 
     def test_too_few_settles(self):
         plan = fm.requote_plan(QB, INV, {}, settles([(TEA, 'B', 2813)] * 2), NOW)
@@ -739,10 +758,13 @@ class Review3(unittest.TestCase):
             shop(d)
             p = Path(d) / 'logs' / 'quotes.json'
             q = json.loads(p.read_text())
-            q[f'{EGG}|B'] = {'price': 7000, 'ts': NOW, 'by': 'private_checkout'}   # a tool lowered it already
+            q[f'{EGG}|B'] = {'price': 7975, 'ts': NOW, 'by': 'private_checkout'}   # a tool set it already
             p.write_text(json.dumps(q))
             self.assertEqual(fm.apply_plan(QB, p, INV, {EGG: {'B': 7975}}, NOW), {})
-            self.assertEqual(json.loads(p.read_text())[f'{EGG}|B']['price'], 7000)
+            self.assertEqual(json.loads(p.read_text())[f'{EGG}|B']['by'], 'private_checkout')
+            q[f'{EGG}|B'] = {'price': 7000, 'ts': NOW, 'by': 'private_checkout'}   # under the plan (margin-2040): raised
+            p.write_text(json.dumps(q))
+            self.assertEqual(fm.apply_plan(QB, p, INV, {EGG: {'B': 7975}}, NOW), {EGG: {'B': 7975}})
 
     def test_file_changed_during_the_write_is_left_alone(self):
         with tempfile.TemporaryDirectory() as d:

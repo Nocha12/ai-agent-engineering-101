@@ -39,7 +39,7 @@ MAX_QTY = 4                                   # 대표님 11/25 02:25: 한 창 3
 PAY_LIMIT = 5000000                           # 11/27: = permission.pay_limit, the 5,000,000 starting balance; the 500,000
                                               # cap was ours, not a class hard limit (kit default 200,000, set by permission)
 GAS = 1000                                    # credits for gas: the balance must cover the lot and its gas
-PROFIT_MIN, PROFIT_RATE = 300, 0.08           # 11/30 (대표님 #14522): buy only what sells at cost + max(300, 8%) over break-even
+PROFIT_MIN, PROFIT_RATE = 300, 0.10           # 11/30 (대표님 #14522): buy only what sells at cost + max(300, 10%) over break-even
 SELL_HOURS = 24                               # the goal sizes qty to about a day of our sales
 NEAR_EXPIRY_QTY = 4                           # a lot that expires inside SELL_HOURS: at most this many
 QUOTE_429_WAIT = 8                            # 11/30 (check 00:10 #1): a quote refused with 429 and a 'wait' up to this many seconds

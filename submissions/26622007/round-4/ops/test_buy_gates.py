@@ -203,12 +203,12 @@ class StaleSalesDataDoesNotStopAllowedBuys(unittest.TestCase):
         self.check_asked_still_offered(r)
 
     def test_buy_ceiling_leaves_the_sale_profit(self):
-        """11/30 (대표님 #14522 "좀 남기자"): a unit is bought only at a cost that leaves max(300, 8% of cost) over
+        """11/30 (대표님 #14522 "좀 남기자"): a unit is bought only at a cost that leaves max(300, 10% of cost) over
         break-even at the expected sale price, the same profit the sale floor keeps; no profit, no buy."""
         from runpy import run_path
         wp = run_path(str(HERE / 'tools_src/buy_food_lot/logic.py'))['with_profit']
-        self.assertAlmostEqual(wp(10000), 10000 / 1.08)          # 9,259: + 8% (741) = break-even
-        self.assertEqual(wp(3000), 2700)                         # 300 is more than 8% of 2,700
+        self.assertAlmostEqual(wp(10000), 10000 / 1.10)          # 9,091: + 10% (909) = break-even (margin-2040: 8% -> 10%)
+        self.assertEqual(wp(3000), 2700)                         # 300 is more than 10% of 2,700
         self.assertLess(wp(250), 0)                              # break-even under the minimum profit: refused
 
     def test_buy_food_lot_ceiling_ignores_stale_demand(self):

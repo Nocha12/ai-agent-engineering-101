@@ -100,22 +100,22 @@ def test(run, kit):
                           {'unit': 'k3', 'sku': 'R5', 'grade': 'B', 'cost': 12000, 'name': '쌀 5kg'}]}
         r0 = run({'sku': 'R5', '_inventory': rice, '_now': now}, kit)
         assert all(i['price'] is None for i in r0['items']) and 'quote_error' not in r0, r0
-        r1 = run({'sku': 'R5', 'quote': {'C': 13740, 'B': 13000}, '_inventory': rice, '_now': now}, kit)
+        r1 = run({'sku': 'R5', 'quote': {'C': 13760, 'B': 13000}, '_inventory': rice, '_now': now}, kit)
         assert 'quote_error' not in r1 and r1['quoted_sku'] == 'R5', r1           # review r1 I3
         pr = {i['grade']: i['price'] for i in r1['items']}
-        assert pr == {'C': 13740, 'B': 13740}, pr                         # B never below C (식혜 C 9,000 > B 8,900)
+        assert pr == {'C': 13760, 'B': 13760}, pr                         # B never below C (식혜 C 9,000 > B 8,900)
         r2 = run({'sku': 'R5', 'quote': {'C': 17175}, '_inventory': rice, '_now': now}, kit)
-        assert {i['grade']: i['price'] for i in r2['items']}['C'] == 13740, r2   # first price stays (9,004→13,740→17,175)
-        assert r2['quote_kept'] == {'C': 13740} and 'requote' in r2['quote_kept_note'], r2   # r2 M-5: said, not silent
+        assert {i['grade']: i['price'] for i in r2['items']}['C'] == 13760, r2   # first price stays (9,004→13,760→17,175)
+        assert r2['quote_kept'] == {'C': 13760} and 'requote' in r2['quote_kept_note'], r2   # r2 M-5: said, not silent
         r3 = run({'sku': 'R5', 'quote': {'B': 15000}, 'requote': True, '_inventory': rice, '_now': now}, kit)
-        assert {i['grade']: i['price'] for i in r3['items']} == {'C': 13740, 'B': 15000}, r3
+        assert {i['grade']: i['price'] for i in r3['items']} == {'C': 13760, 'B': 15000}, r3
         whole = run({'_inventory': rice, '_now': now}, kit)
         g = whole['skus'][0]['grades']
-        assert g['C']['price'] == 13740 and g['B']['price'] == 15000 and g['B']['floor'] == 13511, g
+        assert g['C']['price'] == 13760 and g['B']['price'] == 15000 and g['B']['floor'] == 13753, g
         low = run({'sku': 'R5', 'quote': {'X': 1}, '_inventory': rice, '_now': now}, kit)
         assert low['ok'] and 'quote_error' in low, low                    # unknown grade: said, stock still shown
         fl = run({'sku': 'R5', 'quote': {'C': 100}, 'requote': True, '_inventory': rice, '_now': now + 1}, kit)
-        assert {i['grade']: i['price'] for i in fl['items']}['C'] == 10238, fl     # never below the grade floor (11/30: with profit)
+        assert {i['grade']: i['price'] for i in fl['items']}['C'] == 10420, fl     # never below the grade floor (11/30: with profit)
         two = {'units': rice['units'] + [{'unit': 'k9', 'sku': 'R10', 'grade': 'B', 'cost': 9000, 'name': '쌀 10kg'}]}
         amb = run({'sku': '쌀', 'quote': {'B': 20000}, '_inventory': two, '_now': now + 2}, kit)
         assert 'R10' in amb['quote_error'] and 'quoted_sku' not in amb, amb         # review r1 M9: no silent pick
@@ -190,22 +190,22 @@ def test(run, kit):
                    'G0000cash|B': {'price': 11790, 'ts': now - 60, 'by': 'forum_menu', 'floor': 100}}, f)
     one = run({'sku': 'G0000cash', '_inventory': cm, '_now': now}, kit)
     byg = {i['grade']: i for i in one['items']}
-    assert byg['C']['price'] == 11790 and byg['C']['floor'] == 11790, byg     # goal (3) floor would be 13,767
-    assert byg['B']['price'] == 13767 and byg['B']['floor'] == 13767, byg     # floor key without by cashout: ignored
+    assert byg['C']['price'] == 11790 and byg['C']['floor'] == 11790, byg     # goal (3) floor would be 14,015
+    assert byg['B']['price'] == 14015 and byg['B']['floor'] == 14015, byg     # floor key without by cashout: ignored
     # rebase onto 77364a49: the forum unit mark (A-2) and the cash-out floor sit on the same item, neither drops the other
     cf = run({'sku': 'G0000cash', '_inventory': cm, '_now': now, '_forum': {'posts': [{'ts': now - 300, 'lines': [
         {'sku': 'G0000cash', 'grade': 'C', 'price': 11790, 'unit': 'c1', 'until': now + 29 * 3600}]}]}}, kit)
     byc = {i['unit']: i for i in cf['items']}
     assert byc['c1']['forum'] == '포럼 공지 단위(16:55 게시)' and byc['c1']['floor'] == 11790 == byc['c1']['price'], byc
-    assert 'forum' not in byc['c2'] and byc['c2']['floor'] == 13767 and '표시된 공지 단위로 결제서' in cf['note_forum'], cf
+    assert 'forum' not in byc['c2'] and byc['c2']['floor'] == 14015 and '표시된 공지 단위로 결제서' in cf['note_forum'], cf
     whole = run({'_inventory': cm, '_now': now}, kit)
     g = [s for s in whole['skus'] if s['sku'] == 'G0000cash'][0]['grades']
-    assert g['C']['floor'] == 11790 and g['C']['price'] == 11790 and g['B']['floor'] == 13767, g
+    assert g['C']['floor'] == 11790 and g['C']['price'] == 11790 and g['B']['floor'] == 14015, g
     cl = dict(cm, units=cm['units'] + [dict(cm['units'][0], unit='c3', expires_at=now + 200 * 3600)])   # review I1
     two = {i['unit']: i for i in run({'sku': 'G0000cash', '_inventory': cl, '_now': now}, kit)['items'] if 'unit' in i}
-    assert two['c1']['floor'] == 11790 and two['c3']['floor'] == 13767 and two['c3']['price'] == 13767, two
+    assert two['c1']['floor'] == 11790 and two['c3']['floor'] == 14015 and two['c3']['price'] == 14015, two
     old = run({'sku': 'G0000cash', '_inventory': cm, '_now': now + 25 * 3600}, kit)   # a day old: usual floor, no quote
-    assert {i['grade']: i['floor'] for i in old['items']}.get('C') == 13767, old['items']
+    assert {i['grade']: i['floor'] for i in old['items']}.get('C') == 14015, old['items']
     os.remove(QF)
     # 11/29 e8dc1f1b: the customer asked for 상온보관 멸균두부; the shown name had dropped it and the checkout was taken back
     sato = '정식수입 사토노유키 실큰두부 300g 1팩 상온보관 멸균두부 연두부 순두부 단백질 식단관리'

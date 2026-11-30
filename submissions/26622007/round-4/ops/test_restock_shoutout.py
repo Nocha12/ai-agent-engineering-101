@@ -609,7 +609,7 @@ class Live(unittest.TestCase):
         self.m.inv = {'units': [MILK], 'restock': {'open': True, 'opens_at': T0}}
         r = self.call(op='restocked', sku='MILK', price=20000)
         self.assertFalse(r['ok'])
-        self.assertEqual(r['floor'], 22238)                                   # (20000+205+210+max(300, 1600))/0.99 = 22237.4, rounded up
+        self.assertEqual(r['floor'], 22642)                                   # (20000+205+210+max(300, 2000))/0.99 = 22641.4, rounded up
 
     def test_dislikes_slow_then_pause(self):
         self.m.inv = {'units': [MILK], 'restock': {'open': True, 'opens_at': T0}}

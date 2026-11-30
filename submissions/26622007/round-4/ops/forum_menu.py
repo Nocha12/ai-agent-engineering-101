@@ -671,7 +671,7 @@ def requote_plan(qb, inv, quotes, settles, now, on=True):
             lower = [qb['quote_get'](work, sku, x, now) for x in rank[:rank.index(g)]] if g in rank else []
             target = None
             top = latest_cash(inv, sku, g, now, qb['CASH_HOURS']) if cmin is not None else None   # exact hours (r4-price2 I-1)
-            if cmin is not None and g in rank and CASH_SHARE * ev <= cmed < ev and top is not None:
+            if cmin is not None and g in qb.get('CASH_GRADES', rank) and CASH_SHARE * ev <= cmed < ev and top is not None:
                 target = max([cash_price(qb, cmed, top, cmin)] + [p for p in lower if p])
                 if target >= ev:                     # a lower grade is already at the floor or over it: no cash-out
                     target = None
@@ -691,12 +691,14 @@ def requote_plan(qb, inv, quotes, settles, now, on=True):
             if med is None:                          # only a 48 h median: the old rule reads the 24 h one alone
                 continue
             target = max(int(st['floors'][g]), med)
-            if have is not None and have <= target:
+            if have is not None and have == target:
                 continue
+            # 11/30 20:4x (margin-2040, 대표님 #14522 "좀 남기자"): a quote under max(floor, median) is raised to it too.
+            # The first checkout at the floor became the shown price for 24 h and every later customer got the floor.
             # No quote yet: the menu sets max(floor, market median) and, as quote_set keeps the first quote, that is
             # the price the agent then gives for this grade. It is never below the floor (the hard price floor).
             fit = qb['quote_fit'](work, sku, g, target, int(st['floors'][g]), now)   # what would be stored
-            if have is None or fit < have:
+            if have is None or fit != have:
                 plan.setdefault(sku, {})[g] = target
                 work[f'{sku}|{g}'] = {'price': fit, 'ts': now, 'by': 'forum_menu'}
     return plan
@@ -745,7 +747,7 @@ def apply_plan(qb, path, inv, plan, now):
                 out.setdefault(sku, {})[g] = p
                 continue
             p = qb['quote_fit'](q, sku, g, int(v), int(st['floors'].get(g, 0)), now)
-            if have is not None and p >= have:     # a tool re-quoted it meanwhile, or the fit would not lower it
+            if have is not None and p == have:     # already that price (margin-2040: a quote under it is raised)
                 continue
             q[f'{sku}|{g}'] = {'price': p, 'ts': now, 'by': 'forum_menu'}
             out.setdefault(sku, {})[g] = p
