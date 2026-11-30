@@ -46,8 +46,9 @@ PICK_NET = 500                       # credits per unit at the market median, af
 PICK_SHARE = 0.15                    # our part of the market's 6 h paid sales (we had 9% of all sales 00:10-03:10)
 PICK_BUDGET = 0.15                   # all picks' units (held + to buy) at cost within this share of the balance
 FEE_UNIT = 205 + 210                 # gas + market fee per unit, as the sale floor (margin-2040)
-PICKS_IS = ('시장 24h 실거래 중앙값·실제 매입 원가로 건당 이익(net) 큰 식품. 손님 항목·refill 다음 qty만큼 산다'
-            '(1개 시험 대신, qty 0이면 가진 것 먼저). 첫 제시 median_24h, 하한 floor')
+MARGIN_HINT = '{margin: true}'       # how to ask for margin_picks (a separate small answer, review r1 I1)
+PICKS_IS = ('시장 24h 실거래 중앙값·실제 매입 원가로 건당 이익(net) 큰 식품(우리가 24h 판 SKU는 refill 몫이라 뺌). 손님 항목·refill 다음 '
+            'qty만큼 산다(1개 시험 대신. qty 0: 보유분 먼저 팔기, budget: 잔액 15% 예산 소진). 첫 제시 median_24h, 하한 floor')
 OUT_OF_STOCK = ('재고없음', '재고 없음', '품절')
 STOP = {'국내산', '국산', '수입산', '손질', '두절', '특대', '대용량', '소용량', '소포장', '포장', '내외', '또는', '오늘',
         '등급', '상품', '일반', '신선', '구이용', '찌개용', '팩', '개입', '세트'}
@@ -843,14 +844,15 @@ def margin_data():
     return tuple(out)
 
 
-def margin_picks(sold, pc, foods, held, balance, now, hist=None):
+def margin_picks(sold, pc, foods, held, balance, now, hist=None, skip=()):
     """[{sku, name, median_24h, cost, net, floor, paid_24h, paid_6h, shelf_h, cover, held, qty[, budget]}], best first.
     net = 24 h paid median x 0.99 - supply cost median - 415 (the analysis table of margin-expand 1201). Listed only:
     food of the catalog with a price_ceiling row (so buy_food_lot reads this market median, not list x 0.6), PICK_PAID_24H
     priced sales in 24 h and PICK_PAID_6H in 6 h, shelf >= PICK_SHELF_H, net >= PICK_NET and the median at or above our
     floor (else we could not sell at it), and not a SKU we bought 2+ of in 7 days and sold none. cover = our share of
     the market's 6 h sales (1..4); qty = cover - held: what we hold is sold first, nothing stacks. Units held + bought
-    of all picks stay within PICK_BUDGET of the balance. Advice for goal (13): it blocks or refuses nothing."""
+    of all picks stay within PICK_BUDGET of the balance. skip: SKUs left out (our own 24 h sales: refill buys those;
+    review r1 M1). Advice for goal (13): it blocks or refuses nothing."""
     rows = sold.get('sales') if isinstance(sold, dict) else None
     items = pc.get('items') if isinstance(pc, dict) else None
     if not isinstance(rows, list) or not isinstance(items, dict) or not isinstance(foods, dict):
@@ -872,7 +874,7 @@ def margin_picks(sold, pc, foods, held, balance, now, hist=None):
     out = []
     for sku, a in amts.items():
         cat, it = foods.get(sku), items.get(sku)
-        if not isinstance(cat, dict) or cat.get('kind') != 'food' or not isinstance(it, list) or len(it) < 7:
+        if sku in skip or not isinstance(cat, dict) or cat.get('kind') != 'food' or not isinstance(it, list) or len(it) < 7:
             continue
         cost, shelf = it[6], cat.get('shelf_hours')
         if type(cost) not in (int, float) or not math.isfinite(cost) or cost <= 0 or it[5] is None:
@@ -975,9 +977,33 @@ def held_fit(e, by_sku, asked_sizes):
     return fits, unfit
 
 
+def margin_answer(foods, inv, now):
+    """food_candidates {margin: true}: only margin_picks (owner 12/1 03:22), small, never cut against an ask."""
+    try:
+        hist = ours(now=now)
+    except Exception:
+        hist = {}
+    try:
+        mine = own_sold(now=now)
+    except Exception:
+        mine = {}
+    try:
+        bs, pcd = margin_data()
+        picks = margin_picks(bs, pcd, {x.get('sku'): x for x in foods}, held_by_sku(inv, now), inv.get('balance'), now,
+                             hist if isinstance(hist, dict) else {}, skip={k for k, n in mine.items() if n > 0})
+    except Exception as e:                              # advice only: a bad file shows no picks
+        return {'balance': inv.get('balance'), 'restock': inv.get('restock'), 'margin_picks': [],
+                'error': type(e).__name__ + ': ' + str(e)[:120]}
+    return fit({'balance': inv.get('balance'), 'restock': inv.get('restock'), 'margin_picks_is': PICKS_IS,
+                'margin_picks': picks})
+
+
 def run(args, kit):
     base = kit.market.rstrip('/')
     cat, prices, inv = fetch(base, kit.token('shop'))
+    if isinstance(args, dict) and args.get('margin') is True:
+        foods = [x for x in cat if isinstance(x, dict) and x.get('kind') == 'food'] if isinstance(cat, list) else []
+        return margin_answer(foods, inv if isinstance(inv, dict) else {}, _clock())
     surge = set()
     if isinstance(prices, dict):
         rows = prices.get('surge', [])
@@ -1031,12 +1057,6 @@ def run(args, kit):
                       'cover': cover(n), 'qty': max(0, min(4, cover(n) - held.get(k, 0))), **({'asked': True} if k in in_asked else {})}
                      for k, n in mine.items() if n > 0 and k in names),
                     key=lambda x: (-x['qty'], -x['sold_24h']))[:REFILL_MAX]
-    try:
-        bs, pcd = margin_data()
-        picks = margin_picks(bs, pcd, {x.get('sku'): x for x in foods}, held, inv.get('balance'), _clock(),
-                             hist if isinstance(hist, dict) else {})
-    except Exception:                                   # advice only: a bad file shows no picks and hides nothing
-        picks = []
     res = fit({'balance': inv.get('balance'), 'restock': inv.get('restock'), 'surge_skus': sorted(surge),
             'inventory_ok': isinstance(inv.get('units'), list),
             'note': ('customer_asked_out_of_stock: 최근 %dh 손님이 찾았는데 재고 0이었던 식품. 공급 창이 열리면 항목마다 '
@@ -1050,7 +1070,7 @@ def run(args, kit):
                      'candidates는 카탈로그일 뿐 매입 근거가 아니다(우리 판매·손님 문의가 없는 품목은 1개만 시험). '
                      '한 창 3품목·품목당 4개는 최대치이지 채울 목표가 아니다: 근거 있는 품목이 없으면 그 창은 건너뛴다.') % (LOOKBACK_H, COVER_H),
             'customer_asked_out_of_stock': asked,
-            'refill': refill, 'margin_picks': picks, **({'margin_picks_is': PICKS_IS} if picks else {}),
+            'refill': refill, 'margin_picks_by': MARGIN_HINT,
             'candidates': out[:80], 'food_skus': n_food})
     try:
         with_history(res, hist)
@@ -1102,16 +1122,8 @@ def fit(res, limit=FIT):
     while size() > limit and res.get('candidates'):
         res['candidates'] = res['candidates'][:len(res['candidates']) * 2 // 3]
         res['more_candidates'] = True
-    if size() > limit and isinstance(res.get('margin_picks'), list) and len(res['margin_picks']) > 3:
-        res['margin_picks'] = res['margin_picks'][:3]   # margin-expand 1201: picks give room before any asked item
-    if size() > limit and res.get('margin_picks'):       # then only the buy fields of picks still to buy: they stay, ~100
-        res['margin_picks'] = [{k: x[k] for k in ('sku', 'name', 'median_24h', 'net', 'qty') if k in x}   # characters each,
-                               for x in res['margin_picks'] if isinstance(x, dict) and x.get('qty')]   # before an ask
-        for x in res['margin_picks']:
-            x['name'] = str(x.get('name', ''))[:14]
-        res['more_picks'] = True
-        if not res['margin_picks']:
-            res.pop('margin_picks_is', None)
+    if size() > limit and res.get('margin_picks_by'):
+        del res['margin_picks_by']                      # the pointer goes before any refill / asked item (review r1 I1)
     if size() > limit and isinstance(res.get('refill'), list) and len(res['refill']) > 3:
         res['refill'] = res['refill'][:3]               # review I1: refill gives room before any asked item
     asked = res.get('customer_asked_out_of_stock')

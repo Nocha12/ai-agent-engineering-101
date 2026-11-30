@@ -1136,7 +1136,8 @@ def _test_margin_picks(g, K, now):
                      + sales('G-thin', 40, 2720)                                            # sells, too thin a margin
                      + sales('G-nopc', 8, 15000)                                            # no price_ceiling row: left out
                      + sales('G-slow', 1, 9100) + sales('G-slow', 6, 9100, start_h=8)       # 1 in 6 h: left out
-                     + sales('G-flop', 5, 6000) + [[now - 30 * H, 'G-rice', 99999, 0, 1, 1],  # older than 24 h: not read
+                     + sales('G-flop', 5, 6000) + sales('G-rare', 20, 16000)                # no market median: left out
+                     + [[now - 30 * H, 'G-rice', 99999, 0, 1, 1],  # older than 24 h: not read
                                                    [now - 600, 'G-milk', None, 0, 1, 1], 'bad', [now, 3]]}
     PC = {'items': {'G-rice': ['새청무', 'food', 20900, 720, True, 16730, 10717, 1, 1],
                     'G-milk': ['흰우유', 'food', 16980, 96, True, 11797, 9281, 1, 1],
@@ -1166,30 +1167,38 @@ def _test_margin_picks(g, K, now):
     got = mp(SOLD, PC, {x['sku']: x for x in PCAT}, {}, 100000, now, hist)
     assert {x['sku']: x['qty'] for x in got} == {'G-rice': 1, 'G-milk': 0}, got
     assert all('budget' in x for x in got if x['qty'] == 0), got
+    # held units use the budget first: 1 rice held (10,717) of 15,000 leaves no room for another rice
+    got = mp(SOLD, PC, {x['sku']: x for x in PCAT}, {'G-rice': 1}, 100000, now, hist)
+    assert {x['sku']: (x['qty'], x.get('budget')) for x in got} == {'G-rice': (0, True), 'G-milk': (0, True)}, got
+    # skip: a SKU of our own 24 h sales is refill's (review r1 M1)
+    got = mp(SOLD, PC, {x['sku']: x for x in PCAT}, {}, 4000000, now, hist, skip={'G-rice'})
+    assert [x['sku'] for x in got] == ['G-milk'], got
     # odd inputs give no picks and no error
     assert mp({}, {}, {}, {}, None, now, None) == [] and mp({'sales': 'x'}, {'items': []}, {}, {}, 'x', now, {}) == []
     # run(): margin_picks is in the answer, read through margin_data(); a broken reader hides nothing else
-    saved = {k: g.get(k) for k in ('fetch', 'read_lost', 'market_sold', 'margin_data', 'ours')}
+    saved = {k: g.get(k) for k in ('fetch', 'read_lost', 'market_sold', 'margin_data', 'ours', 'own_sold')}
     try:
         g['fetch'] = lambda base, tk: (PCAT, {'surge': []}, {'balance': 4000000, 'units': [{'unit': 'x', 'sku': 'G-rice'}]})
         g['read_lost'] = lambda path=None: []
         g['market_sold'] = lambda path=None: {}
         g['margin_data'] = lambda: (SOLD, PC)
         g['ours'] = lambda now=None, **k: hist                 # our 7-day history reaches the picks (G-flop left out)
-        res = g['run']({}, K())
-        assert [x['sku'] for x in res['margin_picks']] == ['G-rice', 'G-milk'] and res['margin_picks'][0]['held'] == 1, res.get('margin_picks')
-        assert res['margin_picks_is'].startswith('시장 24h') and len(res['note']) <= 900, res.get('margin_picks_is')
+        g['own_sold'] = lambda path=None, now=None, **k: {'G-milk': 2}   # we sell milk: refill's, not a pick
+        res = g['run']({'margin': True}, K())
+        assert [x['sku'] for x in res['margin_picks']] == ['G-rice'] and res['margin_picks'][0]['held'] == 1, res.get('margin_picks')
+        assert res['margin_picks_is'].startswith('시장 24h') and 'customer_asked_out_of_stock' not in res, res.keys()
+        res = g['run']({}, K())                                # the default answer: no picks, only the pointer
+        assert 'margin_picks' not in res and res['margin_picks_by'] == '{margin: true}' and len(res['note']) <= 900, res.keys()
         g['margin_data'] = lambda: (_ for _ in ()).throw(ValueError('bad'))
-        res = g['run']({}, K())
-        assert res['margin_picks'] == [] and 'candidates' in res and 'margin_picks_is' not in res, res.keys()
-        # fit(): margin_picks goes (to 3, then away) before any asked item is cut
-        big = {'note': 'n', 'customer_asked_out_of_stock': [{'asked': ['쌀%d' % i], 'buy_options': [{'name': '가' * 235}]}
-                                                            for i in range(20)],
-               'margin_picks': [{'sku': 'G%d' % i, 'name': '나' * 200, 'net': 900, 'qty': i % 2, 'cost': 1} for i in range(8)],
-               'candidates': []}
-        f = g['fit'](big)
-        assert len(f['customer_asked_out_of_stock']) == 20 and f['more_picks'], (len(f['margin_picks']), f.get('more_asked'))
-        assert f['margin_picks'] == [{'sku': 'G1', 'name': '나' * 14, 'net': 900, 'qty': 1}], f['margin_picks']   # of the first 3, qty > 0, buy fields
+        res = g['run']({'margin': True}, K())
+        assert res['margin_picks'] == [] and 'error' in res, res
+        # fit(): the pointer goes before any asked item; an answer at the limit keeps every ask (review r1 I1)
+        big = {'note': 'n', 'customer_asked_out_of_stock': [{'asked': ['쌀%d' % i], 'buy_options': [{'name': '가' * 280}]}
+                                                            for i in range(20)], 'margin_picks_by': '{margin: true}', 'candidates': []}
+        plain = {k: v for k, v in big.items() if k != 'margin_picks_by'}
+        plain = g['json'].loads(g['json'].dumps(plain, ensure_ascii=False))
+        f, f0 = g['fit'](big), g['fit'](plain)
+        assert len(f['customer_asked_out_of_stock']) == len(f0['customer_asked_out_of_stock']) and 'margin_picks_by' not in f, len(f0['customer_asked_out_of_stock'])
         assert len(g['json'].dumps(f, ensure_ascii=False)) <= 5900
     finally:
         for k, v in saved.items():
