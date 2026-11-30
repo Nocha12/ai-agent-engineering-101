@@ -326,6 +326,30 @@ class BuyPriceKnowsGradeAndTimeLeft(unittest.TestCase):
         self.assertEqual(sells[0], int(med * 0.5))
         self.assertEqual(sells[1], med)
 
+    def test_whole_round_when_the_last_day_is_thin_and_rows_are_checked(self):
+        import json, time
+        now = time.time()
+        med = self.item[5]
+        rows = [{'ts': now - 3 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(med * 0.9), 'unit': 'r1'},
+                {'ts': now - 3 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(med * 0.9), 'unit': 'r2'}]
+        rows += [{'ts': now - 40 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(med * p), 'unit': 'o%d' % i}
+                 for i, p in enumerate((0.2, 0.3, 0.4))]
+        rows += [{'ts': now - 40 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': True, 'unit': 'bad'},
+                 {'ts': now - 40 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(med * 0.1), 'unit': 'o0'}]  # o0 corrected
+        with open(self.sales, 'w', encoding='utf-8') as f:
+            f.write('not json ' + self.sku + '\n["' + self.sku + '"]\n')
+            for r in rows:
+                f.write(json.dumps(r) + '\n')
+        sells = self.g['expected_sells'](self.sku, [self.unit(0.3, now)], now, self.item[3], med)
+        self.assertEqual(sells[0], int(med * 0.4))       # 2 in 24 h: the round's 5 units 0.1, 0.3, 0.4, 0.9, 0.9 -> 0.4
+
+    def test_units_the_quote_does_not_describe_sell_at_the_median(self):
+        import time
+        now = time.time()
+        sells = self.g['lot_sells'](self.sku, 3, {'units': [self.unit(0.3, now)]}, now, self.item[3], self.item[5])
+        self.assertEqual(sells[1:], [self.item[5], self.item[5]])
+        self.assertLess(sells[0], self.item[5])
+
     def test_unreadable_sales_file_falls_back_to_the_ratio(self):
         import time
         now = time.time()

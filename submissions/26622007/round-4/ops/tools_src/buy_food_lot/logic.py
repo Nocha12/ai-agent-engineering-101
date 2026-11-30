@@ -224,10 +224,15 @@ def grade_at(left_hours, shelf):
     return 'A' if share >= GRADE_CUTS[0] else 'B' if share >= GRADE_CUTS[1] else 'C'
 
 
+def _num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def own_prices(sku, now):
     """{grade: median amount} of our own sales of the SKU (last OWN_RECENT_H h when OWN_MIN or more, else the whole
-    round when OWN_MIN or more). {} when the file cannot be read: then the market median (x C_RATIO for C) is used."""
-    seen = {}
+    round when OWN_MIN or more). {} when the file cannot be read: then the market median (x C_RATIO for C) is used.
+    A unit written twice (a correction row) counts once, the later row (review r1 M1)."""
+    by_unit = {}
     try:
         with open(SALES_PATH, encoding='utf-8', errors='replace') as f:
             for line in f:
@@ -240,11 +245,14 @@ def own_prices(sku, now):
                 if not isinstance(row, dict):
                     continue
                 amount, ts = row.get('amount'), row.get('ts')
-                if (row.get('sku') == sku and row.get('grade') in ('A', 'B', 'C')
-                        and isinstance(amount, (int, float)) and amount > 0 and isinstance(ts, (int, float))):
-                    seen.setdefault(row['grade'], []).append((ts, amount))
+                if (row.get('sku') == sku and row.get('grade') in ('A', 'B', 'C') and _num(amount) and amount > 0
+                        and _num(ts)):
+                    by_unit[row.get('unit') or len(by_unit)] = (row['grade'], ts, amount)
     except OSError:
         return {}
+    seen = {}
+    for grade, ts, amount in by_unit.values():
+        seen.setdefault(grade, []).append((ts, amount))
     out = {}
     for grade, rows in seen.items():
         recent = [a for t, a in rows if now - t <= OWN_RECENT_H * 3600]
@@ -264,8 +272,8 @@ def expected_sells(sku, units, now, shelf, base):
         expires = u.get('expires_at')
         if shelf and isinstance(expires, (int, float)):
             left = (expires - now) / 3600
-            grade = grade or grade_at(left, shelf)
-            grade = max(grade, grade_at(left - SALE_HOURS[grade], shelf))   # 'C' > 'B' > 'A': the worse one
+            grade = max(grade or 'A', grade_at(left, shelf))                # 'C' > 'B' > 'A': the worse one
+            grade = max(grade, grade_at(left - SALE_HOURS[grade], shelf))
         grade = grade or 'B'
         if own is None:
             own = own_prices(sku, now)
