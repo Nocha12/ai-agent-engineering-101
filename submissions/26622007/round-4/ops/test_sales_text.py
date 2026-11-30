@@ -112,6 +112,37 @@ class Replies(unittest.TestCase):
                 self.assertNotIn(w, n)
 
 
+class Substitute(unittest.TestCase):
+    """11/30 owner-1130 후보 2 (W-20261124-1650-AXRound4준비): two first replies issued a substitute the customer never
+    chose. 66f68bdb 13:50 '1인분 소량 즉석조리식품 … 결제서 부탁' -> 실큰두부 300g B 2,903 issued first, refused, cancelled.
+    25bdc803 13:17 '흰 우유 작은 포장 … 결제서도 주세요' (200ml×24 named) -> 190ml×18 C 20,450 issued first while the reply
+    said '이 대체품을 원하시면 말씀해 주세요'. Both thoughts (react.jsonl): '가장 가까운 대체품으로 결제서를 발급합니다' - the
+    old 'offer the one closest unit' line was read as issue it. Wording only: no issue block, no new guard."""
+
+    def test_substitute_is_asked_not_issued_first(self):
+        text = kit_format()
+        self.assertIn('do not create its checkout in this reply, even when the customer asked for a checkout', text)
+        self.assertIn("'대체품 ○○(등급·가격·기한)은 어떠세요?'", text)
+        self.assertIn('create it once the customer picks it', text)
+        self.assertNotIn('offer the one closest unit you hold (same food first) with its name', text)   # the misread line
+
+    def test_kind_named_is_not_any_catalog_member(self):                    # 66f68bdb: 즉석조리식품 -> 두부
+        text = kit_format()
+        self.assertIn('only a unit they would call that kind is the item, not one the catalog merely files there', text)
+
+    def test_same_item_still_issued_at_once(self):                          # the checkout-first sale stays
+        text = kit_format()
+        self.assertIn('When a unit is the item and size they named, issue it at once as above', text)
+        self.assertIn('create the checkout in this same reply at the shown price', text)
+        self.assertIn('not when they refused substitutes', text)
+
+    def test_runtime_does_not_send_the_question_back(self):                 # first_back must not turn it into an issue
+        import checkout_delivery as cd
+        for reply in ('대체품 실큰두부 300g×1팩(B등급·2,903크레딧·12/01 03:20까지)은 어떠세요?',
+                      '우유 200ml×24개는 지금 없어요. 대체품 흰 우유 190ml×18개(C등급·20,450크레딧·12/01 11:35까지)은 어떠세요?'):
+            self.assertFalse(cd.offered_not_issued(reply, now=1796012297), reply)
+
+
 class Until(unittest.TestCase):
     NOW = 1795740000.0                                   # 2026-11-27 09:40 KST
 
