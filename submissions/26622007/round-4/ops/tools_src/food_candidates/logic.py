@@ -47,7 +47,7 @@ PICK_SHARE = 0.15                    # our part of the market's 6 h paid sales (
 PICK_BUDGET = 0.15                   # all picks' units (held + to buy) at cost within this share of the balance
 FEE_UNIT = 205 + 210                 # gas + market fee per unit, as the sale floor (margin-2040)
 MARGIN_HINT = '{margin: true}'       # how to ask for margin_picks (a separate small answer, review r1 I1)
-PICKS_IS = ('시장 24h 실거래 중앙값·실제 매입 원가로 건당 이익(net) 큰 식품(우리가 24h 판 SKU는 refill 몫이라 뺌). 손님 항목·refill 다음 '
+PICKS_IS = ('시장 24h 실거래 중앙값·실제 매입 원가로 건당 이익(net) 큰 식품(ours_24h: 우리 24h 판매, 정보). 손님 항목·refill 다음 '
             'qty만큼 산다(1개 시험 대신. qty 0: 보유분 먼저 팔기, budget: 잔액 15% 예산 소진). 첫 제시 median_24h, 하한 floor')
 OUT_OF_STOCK = ('재고없음', '재고 없음', '품절')
 STOP = {'국내산', '국산', '수입산', '손질', '두절', '특대', '대용량', '소용량', '소포장', '포장', '내외', '또는', '오늘',
@@ -989,8 +989,14 @@ def margin_answer(foods, inv, now):
         mine = {}
     try:
         bs, pcd = margin_data()
+        # review r2 I1: no skip of our own sales - the best picks (쌀 5kg, 흰우유) sold 1-2 with us were cut from both
+        # lists (refill keeps 3 in a full answer); goal (13) calls this after the asks / refill buys, and qty = cover -
+        # held then counts what those bought. ours_24h is information only
         picks = margin_picks(bs, pcd, {x.get('sku'): x for x in foods}, held_by_sku(inv, now), inv.get('balance'), now,
-                             hist if isinstance(hist, dict) else {}, skip={k for k, n in mine.items() if n > 0})
+                             hist if isinstance(hist, dict) else {})
+        for x in picks:
+            if isinstance(mine, dict) and mine.get(x['sku']):
+                x['ours_24h'] = mine[x['sku']]
     except Exception as e:                              # advice only: a bad file shows no picks
         return {'balance': inv.get('balance'), 'restock': inv.get('restock'), 'margin_picks': [],
                 'error': type(e).__name__ + ': ' + str(e)[:120]}

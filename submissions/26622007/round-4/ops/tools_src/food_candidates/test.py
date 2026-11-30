@@ -1183,9 +1183,10 @@ def _test_margin_picks(g, K, now):
         g['market_sold'] = lambda path=None: {}
         g['margin_data'] = lambda: (SOLD, PC)
         g['ours'] = lambda now=None, **k: hist                 # our 7-day history reaches the picks (G-flop left out)
-        g['own_sold'] = lambda path=None, now=None, **k: {'G-milk': 2}   # we sell milk: refill's, not a pick
+        g['own_sold'] = lambda path=None, now=None, **k: {'G-milk': 2}   # we sold 2 milk: still a pick (review r2 I1)
         res = g['run']({'margin': True}, K())
-        assert [x['sku'] for x in res['margin_picks']] == ['G-rice'] and res['margin_picks'][0]['held'] == 1, res.get('margin_picks')
+        assert [x['sku'] for x in res['margin_picks']] == ['G-rice', 'G-milk'] and res['margin_picks'][0]['held'] == 1, res.get('margin_picks')
+        assert res['margin_picks'][1]['ours_24h'] == 2 and 'ours_24h' not in res['margin_picks'][0], res['margin_picks']
         assert res['margin_picks_is'].startswith('시장 24h') and 'customer_asked_out_of_stock' not in res, res.keys()
         res = g['run']({}, K())                                # the default answer: no picks, only the pointer
         assert 'margin_picks' not in res and res['margin_picks_by'] == '{margin: true}' and len(res['note']) <= 900, res.keys()
