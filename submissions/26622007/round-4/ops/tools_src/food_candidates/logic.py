@@ -192,10 +192,11 @@ def ours(now=None, hours=HIST_H, decs=DECS, sales=OWN):
     check-0310 (11/30): chicken 14 bought -> 6 sold, 8 expired, then 2 bought again for 27,581 on asks alone; the tool
     showed market_sold and we_hold but not this. bought: units of our ok buy_food_lot results; sold: our sales of the
     SKU; expired: units bought then whose expires_at passed with no sale of that unit. It limits, blocks or leaves out
-    nothing (대표님 11/26: no new buy guard). {} when a log is missing."""
+    nothing (대표님 11/26: no new buy guard). {} when a log is missing. last (owner-0020, 12/1): the time of our latest
+    ok buy of the SKU, read by asked_out_of_stock's bought_after_ask mark; ours_7d shows only the three counts."""
     now = _clock() if now is None else now
     since = now - hours * 3600
-    bought = {}
+    bought, last = {}, {}
     try:
         lines = _tail(decs, DECS_TAIL)
     except OSError:
@@ -218,6 +219,7 @@ def ours(now=None, hours=HIST_H, decs=DECS, sales=OWN):
             if isinstance(u, dict) and isinstance(u.get('unit'), str) and isinstance(u.get('sku'), str) and u['sku']:
                 exp = u.get('expires_at')
                 bought[u['unit']] = (u['sku'], exp if type(exp) in (int, float) and math.isfinite(exp) else None)
+                last[u['sku']] = max(last.get(u['sku'], ts), ts)
     sold_units, sold, seen = set(), {}, set()
     try:
         lines = _tail(sales, DECS_TAIL)
@@ -245,6 +247,7 @@ def ours(now=None, hours=HIST_H, decs=DECS, sales=OWN):
     for unit, (sku, exp) in bought.items():
         h = out.setdefault(sku, {'bought': 0, 'sold': 0, 'expired': 0})
         h['bought'] += 1
+        h['last'] = last[sku]                           # our latest ok buy of it (owner-0020: held asks bought for)
         if exp is not None and exp <= now and unit not in sold_units:
             h['expired'] += 1
     for sku, n in sold.items():
@@ -498,7 +501,7 @@ def held_by_sku(inv, now):
     return out
 
 
-def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None):
+def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought=None):
     """Group recent out-of-stock asks by the item text (asks refusing substitutes apart) and attach the catalog food
     SKUs that match it best: matching letters minus letters glued on that the customer did not write ('생깻잎김치' for
     '생깻잎'); then a size the customer wrote; then fewer unmatched name words; [small amount asked: smaller known
@@ -507,6 +510,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None):
     '충남 금산 생깻잎 200g', '흰우유' yes, '생깻잎김치' no); one refusal counts for that customer's every ask of the item, else buy_options [] (substitutes_refused)."""
     sold = sold or {}
     served_to = served_to if isinstance(served_to, dict) else {}
+    bought = bought if isinstance(bought, dict) else {}  # {sku: our latest ok buy time} (owner-0020)
     foods = [x for x in foods if isinstance(x.get('sku'), str)]
     by_sku = {x['sku']: x for x in foods}
     groups, rows = {}, []
@@ -749,7 +753,8 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None):
     for e in out:
         e.pop('_who', None)
         e.pop('_both', None)
-        e['last_asked'] = time.strftime('%m-%d %H:%M', time.localtime(e.pop('_last')))
+        last = e.pop('_last')
+        e['last_asked'] = time.strftime('%m-%d %H:%M', time.localtime(last))
         must, pref, sz = e.pop('_must', set()), e.pop('_prefer', set()), e.pop('_size', [])
         if must or sz:                                  # v3: the spec the customer wrote (must) / said in the chat (prefer)
             e['spec'] = {k: v for k, v in (('must', [w for w in SPEC_WORDS if w in must]),
@@ -774,6 +779,14 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None):
         held_now += [h for h in fits if h not in held_now and h['sku'] != first.get('sku') and iw
                      and not (opt.get(h['sku']) or {}).get('near')
                      and _names_item(str((by_sku.get(h['sku']) or {}).get('name') or (opt.get(h['sku']) or {}).get('name') or ''), iw)]
+        # owner-0020 (12/1 23:05): '생선' asked by 2 before 19:03, when we bought 2 반건조 볼락 (the 2nd option, 생선
+        # only in [바다생선가게]) for them; held_maybe -> 2 more bought, the SKU sold 0 all round. A held option we
+        # bought after the item's last ask was bought for it: held, bought_after_ask (a mark only, as every mark here)
+        for h in fits:
+            t = bought.get(h['sku'])
+            if h not in held_now and type(t) in (int, float) and math.isfinite(t) and t > last:
+                h['bought_after_ask'] = True
+                held_now.append(h)
         if held_now:                                    # we look to hold what was asked: sell it first
             e['held'] = held_now
         maybe = [h for h in fits if h not in held_now]
@@ -890,6 +903,10 @@ def run(args, kit):
     held = held_by_sku(inv, _clock())
     names = {x.get('sku'): x.get('name') for x in foods}
     try:
+        hist = ours(now=_clock())                       # our 7-day history: ours_7d and the bought_after_ask mark
+    except Exception:                                   # information only: a bad log shows none
+        hist = {}
+    try:
         mine = own_sold(now=_clock())
     except Exception:                                   # refill is advice; a bad file never hides the rest
         mine = {}
@@ -898,7 +915,8 @@ def run(args, kit):
             met = served(now=_clock())
         except Exception:                               # advice only: an unreadable log meets nothing
             met = {}
-        asked = asked_out_of_stock(read_lost(), foods, held, _clock(), market_sold(), met)
+        bought = {k: v.get('last') for k, v in hist.items() if isinstance(v, dict)} if isinstance(hist, dict) else {}
+        asked = asked_out_of_stock(read_lost(), foods, held, _clock(), market_sold(), met, bought)
     except Exception as e:                              # a bad log line must not hide the catalog
         asked = {'error': type(e).__name__ + ': ' + str(e)[:120]}
     # refill (review M2): food SKUs of the catalog only; a SKU an asked item lists is marked asked (re-review I-2)
@@ -914,7 +932,7 @@ def run(args, kit):
                      'small_pack_asked: true이면 pack/pack_size가 작은 것(크기를 아는 소포장)을 고른다. '
                      'buy_options가 빈 항목(substitutes_refused: 손님이 대체품 거부)은 사지 않는다. '
                      'near: true는 손님이 쓴 한 글자로 끝나는 다른 이름(양파 등)이니 이름을 보고 같은 것일 때만 산다. '
-                     '수량은 찾은 손님 수: customers 1명 1개, 2명 2개, 3명+ 3~4개(customers 0이면 1개). held: 찾은 식품·규격 보유(먼저 판다, 다르면 산다), held_maybe: 다른 식품일 수 있는 보유(다르면 산다), '
+                     '수량은 찾은 손님 수: customers 1명 1개, 2명 2개, 3명+ 3~4개(customers 0이면 1개). held: 찾은 식품·규격 보유(먼저 판다, 다르면 산다. bought_after_ask: 문의 뒤 산 것), held_maybe: 다른 식품일 수 있는 보유(다르면 산다), '
                      'held_not_fit: 다른 규격 보유(그 규격은 재고 0, 맞는 SKU가 없으면 같은 SKU도 산다). 표시는 매입을 막지 않는다. '
                      'refill: 그 밖의 품목은 qty(다음 %d시간 판매 cover − held, sold_24h로 직접 빼지 않음)만큼만 다시 채우고, qty 0이면 그 품목은 이번 창에 건너뛰고 가진 것을 먼저 판다(asked: true는 손님 항목으로 산 수를 qty에서 뺀다). '
                      'candidates는 카탈로그일 뿐 매입 근거가 아니다(우리 판매·손님 문의가 없는 품목은 1개만 시험). '
@@ -923,7 +941,7 @@ def run(args, kit):
             'refill': refill,
             'candidates': out[:80], 'food_skus': n_food})
     try:
-        with_history(res, ours(now=_clock()))
+        with_history(res, hist)
     except Exception:                                   # information only: a bad log shows none
         pass
     return res

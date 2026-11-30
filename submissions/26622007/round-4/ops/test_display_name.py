@@ -52,6 +52,9 @@ def main():
     assert dn('[본죽] 파우치죽 200g 4종 5팩SET(전복2+쇠고기+삼계+낙지김치)') == '파우치죽200g,5팩'
     assert dn('HACCP인증 무항생제 농장직송 달걀 생계란 대란 30구 2판') == '계란30구×2판'    # 60 eggs, not 30 (r1 M3)
     assert dn('[호랑이김치] 국산100% 토굴숙성 멸치액젓 1kg') == '액젓1kg'           # no digits run into the size
+    # owner-0020 (12/1): 반건조 볼락 read '쫄깃10미,900g' in every post and card, sold 0 all round; the fish is the word
+    assert dn('[바다생선가게] 쫄깃 고소한 반건조 두절열기 볼락 10미 (900g내외)') == '볼락10미,900g'
+    assert dn('무무 가시제거 99.9% 순살 볼락 필렛 600G -2팩') == '볼락600g,2팩'
     assert check({'a': '국내산 양배추 5kg이상'}, {'a': '양배추'}) == {'a': ['용량·묶음 빠짐 5kg']}
     assert check({'a': '손질 가자미 1.4kg내외'}, {'a': '가자미'}) == {'a': ['용량·묶음 빠짐 1.4kg']}
     # r1 M2: a word that only contains a kind word is another thing

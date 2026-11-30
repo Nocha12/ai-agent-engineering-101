@@ -681,6 +681,48 @@ def _test_held(g, K, now):
     e = find(r['customer_asked_out_of_stock'], 'G-ajuice')
     assert len(e) == 1 and e[0].get('held_maybe') == [{'sku': 'G-ajuice', 'pack': e[0]['held_maybe'][0]['pack'], 'we_hold': 2}], e
     assert no_held(r) and [o['sku'] for o in e[0]['buy_options']] == ap, r
+    # owner-0020 (12/1): '생선' asked by 2 (11/30 16:58, 17:31); we bought 2 반건조 볼락 for them at 19:03, but its name
+    # carries 생선 only inside [바다생선가게], so it stayed held_maybe ("may be another food, buy if so") and 2 more were
+    # bought at 23:05 (18,162, the SKU sold 0 all round). A held option we bought after the last ask of the item is held
+    # (bought_after_ask); bought before it, or asked again since, it stays as it was. Marks only: options, rank, customers.
+    FISH = [f('G2423f55b', '[생선숙편] 75%연육 어묵꼬치 8개입 X4팩(32개+가쓰오소스4팩)'),
+            f('G65152ab6', '[바다생선가게] 쫄깃 고소한 반건조 두절열기 볼락 10미 (900g내외)'),
+            f('G5375cc94', '통살 그대로 흰살 생선까스 20장(총 1.2kg)')]
+    FI = [dict(row('fish%d' % k, '생선', '생선 있나요'), ts=now - (6 - k) * 3600) for k in range(2)]   # last ask now-5h
+    saved_ours = g.get('ours')
+    try:
+        g['ours'] = lambda now=None, **k: {}
+        r0 = ask(FI, units(('G65152ab6', 2, False)), FISH)
+        e0 = find(r0['customer_asked_out_of_stock'], 'G65152ab6')
+        assert len(e0) == 1 and [h['sku'] for h in e0[0].get('held_maybe', [])] == ['G65152ab6'] and no_held(r0), e0
+        hist = {'G65152ab6': {'bought': 2, 'sold': 0, 'expired': 0, 'last': now - 4 * 3600}}
+        g['ours'] = lambda now=None, **k: hist
+        r1 = ask(FI, units(('G65152ab6', 2, False)), FISH)
+        e1 = find(r1['customer_asked_out_of_stock'], 'G65152ab6')
+        assert len(e1) == 1 and e1[0].get('held') == [{'sku': 'G65152ab6', 'pack': '10미', 'we_hold': 2,
+                                                       'bought_after_ask': True}] and 'held_maybe' not in e1[0], e1
+        strip_o = lambda e: [{a: b for a, b in o.items() if a != 'ours_7d'} for o in e['buy_options']]
+        assert strip_o(e1[0]) == strip_o(e0[0]) and e1[0]['customers'] == e0[0]['customers'] == 2, (e0, e1)
+        assert [x['asked'] for x in r1['customer_asked_out_of_stock']] == [x['asked'] for x in r0['customer_asked_out_of_stock']]
+        #    bought before the last ask: as before (held_maybe)
+        hist['G65152ab6']['last'] = now - 5.5 * 3600
+        e2 = find(ask(FI, units(('G65152ab6', 2, False)), FISH)['customer_asked_out_of_stock'], 'G65152ab6')
+        assert [h['sku'] for h in e2[0].get('held_maybe', [])] == ['G65152ab6'] and 'held' not in e2[0], e2
+        #    asked again after our buy: as before (held_maybe)
+        hist['G65152ab6']['last'] = now - 4 * 3600
+        e3 = find(ask(FI + [row('fish9', '생선', '생선 다시 있나요')], units(('G65152ab6', 2, False)), FISH)
+                  ['customer_asked_out_of_stock'], 'G65152ab6')
+        assert [h['sku'] for h in e3[0].get('held_maybe', [])] == ['G65152ab6'] and 'held' not in e3[0], e3
+        #    not held now (sold or expired): no mark from the history alone
+        e4 = find(ask(FI, [], FISH)['customer_asked_out_of_stock'], 'G65152ab6')
+        assert e4 and 'held' not in e4[0] and 'held_maybe' not in e4[0], e4
+        #    a bad history value is skipped, never an error
+        hist['G65152ab6']['last'] = 'x'
+        e5 = find(ask(FI, units(('G65152ab6', 2, False)), FISH)['customer_asked_out_of_stock'], 'G65152ab6')
+        assert [h['sku'] for h in e5[0].get('held_maybe', [])] == ['G65152ab6'], e5
+        assert 'bought_after_ask' in r1['note'], r1['note']
+    finally:
+        g['ours'] = saved_ours
     #    held by a later option, the ask keeps its rank (it is not moved behind the stock-0 asks)
     r0 = ask(AP + [MILK_ASK], [], APPLE + MILK)
     r1 = ask(AP + [MILK_ASK], units(('Gab2c6917', 3, False)), APPLE + MILK)
@@ -1023,9 +1065,9 @@ def _test_ours(g, K, now):
             paths.append(tmp)
         try:
             got = g['_ours_real'](now=now, decs=paths[0], sales=paths[1])
-            assert got == {'G-chick': {'bought': 3, 'sold': 1, 'expired': 1}, 'G-egg-o': {'bought': 0, 'sold': 1, 'expired': 0}}, got
+            assert got == {'G-chick': {'bought': 3, 'sold': 1, 'expired': 1, 'last': now - 3600}, 'G-egg-o': {'bought': 0, 'sold': 1, 'expired': 0}}, got
             assert g['_ours_real'](now=now, decs=paths[0] + '.none', sales=paths[1]) == {}
-            assert g['_ours_real'](now=now, decs=paths[0], sales=paths[1] + '.none')['G-chick'] == {'bought': 3, 'sold': 0, 'expired': 2}
+            assert g['_ours_real'](now=now, decs=paths[0], sales=paths[1] + '.none')['G-chick'] == {'bought': 3, 'sold': 0, 'expired': 2, 'last': now - 3600}
         finally:
             for x in paths:
                 _o.remove(x)
