@@ -255,5 +255,95 @@ class StaleSalesDataDoesNotStopAllowedBuys(unittest.TestCase):
         self.assertIn('재고 총개수와 라운드 종료 시각은 판단 조건이 아니다', g)
 
 
+class BuyPriceKnowsGradeAndTimeLeft(unittest.TestCase):
+    """owner-2215 (11/30, 대표님 19:18 "좀 남기자"): buy_food_lot priced every unit at the SKU's all-grade median, so a C
+    unit or one about to turn C was bought as if it sold at the B price (our C sold at 0.73 of B, median of 12 SKUs);
+    13 of 21 units bought 19:15-21:10 did not sell, nearly all C or short-dated. The expected sale price now takes the
+    grade the unit will have when it is likely to sell (our median time to sale by grade) and our own sales of that SKU
+    and grade; no new refusal rule, the profit floor (with_profit) is unchanged."""
+    H = 3600
+
+    def setUp(self):
+        import os, tempfile
+        from runpy import run_path
+        self.cwd = os.getcwd()
+        os.chdir(HERE.parent)
+        self.g = run_path(str(HERE / 'tools_src/buy_food_lot/logic.py'))['break_even'].__globals__
+        pc = run_path(str(HERE / 'price_ceiling.py'))
+        self.sku, self.item = max(((s, v) for s, v in pc['DATA']['items'].items()
+                                   if v[1] == 'food' and v[5] and v[3] and v[3] >= 48), key=lambda sv: (sv[1][5], sv[0]))
+        fd, self.sales = tempfile.mkstemp(suffix='.jsonl')
+        os.close(fd)
+        self.g['SALES_PATH'] = self.sales                # no sales of ours unless a test writes some
+
+    def tearDown(self):
+        import os
+        os.unlink(self.sales)
+        os.chdir(self.cwd)
+
+    def unit(self, share, now, grade=None):
+        u = {'expires_at': now + self.item[3] * share * self.H}
+        if grade:
+            u['grade'] = grade
+        return u
+
+    def ceiling(self, units, now, goods=1):
+        return self.g['break_even'](self.sku, len(units), {'goods': goods, 'storage': 0, 'forum_fees': 0, 'units': units},
+                                    self.item[2], now)
+
+    def test_c_unit_is_priced_under_b(self):
+        import time
+        now = time.time()
+        b, src = self.ceiling([self.unit(0.7, now)], now)
+        c, _ = self.ceiling([self.unit(0.3, now)], now)
+        self.assertEqual(src, 'price_ceiling + profit')
+        self.assertLess(c, b)
+        sells = self.g['expected_sells'](self.sku, [self.unit(0.7, now), self.unit(0.3, now)], now, self.item[3], self.item[5])
+        self.assertEqual(sells[0], self.item[5])                         # B: the market median as before
+        self.assertAlmostEqual(sells[1], self.item[5] * self.g['C_RATIO'])  # C, no C sales of ours: 0.73 of it
+
+    def test_b_unit_turning_c_before_it_sells_is_priced_as_c(self):
+        import time
+        now = time.time()
+        cut = 0.45 * self.item[3] * self.H
+        lag = self.g['SALE_HOURS']['B'] * self.H
+        early = {'expires_at': now + cut + lag / 2, 'grade': 'B'}        # B now, C before our median B sale time
+        safe = {'expires_at': now + cut + lag * 2, 'grade': 'B'}
+        sells = self.g['expected_sells'](self.sku, [early, safe], now, self.item[3], self.item[5])
+        self.assertAlmostEqual(sells[0], self.item[5] * self.g['C_RATIO'])
+        self.assertEqual(sells[1], self.item[5])
+
+    def test_our_own_grade_sales_set_the_price_never_above_the_market(self):
+        import json, time
+        now = time.time()
+        med = self.item[5]
+        with open(self.sales, 'w', encoding='utf-8') as f:
+            for p in (med * 0.4, med * 0.5, med * 0.6):                  # our C sold at about half the median
+                f.write(json.dumps({'ts': now - 3 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(p)}) + '\n')
+            for p in (med * 2, med * 2, med * 2):                        # our A sold dear: the market median stays the top
+                f.write(json.dumps({'ts': now - 3 * self.H, 'sku': self.sku, 'grade': 'A', 'amount': int(p)}) + '\n')
+        sells = self.g['expected_sells'](self.sku, [self.unit(0.3, now), self.unit(0.95, now)], now, self.item[3], med)
+        self.assertEqual(sells[0], int(med * 0.5))
+        self.assertEqual(sells[1], med)
+
+    def test_unreadable_sales_file_falls_back_to_the_ratio(self):
+        import time
+        now = time.time()
+        self.g['SALES_PATH'] = str(HERE / 'no-such-sales.jsonl')
+        sells = self.g['expected_sells'](self.sku, [self.unit(0.3, now)], now, self.item[3], self.item[5])
+        self.assertAlmostEqual(sells[0], self.item[5] * self.g['C_RATIO'])
+
+    def test_list_rule_takes_the_grade_too(self):
+        import time
+        now = time.time()
+        q = {'goods': 1, 'storage': 0, 'forum_fees': 0}
+        b, src = self.g['break_even']('not-a-sku', 1, dict(q, units=[{'expires_at': now + 40 * self.H, 'grade': 'B'}]), 12000, now)
+        c, _ = self.g['break_even']('not-a-sku', 1, dict(q, units=[{'expires_at': now + 40 * self.H, 'grade': 'C'}]), 12000, now)
+        self.assertTrue(src.startswith('list'))
+        even_c = 12000 * 0.6 * self.g['C_RATIO'] * 0.99 - 210 - 206
+        self.assertAlmostEqual(c, self.g['with_profit'](even_c))
+        self.assertLess(c, b)
+
+
 if __name__ == '__main__':
     unittest.main()

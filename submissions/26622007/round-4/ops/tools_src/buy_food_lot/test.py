@@ -263,6 +263,8 @@ def test(run, kit):
             m, src = be('not-a-sku', 2, q, 12000, g['_clock']())
             even = (12000 * 0.6 * 0.99 * 2 - 420 - 206 - 1000) / 2          # break-even per unit, 6,315
             assert src.startswith('list') and abs(m - min(even - 300, even / 1.10) * 2) < 1e-6, (m, src)   # 11/30 margin-2040: + max(300, 10%)
+            mc, _ = be('not-a-sku', 2, dict(q, units=[{'grade': 'C'}, {'grade': 'C'}]), 12000, g['_clock']())
+            assert mc < m, (mc, m)                      # owner-2215: a C unit is expected to sell under the B price
             sku = next(iter(run_path('ops/price_ceiling.py')['DATA']['items']))
             assert be(sku, 2, q, 12000, g['_clock']())[0] == -1
         g['append'](files[0], {'quote': 'q9', 'state': 'paying'})     # an operator 'resolved' row closes an open one

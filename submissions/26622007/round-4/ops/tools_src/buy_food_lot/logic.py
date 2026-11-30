@@ -24,7 +24,7 @@ keeps a quote 6 h after it ran out). Confirm retries use the same quote and tx_h
 retrying DEADLINE seconds after it started, inside the kit's 180 s limit, so the row is always there. The operator's
 alert cron reads the file and reports open quotes.
 """
-import os, re, json, time, httpx
+import os, re, json, time, statistics, httpx
 from runpy import run_path
 BASE = 'https://market.ourolabs.ai'; RPC = 'https://rpc-testnet.maroo.io'
 CONFIRM_TRIES = 5
@@ -45,6 +45,16 @@ NEAR_EXPIRY_QTY = 4                           # a lot that expires inside SELL_H
 QUOTE_429_WAIT = 8                            # 11/30 (check 00:10 #1): a quote refused with 429 and a 'wait' up to this many seconds
                                               # is asked once more in the same call, after the wait (no payment was made yet)
 HOLD_HOURS = 1                                # the goal sizes qty to about 1 h of our sales: food must last longer
+# owner-2215 (11/30, 대표님 19:18 "좀 남기자"): the expected sale price was the SKU's all-grade median, so C units and units
+# about to turn C were bought as if they sold at the B price; 13 of 21 units bought 19:15-21:10 did not sell, nearly all
+# C or short-dated (실큰두부 C sold 1,490-1,820 against a B median of 2,903). Each unit is now priced at the grade it will
+# have when it is likely to sell, from our own sales of that SKU and grade. Not a new refusal rule: only the price.
+GRADE_CUTS = (0.8, 0.45)                      # the market's food grade: A, B from this share of the shelf life left
+SALE_HOURS = {'A': 0.7, 'B': 1.3, 'C': 7.3}   # our median hours from purchase to sale by grade (939 sales to 11/30 22:20)
+C_RATIO = 0.73                                # our C median / our B median, median over the 12 SKUs with 3+ of each
+SALES_PATH = 'logs/sales.jsonl'               # our sales (sku, grade, amount, ts)
+OWN_RECENT_H, OWN_MIN = 24, 3                 # our last 24 h of a grade when 3+, else the whole round when 3+
+_basis = {}                                   # the last break_even's unit prices, returned with the buy for the log
 _sleep, _clock = time.sleep, time.time
 
 
@@ -209,15 +219,83 @@ def unconfirmed(path):
     return {q: r for q, r in latest(path).items() if r.get('state') in OPEN}
 
 
+def grade_at(left_hours, shelf):
+    share = left_hours / shelf
+    return 'A' if share >= GRADE_CUTS[0] else 'B' if share >= GRADE_CUTS[1] else 'C'
+
+
+def own_prices(sku, now):
+    """{grade: median amount} of our own sales of the SKU (last OWN_RECENT_H h when OWN_MIN or more, else the whole
+    round when OWN_MIN or more). {} when the file cannot be read: then the market median (x C_RATIO for C) is used."""
+    seen = {}
+    try:
+        with open(SALES_PATH, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if sku not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                amount, ts = row.get('amount'), row.get('ts')
+                if (row.get('sku') == sku and row.get('grade') in ('A', 'B', 'C')
+                        and isinstance(amount, (int, float)) and amount > 0 and isinstance(ts, (int, float))):
+                    seen.setdefault(row['grade'], []).append((ts, amount))
+    except OSError:
+        return {}
+    out = {}
+    for grade, rows in seen.items():
+        recent = [a for t, a in rows if now - t <= OWN_RECENT_H * 3600]
+        pick = recent if len(recent) >= OWN_MIN else [a for _, a in rows]
+        if len(pick) >= OWN_MIN:
+            out[grade] = statistics.median(pick)
+    return out
+
+
+def expected_sells(sku, units, now, shelf, base):
+    """Expected sale price of each unit: the grade it will have SALE_HOURS (of its grade now) from now, or the quote's
+    grade when the shelf life or expiry is unknown (B when both are). Our own median for that SKU and grade when we
+    have one, never above `base` (the market median, or list x 0.6); without one, base, x C_RATIO for C."""
+    own, out = None, []
+    for u in units:
+        grade = u.get('grade') if u.get('grade') in ('A', 'B', 'C') else None
+        expires = u.get('expires_at')
+        if shelf and isinstance(expires, (int, float)):
+            left = (expires - now) / 3600
+            grade = grade or grade_at(left, shelf)
+            grade = max(grade, grade_at(left - SALE_HOURS[grade], shelf))   # 'C' > 'B' > 'A': the worse one
+        grade = grade or 'B'
+        if own is None:
+            own = own_prices(sku, now)
+        price = own.get(grade)
+        out.append(min(base, price) if price is not None else base * (C_RATIO if grade == 'C' else 1))
+        _basis.setdefault('grades', []).append(grade)
+    return out
+
+
+def lot_sells(sku, qty, quote, now, shelf, base):
+    """Expected sale price of each of the qty units (units the quote does not describe: base, as before)."""
+    _basis.clear()
+    units = [u for u in quote.get('units') or [] if isinstance(u, dict)][:qty]
+    sells = expected_sells(sku, units, now, shelf, base)
+    sells += [base] * (qty - len(sells))
+    _basis.update(base=round(base, 1), sells=[round(x, 1) for x in sells])
+    return sells
+
+
 def break_even(sku, qty, quote, list_price, now):
     """Most the goods of this lot may cost: price_ceiling's break-even ceiling per unit (its median paid price, fee 1% +
     210, gas, this quote's storage + forum fees; unsold 0 because the goal sizes qty to sales speed) x qty.
-    A SKU price_ceiling has no data for falls back to selling at list x 0.6. Returns (max goods total, source)."""
+    A SKU price_ceiling has no data for falls back to selling at list x 0.6. Returns (max goods total, source).
+    owner-2215: the sale price is each unit's expected price by grade and time left (lot_sells), averaged over the lot."""
     dues = int(quote.get('storage') or 0) + int(quote.get('forum_fees') or 0)
     pc = run_path('ops/price_ceiling.py')
     item = pc['DATA']['items'].get(sku)
     if not item:
-        even = (list_price * 0.6 * 0.99 * qty - 210 * qty - 206 - dues) / qty
+        sells = lot_sells(sku, qty, quote, now, None, list_price * 0.6)
+        even = (sum(sells) * 0.99 - 210 * qty - 206 - dues) / qty
         return with_profit(even) * qty, 'list x0.6 (no price_ceiling data)'
     shelf = item[3]
     left = [(u['expires_at'] - now) / 3600 for u in quote.get('units') or []
@@ -228,7 +306,9 @@ def break_even(sku, qty, quote, list_price, now):
     if remaining < SELL_HOURS and qty > NEAR_EXPIRY_QTY:
         return -1, 'expires in %.0f h (< %d h of selling): buy at most %d' % (remaining, SELL_HOURS, NEAR_EXPIRY_QTY)
     goods = quote['goods']
-    r = pc['quote'](dict(sku=sku, action='buy', cost=goods / qty, qty=qty, batch_size=qty, lot_dues=dues, unsold=0,
+    base = item[5] if item[5] is not None else item[2] * pc['DATA']['fallback']['sell_list_multiplier']
+    sell = int(sum(lot_sells(sku, qty, quote, now, shelf, base)) / qty)     # floored like price_ceiling's own default
+    r = pc['quote'](dict(sku=sku, action='buy', cost=goods / qty, qty=qty, batch_size=qty, lot_dues=dues, unsold=0, sell=sell,
                          hold_hours=max(HOLD_HOURS, min(SELL_HOURS, remaining * 0.75)), remaining_hours=remaining))
     if r['max_buy_cost'] is None:
         return -1, 'price_ceiling: no profitable price'
@@ -385,11 +465,14 @@ def run(args, kit):
         if not isinstance(total, (int, float)) or not isinstance(pay, dict): return {'ok': False, 'error': 'unexpected quote format', 'response': quote}
         goods = quote.get('goods')
         if not isinstance(goods, (int, float)): return {'ok': False, 'error': 'quote has no goods price', 'response': quote}
+        _basis.clear()
         try:
             ceiling, source = break_even(sku, qty, quote, list_price, _clock())
         except Exception as e:
             return {'ok': False, 'error': 'break-even check failed: ' + type(e).__name__ + ': ' + str(e)[:120]}
-        if goods > ceiling: return {'ok': False, 'error': 'quote exceeds break-even ceiling', 'goods': goods, 'max_goods': ceiling, 'source': source}
+        basis = dict(_basis)
+        if goods > ceiling: return {'ok': False, 'error': 'quote exceeds break-even ceiling', 'goods': goods, 'max_goods': ceiling, 'source': source,
+                                    'expected': basis}
         if not isinstance(bal, (int, float)) or bal < total + GAS:   # a payment the wallet cannot cover would leave the quote unsettled
             return {'ok': False, 'error': 'the balance does not cover this lot and its gas', 'balance': bal, 'total': total}
         if not quote.get('quote') or not pay.get('to') or not pay.get('wei') or not pay.get('data'): return {'ok': False, 'error': 'quote/payment fields incomplete'}
@@ -436,6 +519,7 @@ def run(args, kit):
                 print('WARNING buy_food_lot: could not write', path, type(e).__name__)
         res = settle_confirm(c, headers, kit, {'quote': qid, 'tx_hash': txid, 'units': units}, deadline)
     out = {'sku': sku, 'name': name, 'qty': qty, 'total': total, 'tx_hash': txid, 'quote': qid, 'max_goods': ceiling, 'source': source,
+           'expected': basis,
            'confirm_attempts': res['attempts'], 'status': res['status'], 'result': res['result']}
     if res['confirmed']:
         return dict(out, ok=True, note=res.get('note'))
