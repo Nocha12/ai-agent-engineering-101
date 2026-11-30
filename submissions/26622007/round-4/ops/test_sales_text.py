@@ -115,9 +115,10 @@ class Replies(unittest.TestCase):
 class Substitute(unittest.TestCase):
     """11/30 owner-1130 후보 2 (W-20261124-1650-AXRound4준비): two first replies issued a substitute the customer never
     chose. 66f68bdb 13:50 '1인분 소량 즉석조리식품 … 결제서 부탁' -> 실큰두부 300g B 2,903 issued first, refused, cancelled.
-    25bdc803 13:17 '흰 우유 작은 포장 … 결제서도 주세요' (200ml×24 named) -> 190ml×18 C 20,450 issued first while the reply
-    said '이 대체품을 원하시면 말씀해 주세요'. Both thoughts (react.jsonl): '가장 가까운 대체품으로 결제서를 발급합니다' - the
-    old 'offer the one closest unit' line was read as issue it. Wording only: no issue block, no new guard."""
+    25bdc803 13:17 '흰 우유 작은 포장 … 결제서도 주세요' (earlier '큰 묶음 말고 작은 포장') -> 190ml×18 C 20,450 issued
+    first while the reply said '이 대체품을 원하시면 말씀해 주세요'; no answer, unpaid. Thoughts (react.jsonl): 66f68bdb
+    '1인분 소량 조건에 맞습니다 … 결제서를 발급합니다', 25bdc803 '가장 가까운 대체품으로 결제서를 발급합니다' - the old
+    'offer the one closest unit' line was read as issue it. Wording only: no issue block, no new guard (review r1 I1, M1)."""
 
     def test_substitute_is_asked_not_issued_first(self):
         text = kit_format()
@@ -130,13 +131,19 @@ class Substitute(unittest.TestCase):
         text = kit_format()
         self.assertIn('only a unit they would call that kind is the item, not one the catalog merely files there', text)
 
+    def test_stated_pack_words_make_a_bundle_a_substitute(self):            # 25bdc803: 작은 포장 -> 190ml×18 (r1 I1)
+        text = kit_format()
+        self.assertIn('A size or pack they stated in words (작은 포장, 큰 묶음 말고, 1인분, 소량) is named too', text)
+        self.assertIn('a bigger pack or a bundle of many (190ml×18) is then a substitute', text)
+        self.assertNotIn('작은 우유', text)                                  # r1 I1: read as 190ml×18 fits
+
     def test_same_item_still_issued_at_once(self):                          # the checkout-first sale stays
         text = kit_format()
-        self.assertIn('When a unit is the item and size they named, issue it at once as above', text)
+        self.assertIn('When a unit is the item and size they named (size only when they stated one), issue it at once', text)
         self.assertIn('create the checkout in this same reply at the shown price', text)
         self.assertIn('not when they refused substitutes', text)
 
-    def test_runtime_does_not_send_the_question_back(self):                 # first_back must not turn it into an issue
+    def test_runtime_does_not_send_the_question_back(self):    # regression pin (passes before too, r1 M2): no first_back
         import checkout_delivery as cd
         for reply in ('대체품 실큰두부 300g×1팩(B등급·2,903크레딧·12/01 03:20까지)은 어떠세요?',
                       '우유 200ml×24개는 지금 없어요. 대체품 흰 우유 190ml×18개(C등급·20,450크레딧·12/01 11:35까지)은 어떠세요?'):
