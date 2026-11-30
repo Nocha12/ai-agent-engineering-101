@@ -25,11 +25,11 @@ def test(run, kit):
     assert len(json.dumps(r, ensure_ascii=False)) < 5000, len(json.dumps(r, ensure_ascii=False))
     assert len(r['skus']) == 20 and all(s['count'] == 3 and set(s['grades']) == set('ABC') for s in r['skus']), r['skus'][:2]
     first = [s for s in r['skus'] if s['sku'] == 'G00000000'][0]
-    assert first['grades']['C'] == {'n': 1, 'floor': 2442, 'hours_left': 7.0}, first        # 2442 x 0.99 = 2417.58 >= 2002+205+210, 2441 x 0.99 is not; the expired unit is not stock
+    assert first['grades']['C'] == {'n': 1, 'floor': 2745, 'hours_left': 7.0}, first        # 2745 x 0.99 = 2717.55 >= 2002+205+210+300 (11/30 profit), 2744 x 0.99 is not; the expired unit is not stock
     # by item name, the way customers and the agent say it; details stay short
     one = run({'sku': '먹을거리 7번', '_inventory': big, '_now': now}, kit)
     assert one['count'] == 3 and {i['sku'] for i in one['items']} == {'G00000007'} and 'cert' not in one['items'][0], one
-    assert one['items'][0]['floor'] == 3147 and one['items'][0]['hours_left'] == 5.0, one['items'][0]
+    assert one['items'][0]['floor'] == 3450 and one['items'][0]['hours_left'] == 5.0, one['items'][0]
     # 11/27 0b2461b6: the minute of the signed certificate, not the hour (1_800_000_000 is 01/15 17:00 KST; + 5 h)
     assert one['items'][0]['until'] == '01/15 22:00 KST', one['items'][0]
     odd = run({'sku': 'EGG', '_inventory': {'units': [dict(inv['units'][0], expires_at=1_800_000_000 + 7 * 3600 + 27 * 60 + 59)]}, '_now': now}, kit)
@@ -111,11 +111,11 @@ def test(run, kit):
         assert {i['grade']: i['price'] for i in r3['items']} == {'C': 13740, 'B': 15000}, r3
         whole = run({'_inventory': rice, '_now': now}, kit)
         g = whole['skus'][0]['grades']
-        assert g['C']['price'] == 13740 and g['B']['price'] == 15000 and g['B']['floor'] == 12541, g
+        assert g['C']['price'] == 13740 and g['B']['price'] == 15000 and g['B']['floor'] == 13511, g
         low = run({'sku': 'R5', 'quote': {'X': 1}, '_inventory': rice, '_now': now}, kit)
         assert low['ok'] and 'quote_error' in low, low                    # unknown grade: said, stock still shown
         fl = run({'sku': 'R5', 'quote': {'C': 100}, 'requote': True, '_inventory': rice, '_now': now + 1}, kit)
-        assert {i['grade']: i['price'] for i in fl['items']}['C'] == 9511, fl     # never below the grade floor
+        assert {i['grade']: i['price'] for i in fl['items']}['C'] == 10238, fl     # never below the grade floor (11/30: with profit)
         two = {'units': rice['units'] + [{'unit': 'k9', 'sku': 'R10', 'grade': 'B', 'cost': 9000, 'name': '쌀 10kg'}]}
         amb = run({'sku': '쌀', 'quote': {'B': 20000}, '_inventory': two, '_now': now + 2}, kit)
         assert 'R10' in amb['quote_error'] and 'quoted_sku' not in amb, amb         # review r1 M9: no silent pick
@@ -190,22 +190,22 @@ def test(run, kit):
                    'G0000cash|B': {'price': 11790, 'ts': now - 60, 'by': 'forum_menu', 'floor': 100}}, f)
     one = run({'sku': 'G0000cash', '_inventory': cm, '_now': now}, kit)
     byg = {i['grade']: i for i in one['items']}
-    assert byg['C']['price'] == 11790 and byg['C']['floor'] == 11790, byg     # goal (3) floor would be 12,778
-    assert byg['B']['price'] == 12778 and byg['B']['floor'] == 12778, byg     # floor key without by cashout: ignored
+    assert byg['C']['price'] == 11790 and byg['C']['floor'] == 11790, byg     # goal (3) floor would be 13,767
+    assert byg['B']['price'] == 13767 and byg['B']['floor'] == 13767, byg     # floor key without by cashout: ignored
     # rebase onto 77364a49: the forum unit mark (A-2) and the cash-out floor sit on the same item, neither drops the other
     cf = run({'sku': 'G0000cash', '_inventory': cm, '_now': now, '_forum': {'posts': [{'ts': now - 300, 'lines': [
         {'sku': 'G0000cash', 'grade': 'C', 'price': 11790, 'unit': 'c1', 'until': now + 29 * 3600}]}]}}, kit)
     byc = {i['unit']: i for i in cf['items']}
     assert byc['c1']['forum'] == '포럼 공지 단위(16:55 게시)' and byc['c1']['floor'] == 11790 == byc['c1']['price'], byc
-    assert 'forum' not in byc['c2'] and byc['c2']['floor'] == 12778 and '표시된 공지 단위로 결제서' in cf['note_forum'], cf
+    assert 'forum' not in byc['c2'] and byc['c2']['floor'] == 13767 and '표시된 공지 단위로 결제서' in cf['note_forum'], cf
     whole = run({'_inventory': cm, '_now': now}, kit)
     g = [s for s in whole['skus'] if s['sku'] == 'G0000cash'][0]['grades']
-    assert g['C']['floor'] == 11790 and g['C']['price'] == 11790 and g['B']['floor'] == 12778, g
+    assert g['C']['floor'] == 11790 and g['C']['price'] == 11790 and g['B']['floor'] == 13767, g
     cl = dict(cm, units=cm['units'] + [dict(cm['units'][0], unit='c3', expires_at=now + 200 * 3600)])   # review I1
     two = {i['unit']: i for i in run({'sku': 'G0000cash', '_inventory': cl, '_now': now}, kit)['items'] if 'unit' in i}
-    assert two['c1']['floor'] == 11790 and two['c3']['floor'] == 12778 and two['c3']['price'] == 12778, two
+    assert two['c1']['floor'] == 11790 and two['c3']['floor'] == 13767 and two['c3']['price'] == 13767, two
     old = run({'sku': 'G0000cash', '_inventory': cm, '_now': now + 25 * 3600}, kit)   # a day old: usual floor, no quote
-    assert {i['grade']: i['floor'] for i in old['items']}.get('C') == 12778, old['items']
+    assert {i['grade']: i['floor'] for i in old['items']}.get('C') == 13767, old['items']
     os.remove(QF)
     # 11/29 e8dc1f1b: the customer asked for 상온보관 멸균두부; the shown name had dropped it and the checkout was taken back
     sato = '정식수입 사토노유키 실큰두부 300g 1팩 상온보관 멸균두부 연두부 순두부 단백질 식단관리'

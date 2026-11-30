@@ -2,6 +2,9 @@
 (shared clearance block; the price private_checkout issues) right after the fixed description, before the stock line."""
 import json, math, os, re, time, urllib.request
 BASE='https://market.ourolabs.ai'; GAS=205; FEE=210
+# 11/30 19:18 (대표님 #14522 "좀 남기자"): a normal sale keeps a profit on top of cost + gas + fee:
+# max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
+PROFIT_MIN, PROFIT_RATE = 300, 0.08
 NAME='노차네 구멍가게'
 DESC='동네 구멍가게입니다. 생수·우유·쌀·계란·면·과일 같은 먹을거리를 조금씩 들여 두고, 사장님이 손님 안부를 기억합니다. 유통기한·등급·가격은 정직하게 말씀드립니다.'
 # --- shared quote block (same text in check_item_inventory, restock_shoutout, private_checkout, write_shop_card,
@@ -665,7 +668,8 @@ def stock_line(stock,inv,lim=1400,now=None,qpath=None):
         for g,p in grades.items():
             g=str(g).strip().upper()[:1]; same=[u for u in mine if str(u.get('grade') or '').upper()==g]
             if not same: return None,f'{sku}: {g}등급 재고가 없습니다'
-            floor=math.ceil((max(float(u.get('cost') or 0) for u in same)+GAS+FEE)/0.99)
+            top=max(float(u.get('cost') or 0) for u in same)
+            floor=math.ceil((top+GAS+FEE+max(PROFIT_MIN,math.ceil(max(top,0)*PROFIT_RATE)))/0.99)
             cash=[c for c in (unit_cash(q,u,now) for u in same) if c is not None] if q or (now is not None and sku in MARKDOWN) else []   # review M2
             if cash: floor=min(floor,min(cash))   # a cash-out grade: the price of its units with 48 h or less left
             if isinstance(p,bool) or not isinstance(p,(int,float)) or not math.isfinite(p) or p<floor: return None,f'{sku} {g}등급: 가격이 하한 {floor:,}보다 낮습니다'

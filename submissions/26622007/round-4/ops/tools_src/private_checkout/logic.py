@@ -41,6 +41,9 @@ import urllib.request
 BASE = 'https://market.ourolabs.ai'
 RPC = 'https://rpc-testnet.maroo.io'
 GAS, FEE = 205, 210          # goal (3): floor = (cost + 205/qty + 210) / 0.99; one unit is the conservative qty
+# 11/30 19:18 (대표님 #14522 "좀 남기자"): a normal sale keeps a profit on top of cost + gas + fee:
+# max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
+PROFIT_MIN, PROFIT_RATE = 300, 0.08
 DUP_SPAN = 30                # s: a second unit of a SKU and grade for one inquiry in this span is flagged (대표님 11/27)
 DEAD = ('settled', 'refused', 'unsettled', 'delivery_waived', 'delivery_overdue')
 HOLD = 300                   # an open checkout keeps its unit for 5 minutes (대표님 06:2x: 15 min lost deals)
@@ -392,8 +395,19 @@ def _cost(v):
         return 0.0
 
 
+def profit(cost):
+    return max(PROFIT_MIN, math.ceil(max(cost, 0) * PROFIT_RATE))
+
+
+def even_price(cost):
+    """Break-even: cost + gas + fee, no profit (where a price is 'under cost')."""
+    return math.ceil((cost + GAS + FEE) / 0.99)
+
+
 def floor_price(cost, endgame):
-    return math.ceil(((0 if endgame else cost) + GAS + FEE) / 0.99)
+    if endgame:
+        return math.ceil((GAS + FEE) / 0.99)
+    return math.ceil((cost + GAS + FEE + profit(cost)) / 0.99)
 
 
 def unit_floor(x, endgame, now, base=None, cash=None):
@@ -639,7 +653,7 @@ def create(args, kit):
     if not same:                                     # logged first: a failed create never sets the shown price (r2 M-6)
         _log(kit, {'event': 'issued', 'ts': int(now), 'order': order, 'unit': unit_id, 'sku': u.get('sku'), 'price': price,
               'grade': grade, 'warranty_hours': warranty, 'digest_hex': hx, 'holder': holder})
-    if cash is not None and not cl and price < floor_price(_cost(u.get('cost')), False):   # under cost only (M4)
+    if cash is not None and not cl and price < even_price(_cost(u.get('cost'))):   # under cost only (M4)
         evidence['cashout'] = {'floor': cash, 'note': '재고 정리 가격입니다(원가보다 낮음, 정상 발급)' if isinstance(u.get('sku'), str)
                                and u.get('sku') in MARKDOWN else '기한 안에 팔리도록 시세에 맞춘 가격입니다(원가보다 낮을 수 있음)'}
     if cl:

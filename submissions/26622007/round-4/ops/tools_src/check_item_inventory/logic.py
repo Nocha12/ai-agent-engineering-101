@@ -27,6 +27,9 @@ import time
 import httpx
 
 GAS, FEE = 205, 210            # per-lot gas and per-sale fee: the floor write_shop_card and private_checkout use
+# 11/30 19:18 (대표님 #14522 "좀 남기자"): a normal sale keeps a profit on top of cost + gas + fee:
+# max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
+PROFIT_MIN, PROFIT_RATE = 300, 0.08
 LIMIT = 4800                   # characters of the answer
 ITEMS = 20                     # units listed for one item
 CLEAR_LIST = 12               # clearance lines in the whole-shop answer
@@ -283,7 +286,8 @@ def num(v):
 
 
 def floor(cost):
-    return math.ceil((num(cost) + GAS + FEE) / 0.99)
+    c = num(cost)
+    return math.ceil((c + GAS + FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99)
 
 
 def hours_left(u, now):

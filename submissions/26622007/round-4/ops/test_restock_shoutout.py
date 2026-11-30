@@ -477,17 +477,17 @@ class Live(unittest.TestCase):
 
     def test_a_cashout_quote_is_shown_at_the_floor_the_checkout_takes(self):
         # review r6 C1: a cash-out quote C 600 (floor 500) and a fresh C unit (cost 1000, 600 h left): the notice said
-        # C 600, create refuses it (floor 1,430); the notice now says what create takes
+        # C 600, create refuses it (floor 1,733 since 11/30); the notice now says what create takes
         fresh = {'unit': 'c1', 'sku': 'G0c0c0c0c', 'name': '국산콩 두부 300g', 'kind': 'food', 'cost': 1000, 'grade': 'C',
                  'expires_at': T0 + 600 * 3600}
         self.call(op='want', customer='진주댁', sku='G0c0c0c0c', name='두부')
         self.m.inv = {'units': [fresh], 'restock': {'open': True, 'opens_at': T0}}
-        self.assertTrue(self.call(op='restocked', sku='G0c0c0c0c', price=1500)['ok'])
+        self.assertTrue(self.call(op='restocked', sku='G0c0c0c0c', price=1800)['ok'])   # floor 1,733 since 11/30
         Path('logs/quotes.json').write_text(json.dumps({'G0c0c0c0c|C': {'price': 600, 'ts': T0, 'by': 'cashout', 'floor': 500}}),
                                             encoding='utf-8')
         self.assertFalse(self.create('c1', 600).get('ok'))                   # the reproduction: 600 is refused
         n = self.call(op='notice', customer='진주댁')['notice']
-        self.assertIn('C 1,430크레딧', n)                                       # ceil((1000 + 205 + 210) / 0.99)
+        self.assertIn('C 1,733크레딧', n)                                       # ceil((1000 + 205 + 210 + 300) / 0.99)
         self.assertNotIn('C 600', n)
         self.assert_notice_prices_sign('G0c0c0c0c', n)
 
@@ -609,7 +609,7 @@ class Live(unittest.TestCase):
         self.m.inv = {'units': [MILK], 'restock': {'open': True, 'opens_at': T0}}
         r = self.call(op='restocked', sku='MILK', price=20000)
         self.assertFalse(r['ok'])
-        self.assertEqual(r['floor'], 20622)                                   # (20000+205+210)/0.99 = 20621.2, rounded up
+        self.assertEqual(r['floor'], 22238)                                   # (20000+205+210+max(300, 1600))/0.99 = 22237.4, rounded up
 
     def test_dislikes_slow_then_pause(self):
         self.m.inv = {'units': [MILK], 'restock': {'open': True, 'opens_at': T0}}

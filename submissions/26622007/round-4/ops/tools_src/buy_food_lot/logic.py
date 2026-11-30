@@ -39,6 +39,7 @@ MAX_QTY = 4                                   # 대표님 11/25 02:25: 한 창 3
 PAY_LIMIT = 5000000                           # 11/27: = permission.pay_limit, the 5,000,000 starting balance; the 500,000
                                               # cap was ours, not a class hard limit (kit default 200,000, set by permission)
 GAS = 1000                                    # credits for gas: the balance must cover the lot and its gas
+PROFIT_MIN, PROFIT_RATE = 300, 0.08           # 11/30 (대표님 #14522): buy only what sells at cost + max(300, 8%) over break-even
 SELL_HOURS = 24                               # the goal sizes qty to about a day of our sales
 NEAR_EXPIRY_QTY = 4                           # a lot that expires inside SELL_HOURS: at most this many
 QUOTE_429_WAIT = 8                            # 11/30 (check 00:10 #1): a quote refused with 429 and a 'wait' up to this many seconds
@@ -216,7 +217,8 @@ def break_even(sku, qty, quote, list_price, now):
     pc = run_path('ops/price_ceiling.py')
     item = pc['DATA']['items'].get(sku)
     if not item:
-        return list_price * 0.6 * 0.99 * qty - 210 * qty - 206 - dues, 'list x0.6 (no price_ceiling data)'
+        even = (list_price * 0.6 * 0.99 * qty - 210 * qty - 206 - dues) / qty
+        return with_profit(even) * qty, 'list x0.6 (no price_ceiling data)'
     shelf = item[3]
     left = [(u['expires_at'] - now) / 3600 for u in quote.get('units') or []
             if isinstance(u, dict) and isinstance(u.get('expires_at'), (int, float))]
@@ -230,7 +232,13 @@ def break_even(sku, qty, quote, list_price, now):
                          hold_hours=max(HOLD_HOURS, min(SELL_HOURS, remaining * 0.75)), remaining_hours=remaining))
     if r['max_buy_cost'] is None:
         return -1, 'price_ceiling: no profitable price'
-    return r['max_buy_cost'] * qty, 'price_ceiling'
+    return with_profit(r['max_buy_cost']) * qty, 'price_ceiling + profit'
+
+
+def with_profit(even):
+    """Most one unit may cost so the break-even unit cost `even` leaves max(PROFIT_MIN, PROFIT_RATE x cost) over:
+    c + max(PROFIT_MIN, c x PROFIT_RATE) <= even. Under 0 when no cost leaves that profit (the lot is refused)."""
+    return min(even - PROFIT_MIN, even / (1 + PROFIT_RATE))
 
 
 def confirm_supply(send, quote, tx_hash, deadline=None, tries=None, waits=None):

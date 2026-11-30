@@ -69,16 +69,16 @@ def test(run, kit):
                          dict(tea, unit='u13', cost=1300, grade='C')], 'restock': {'open': True, 'opens_at': t1}}
         run({'op': 'want', 'customer': '이씨', 'sku': 'COFFEE', '_inventory': empty, '_now': t1 - 100}, kit)
         low = run({'op': 'restocked', 'sku': 'COFFEE', 'prices': {'C': 3999, 'A': 9000}, '_inventory': cup, '_now': t1}, kit)
-        assert not low['ok'] and low['floors'] == {'A': 7238, 'C': 4000}, low       # C under its own floor
+        assert not low['ok'] and low['floors'] == {'A': 7783, 'C': 4304}, low       # C under its own floor (11/30: + max(300, 8%) profit)
         part = run({'op': 'restocked', 'sku': 'COFFEE', 'price': 5500, 'prices': {'C': 5500}, '_inventory': cup, '_now': t1}, kit)
-        assert not part['ok'] and part['floor'] == 7238, part                       # A has no price: '개당 5,500' would sell A under
+        assert not part['ok'] and part['floor'] == 7783, part                       # A has no price: '개당 5,500' would sell A under
         assert not run({'op': 'restocked', 'sku': 'COFFEE', 'prices': {'C': 5500, 'A': 9000, 'B': 1}, '_inventory': cup,
                         '_now': t1}, kit)['ok']                                    # a grade not in stock: the highest floor, as before
         r = run({'op': 'restocked', 'sku': 'COFFEE', 'prices': {'C': 5500, 'A': 9000}, '_inventory': cup, '_now': t1 + 1}, kit)
         assert r['ok'] and [p['customer'] for p in r['picked']] == ['이씨'], r
         t = run({'op': 'restocked', 'sku': 'TEA', 'prices': {'A': 3481, 'C': 2000}, '_inventory': cup, '_now': t1 + 2}, kit)
-        assert not t['ok'] and t['floors'] == {'A': 3482, 'C': 1733}, t           # the dearest unit of a grade sets its floor
-        assert run({'op': 'restocked', 'sku': 'TEA', 'price': 1733, 'prices': {'A': 3482, 'C': 1733}, '_inventory': cup,
+        assert not t['ok'] and t['floors'] == {'A': 3785, 'C': 2036}, t           # the dearest unit of a grade sets its floor
+        assert run({'op': 'restocked', 'sku': 'TEA', 'price': 2036, 'prices': {'A': 3785, 'C': 2036}, '_inventory': cup,
                     '_now': t1 + 3}, kit)['ok']
         # one shown price per grade (operator 11/26 12:40): a later restock keeps the price customers were already told
         again = run({'op': 'restocked', 'sku': 'COFFEE', 'prices': {'C': 6000, 'A': 9500}, '_inventory': cup, '_now': t1 + 4}, kit)
@@ -89,13 +89,13 @@ def test(run, kit):
         hq = run({'op': 'restocked', 'sku': 'COFFEE', 'prices': {'C': 6000}, '_inventory': half, '_now': t1 + 7}, kit)
         assert hq['ok'] and hq['prices'] == {'A': 9000, 'C': 5500}, hq             # r2 I-1: C given, A shown: no refusal
         a = run({'op': 'announce', '_inventory': cup, '_forum': [], '_now': t1 + 10}, kit)
-        assert a['ok'] and 'A 9,000·C 5,500크레딧' in a['text'] and 'A 3,482·C 1,733크레딧' in a['text'], a
+        assert a['ok'] and 'A 9,000·C 5,500크레딧' in a['text'] and 'A 3,785·C 2,036크레딧' in a['text'], a
         n = run({'op': 'notice', 'customer': '이씨', '_inventory': cup, '_now': t1 + 20}, kit)['notice']
         assert 'A 9,000·C 5,500크레딧' in n, n
         dear = dict(cup, units=cup['units'] + [dict(coffee, unit='u14', cost=8000, grade='C')])   # a dearer C unit came in
         up = run({'op': 'restocked', 'sku': 'COFFEE', '_inventory': dear, '_now': t1 + 30}, kit)
-        assert up['ok'] and up['prices'] == {'A': 9000, 'C': 8500}, up            # stored C raised to today's floor (r1 I5)
-        # cash-out (11/27): a cash-out C quote under the C floor (12,778) does not block a B restock (review I3)
+        assert up['ok'] and up['prices'] == {'A': 9147, 'C': 9147}, up            # stored C raised to today's floor (r1 I5), A kept at or over C
+        # cash-out (11/27): a cash-out C quote under the C floor (13,767; break-even 12,778) does not block a B restock (review I3)
         t2 = t1 + 40
         gm = {'unit': 'u20', 'sku': 'GM', 'name': '서울우유 멸균우유 190ml 24팩', 'kind': 'food', 'cost': 12235, 'grade': 'C',
               'expires_at': t2 + 29 * 3600}
@@ -106,8 +106,8 @@ def test(run, kit):
         q['GM|C'] = {'price': 11787, 'ts': t2, 'by': 'cashout', 'floor': 11787}
         with open('logs/quotes.test.json', 'w', encoding='utf-8') as f:
             json.dump(q, f)
-        c = run({'op': 'restocked', 'sku': 'GM', 'prices': {'B': 13000}, '_inventory': gmi, '_now': t2 + 1}, kit)
-        assert c['ok'] and c['prices'] == {'B': 13000, 'C': 12778}, c     # new stock: the C floor, not the 29 h price (r2 I-N2)
+        c = run({'op': 'restocked', 'sku': 'GM', 'prices': {'B': 14000}, '_inventory': gmi, '_now': t2 + 1}, kit)
+        assert c['ok'] and c['prices'] == {'B': 14000, 'C': 13767}, c     # new stock: the C floor, not the 29 h price (r2 I-N2)
         # 11/29 retention: 261 promised a restock notice, 33 told. (b) a want in our shown name or the customer's words
         # meets the SKU (김순숙-ff9f 11/28 11:45 want '둥굴레차60g', 46 s later G0746760c came back and she was not
         # picked); (d) the want stays until the notice is really said (윤승자-93e7: picked 17:46, back 21:09, no notice

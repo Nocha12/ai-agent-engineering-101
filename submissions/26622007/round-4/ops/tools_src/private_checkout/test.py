@@ -27,7 +27,7 @@ def test(run, kit):
         assert '지갑' in run(dict(a, _registered='0x' + '9' * 40), kit)['error']
         assert '등급' in run(dict(a, claim='A'), kit)['error']
         assert '등급' in run(dict(a, _inventory=dict(inv, units=[dict(unit, cert={'grade': 'A'})])), kit)['error']
-        assert run(dict(a, price=60000), kit)['floor'] == 60656                 # ceil((59634 + 205 + 210) / 0.99)
+        assert run(dict(a, price=60000), kit)['floor'] == 65475                 # ceil((59634 + 205 + 210 + max(300, 8% = 4771)) / 0.99) (11/30 #14522)
         assert not run(dict(a, warranty_hours=73), kit)['ok']
         r = run(a, kit)
         assert r['ok'] and r['payload']['private'] is True and r['payload']['claim'] == 'B', r
@@ -86,8 +86,8 @@ def test(run, kit):
         assert x.get('code') == 'unit_held' and '다른 손님' not in x['error'], x  # u-t2 is held by o-t3 now
         alts = x['alternatives']
         assert [y['unit'] for y in alts] == ['u-t3', 'u-t4'], alts              # cheapest floor first, same SKU only
-        assert alts[0] == {'unit': 'u-t3', 'grade': 'C', 'floor': 30723, 'hours_left': None}, alts
-        assert alts[1]['grade'] == 'B' and alts[1]['floor'] == 81228, alts
+        assert alts[0] == {'unit': 'u-t3', 'grade': 'C', 'floor': 33147, 'hours_left': None}, alts
+        assert alts[1]['grade'] == 'B' and alts[1]['floor'] == 87692, alts
         assert x['cheapest'] == alts[0], x
         # 11/27 21:40 (1cf95a03, 8c3ecf3f): the 6 cheapest were all C or 떨이 while a 66 h B was free, so held_result had no
         # longest. A good unit (not C, not 떨이, 12 h or more or undated) past the 6th takes the 6th place; else as before.
@@ -209,7 +209,7 @@ def test(run, kit):
             wn = run(dict(k, unit='u-k2', order='o-k4', inquiry_task='t-k4', task='t-k4'), kit)
             assert wn.get('code') == 'no_quote', wn                              # water: never on clearance
             fr = run(dict(k, unit='u-k3', order='o-k5', inquiry_task='t-k5', task='t-k5', price=3000), kit)
-            assert not fr['ok'] and fr['floor'] == 5470, fr                      # 40 h of 48 left: the usual floor
+            assert not fr['ok'] and fr['floor'] == 5874, fr                      # 40 h of 48 left: the usual floor
             # cash-out (11/27): a quote stored by 'cashout' carries its own floor under cost; nothing else does
             um = dict(uk, unit='u-m1', sku='GM', name='우유 24팩', category='식품>계란/유제품>우유/두유', cost=12235,
                       grade='C', expires_at=T + 29 * 3600, cert={'unit': 'u-m1', 'grade': None})
@@ -219,16 +219,16 @@ def test(run, kit):
             json.dump(qd, open(FILES[3], 'w'))
             m = dict(k, _inventory=im, unit='u-m1', claim='C')
             m1 = run(dict(m, order='o-m1', inquiry_task='t-m1', task='t-m1'), kit)
-            assert m1['ok'] and m1['payload']['price'] == 11790, m1             # under the goal (3) floor 12,778
+            assert m1['ok'] and m1['payload']['price'] == 11790, m1             # under the goal (3) floor 13,767
             assert m1['cashout']['floor'] == 11790 and 'clearance' not in m1 and 'quote_note' not in m1, m1
             m2 = run(dict(m, order='o-m2', inquiry_task='t-m2', task='t-m2', price=11000), kit)
             assert not m2['ok'] and m2['floor'] == 11790, m2                    # not under the cash-out floor
             ul = dict(um, unit='u-m5', expires_at=T + 200 * 3600, cert={'unit': 'u-m5', 'grade': None})
             ml = dict(m, _inventory=dict(ki, units=[um, ul]), unit='u-m5')     # review I1: a 200 h unit of the same grade
             m5 = run(dict(ml, order='o-m5', inquiry_task='t-m5', task='t-m5'), kit)
-            assert not m5['ok'] and m5['code'] == 'cashout_unit' and m5['floor'] == 12778, m5
+            assert not m5['ok'] and m5['code'] == 'cashout_unit' and m5['floor'] == 13767, m5
             assert [x['unit'] for x in m5['cashout_units']] == ['u-m1'] and m5['cashout_units'][0]['floor'] == 11790, m5
-            m6 = run(dict(ml, order='o-m6', inquiry_task='t-m6', task='t-m6', price=12778), kit)
+            m6 = run(dict(ml, order='o-m6', inquiry_task='t-m6', task='t-m6', price=13767), kit)
             assert m6['ok'] and m6['payload']['unit'] == 'u-m5' and 'cashout' not in m6, m6   # at its own floor: issued
             u7 = dict(um, unit='u-m7', expires_at=T + 20 * 3600, cert={'unit': 'u-m7', 'grade': None})
             m7 = run(dict(m, _inventory=dict(ki, units=[u7]), unit='u-m7', order='o-m7', inquiry_task='t-m7', task='t-m7'), kit)
@@ -238,12 +238,12 @@ def test(run, kit):
             json.dump(qd, open(FILES[3], 'w'))
             m = dict(m, _inventory=dict(ki, units=[dict(um, unit='u-m3', cert={'unit': 'u-m3', 'grade': None})]), unit='u-m3')
             m3 = run(dict(m, order='o-m3', inquiry_task='t-m3', task='t-m3'), kit)
-            assert m3['ok'] and m3['payload']['price'] == 12778 and 'cashout' not in m3, m3   # floor only from cashout
+            assert m3['ok'] and m3['payload']['price'] == 13767 and 'cashout' not in m3, m3   # floor only from cashout
             qd['GM|C'] = {'price': 11790, 'ts': T - 25 * 3600, 'by': 'cashout', 'floor': 11790}
             json.dump(qd, open(FILES[3], 'w'))
             m = dict(m, _inventory=dict(ki, units=[dict(um, unit='u-m4', cert={'unit': 'u-m4', 'grade': None})]), unit='u-m4')
             m4 = run(dict(m, order='o-m4', inquiry_task='t-m4', task='t-m4', price=11790), kit)
-            assert not m4['ok'] and m4['floor'] == 12778, m4                    # a day old: the usual floor again
+            assert not m4['ok'] and m4['floor'] == 13767, m4                    # a day old: the usual floor again
             # markdown (재고 정리 11/30 18:5x): Gf94dc1cb, 22 days left, cost 30,802 -> shown 11,500, floor 9,500
             ud = dict(um, unit='u-dj1', sku='Gf94dc1cb', name='안동제비원 전통된장 3kg', category='식품>장류>된장',
                       cost=30802, grade='B', expires_at=T + 22 * 86400, cert={'unit': 'u-dj1', 'grade': None})

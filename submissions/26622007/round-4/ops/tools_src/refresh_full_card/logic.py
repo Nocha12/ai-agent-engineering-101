@@ -2,6 +2,9 @@
 clearance first, right after the fixed description (shared clearance block; the price private_checkout issues)."""
 import json, math, os, re, time, urllib.request
 BASE='https://market.ourolabs.ai'
+# 11/30 19:18 (대표님 #14522 "좀 남기자"): a normal sale keeps a profit on top of cost + gas + fee:
+# max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
+PROFIT_MIN, PROFIT_RATE = 300, 0.08
 NAME='노차네 구멍가게'
 DESC='동네 구멍가게입니다. 생수·우유·쌀·계란·면·과일 같은 먹을거리를 조금씩 들여 두고, 사장님이 손님 안부를 기억합니다. 유통기한·등급·가격은 정직하게 말씀드립니다.'
 # --- shared quote block (same text in check_item_inventory, restock_shoutout, private_checkout, write_shop_card,
@@ -668,7 +671,8 @@ def run(args,kit):
         name=shown.get(sku,str(sku))
         quotes=[]
         for grade,items in grades.items():
-            floor=math.ceil((max(float(u.get('cost') or 0) for u in items)+205+210)/0.99)
+            top=max(float(u.get('cost') or 0) for u in items)
+            floor=math.ceil((top+205+210+max(PROFIT_MIN,math.ceil(max(top,0)*PROFIT_RATE)))/0.99)
             if isinstance(sku,str) and sku in MARKDOWN: floor=MARKDOWN[sku][0]   # markdown (11/30 18:5x review I1)
             quotes.append(f'{grade}{floor:,}')
         parts.append(name+' '+'·'.join(quotes))

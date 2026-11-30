@@ -44,6 +44,9 @@ NOTICE_TTL = 3 * 86400       # an undelivered notice older than this is dropped
 NAMES_PER_SKU = 5            # names in one forum line
 NAME_REGULARS = True         # name regulars on the forum too (operator's choice; off keeps sealed sales private)
 GAS, FEE = 205, 210          # per-lot gas and per-sale fee, credits (agent.json (3))
+# 11/30 19:18 (대표님 #14522 "좀 남기자"): a normal sale keeps a profit on top of cost + gas + fee:
+# max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
+PROFIT_MIN, PROFIT_RATE = 300, 0.08
 POST_GAP_DISLIKED = 6 * 3600 # after a dislike on one of our posts, at most one post per 6 h
 DISLIKE_PAUSE = 3            # this many dislikes on our posts in the last hour: no post for 24 h
 PENDING_RECHECK = 600        # a post whose outcome is unknown blocks a new one this long, unless the forum shows it
@@ -983,12 +986,13 @@ def stock(inv, sku, now=None):
     units = [u for u in inv.get('units') or [] if isinstance(u, dict) and u.get('sku') == sku and _fresh(u, now)]
     if not units:
         return None
-    floors = {}                                         # grade -> its dearest unit's cost + gas + fee (write_shop_card's floor)
+    floors, even = {}, {}                               # grade -> its dearest unit's cost + gas + fee + profit (write_shop_card's floor)
     for u in units:
-        g = str(u.get('grade') or '?')
-        floors[g] = max(floors.get(g, 0), math.ceil((_num(u.get('cost')) + GAS + FEE) / 0.99))
+        g, c = str(u.get('grade') or '?'), _num(u.get('cost'))
+        floors[g] = max(floors.get(g, 0), math.ceil((c + GAS + FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99))
+        even[g] = max(even.get(g, 0), math.ceil((c + GAS + FEE) / 0.99))   # break-even: forum_menu's cash-out trigger
     return {'count': len(units), 'name': units[0].get('name') or sku, 'grades': sorted(floors), 'floors': floors,
-            'floor': max(floors.values())}             # what one '개당' price for every grade has to clear
+            'even': even, 'floor': max(floors.values())}             # what one '개당' price for every grade has to clear
 
 
 def find_stock(inv, asked, now):

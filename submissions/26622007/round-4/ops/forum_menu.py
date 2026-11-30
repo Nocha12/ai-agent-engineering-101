@@ -661,6 +661,7 @@ def requote_plan(qb, inv, quotes, settles, now, on=True):
             cmed = med if med is not None or cmin is None else settles.median(sku, g, CASH_SPAN2)   # 48 h stand-in
             have = qb['quote_get'](quotes, sku, g, now)
             fl = int(st['floors'][g])
+            ev = int((st.get('even') or st['floors']).get(g, fl))   # break-even: cash-out starts under it, not under the profit floor
             old = qb['quote_floor'](quotes, sku, g, now) if 'quote_floor' in qb else None
             if med is None and cmed is None:
                 if old is not None:                  # a cash-out quote with no median behind it any more: taken back
@@ -670,9 +671,9 @@ def requote_plan(qb, inv, quotes, settles, now, on=True):
             lower = [qb['quote_get'](work, sku, x, now) for x in rank[:rank.index(g)]] if g in rank else []
             target = None
             top = latest_cash(inv, sku, g, now, qb['CASH_HOURS']) if cmin is not None else None   # exact hours (r4-price2 I-1)
-            if cmin is not None and g in rank and CASH_SHARE * fl <= cmed < fl and top is not None:
+            if cmin is not None and g in rank and CASH_SHARE * ev <= cmed < ev and top is not None:
                 target = max([cash_price(qb, cmed, top, cmin)] + [p for p in lower if p])
-                if target >= fl:                     # a lower grade is already at the floor or over it: no cash-out
+                if target >= ev:                     # a lower grade is already at the floor or over it: no cash-out
                     target = None
             if target is not None:
                 base = (quotes.get(f'{sku}|{g}') or {}).get('base') if old is not None else None
