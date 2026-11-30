@@ -118,6 +118,7 @@ def test(run, kit):
         _test_held(g, K, now)
         _test_plain_tofu(g, K, now)
         _test_ours(g, K, now)
+        _test_margin_picks(g, K, now)
     finally:
         g.update(saved)
         if saved['served'] is None:
@@ -1109,3 +1110,90 @@ def _test_ours(g, K, now):
                 _o.remove(x)
     finally:
         g.update(saved)
+
+
+def _test_margin_picks(g, K, now):
+    """margin-expand 1201 (대표님 12/1 03:22 "최대한 이윤이 많이 남는것들도 추가로 판매"): margin_picks lists foods the
+    market really sells (24 h paid median from best_sellers_data, real supply cost median from price_ceiling_data), net per
+    unit = median x 0.99 - cost - 415, the market median above our floor, enough sales in 6 h, a long shelf; qty = a small
+    share of the market's 6 h sales minus what we hold, and all picks together stay inside 15% of the balance."""
+    H = 3600
+    PCAT = [
+        {'sku': 'G-rice', 'kind': 'food', 'name': '새청무 쌀 5kg', 'category': '식품>쌀', 'list_price': 20900, 'shelf_hours': 720},
+        {'sku': 'G-milk', 'kind': 'food', 'name': '흰우유 200mL x 24개', 'category': '식품>우유', 'list_price': 16980, 'shelf_hours': 96},
+        {'sku': 'G-fish', 'kind': 'food', 'name': '손질 가자미 1.4kg', 'category': '식품>수산', 'list_price': 11500, 'shelf_hours': 24},
+        {'sku': 'G-thin', 'kind': 'food', 'name': '둥굴레차 50T', 'category': '식품>차', 'list_price': 4580, 'shelf_hours': 720},
+        {'sku': 'G-rare', 'kind': 'food', 'name': '볼락10미 900g', 'category': '식품>수산', 'list_price': 27900, 'shelf_hours': 720},
+        {'sku': 'G-nopc', 'kind': 'food', 'name': '된장 3종', 'category': '식품>장류', 'list_price': 21500, 'shelf_hours': 720},
+        {'sku': 'G-slow', 'kind': 'food', 'name': '드립백 7P', 'category': '식품>커피', 'list_price': 13900, 'shelf_hours': 720},
+        {'sku': 'G-flop', 'kind': 'food', 'name': '현미 2kg', 'category': '식품>잡곡', 'list_price': 8900, 'shelf_hours': 720},
+    ]
+    def sales(sku, n, amount, start_h=0.1, step_h=0.05):
+        return [[now - (start_h + i * step_h) * H, sku, amount, 0, i, 1] for i in range(n)]
+    SOLD = {'sales': sales('G-rice', 40, 13200) + sales('G-rice', 60, 13200, start_h=7)      # 40 in 6 h, 100 in 24 h
+                     + sales('G-milk', 3, 13300) + sales('G-milk', 10, 13200, start_h=8)
+                     + sales('G-fish', 10, 9180)                                            # 24 h shelf: left out
+                     + sales('G-thin', 40, 2720)                                            # sells, too thin a margin
+                     + sales('G-nopc', 8, 15000)                                            # no price_ceiling row: left out
+                     + sales('G-slow', 1, 9100) + sales('G-slow', 6, 9100, start_h=8)       # 1 in 6 h: left out
+                     + sales('G-flop', 5, 6000) + [[now - 30 * H, 'G-rice', 99999, 0, 1, 1],  # older than 24 h: not read
+                                                   [now - 600, 'G-milk', None, 0, 1, 1], 'bad', [now, 3]]}
+    PC = {'items': {'G-rice': ['새청무', 'food', 20900, 720, True, 16730, 10717, 1, 1],
+                    'G-milk': ['흰우유', 'food', 16980, 96, True, 11797, 9281, 1, 1],
+                    'G-fish': ['가자미', 'food', 11500, 24, False, 8031, 6293, 1, 1],
+                    'G-thin': ['둥굴레', 'food', 4580, 720, False, 2720, 2238, 1, 1],
+                    'G-rare': ['볼락', 'food', 27900, 720, False, None, 12000, 0, 1],
+                    'G-slow': ['드립백', 'food', 13900, 720, False, 8700, 6183, 1, 1],
+                    'G-flop': ['현미', 'food', 8900, 720, True, 7010, 4133, 1, 1]}}
+    mp = g['margin_picks']
+    held = {'G-rice': 1}
+    hist = {'G-flop': {'bought': 3, 'sold': 0, 'expired': 2}}      # bought 3, sold none: not offered again
+    got = mp(SOLD, PC, {x['sku']: x for x in PCAT}, held, 4000000, now, hist)
+    by = {x['sku']: x for x in got}
+    assert set(by) == {'G-rice', 'G-milk'}, got
+    r = by['G-rice']
+    assert r['median_24h'] == 13200 and r['cost'] == 10717 and r['paid_24h'] == 100 and r['paid_6h'] == 40, r
+    assert r['net'] == int(13200 * 0.99 - 10717 - 415) == 1936, r            # the figure of the analysis table
+    assert r['floor'] == -(-(10717 + 415 + 1072) * 100 // 99) and r['floor'] <= 13200, r
+    assert r['cover'] == 4 and r['held'] == 1 and r['qty'] == 3, r          # 15% of 40 = 6 -> at most 4; we hold 1
+    m = by['G-milk']
+    assert m['paid_6h'] == 3 and m['cover'] == 1 and m['qty'] == 1 and m['net'] == int(13200 * 0.99 - 9281 - 415), m
+    assert [x['sku'] for x in got] == ['G-rice', 'G-milk'], got             # by net x 6 h sales (profit per hour)
+    # we hold the cover already: listed with qty 0 (sell what we have, no stacking)
+    got = mp(SOLD, PC, {x['sku']: x for x in PCAT}, {'G-rice': 4, 'G-milk': 2}, 4000000, now, hist)
+    assert {x['sku']: x['qty'] for x in got} == {'G-rice': 0, 'G-milk': 0}, got
+    # budget: picks' units held + bought stay within 15% of the balance (here 15% of 100,000 = 15,000: one rice unit at 10,717)
+    got = mp(SOLD, PC, {x['sku']: x for x in PCAT}, {}, 100000, now, hist)
+    assert {x['sku']: x['qty'] for x in got} == {'G-rice': 1, 'G-milk': 0}, got
+    assert all('budget' in x for x in got if x['qty'] == 0), got
+    # odd inputs give no picks and no error
+    assert mp({}, {}, {}, {}, None, now, None) == [] and mp({'sales': 'x'}, {'items': []}, {}, {}, 'x', now, {}) == []
+    # run(): margin_picks is in the answer, read through margin_data(); a broken reader hides nothing else
+    saved = {k: g.get(k) for k in ('fetch', 'read_lost', 'market_sold', 'margin_data', 'ours')}
+    try:
+        g['fetch'] = lambda base, tk: (PCAT, {'surge': []}, {'balance': 4000000, 'units': [{'unit': 'x', 'sku': 'G-rice'}]})
+        g['read_lost'] = lambda path=None: []
+        g['market_sold'] = lambda path=None: {}
+        g['margin_data'] = lambda: (SOLD, PC)
+        g['ours'] = lambda now=None, **k: hist                 # our 7-day history reaches the picks (G-flop left out)
+        res = g['run']({}, K())
+        assert [x['sku'] for x in res['margin_picks']] == ['G-rice', 'G-milk'] and res['margin_picks'][0]['held'] == 1, res.get('margin_picks')
+        assert res['margin_picks_is'].startswith('시장 24h') and len(res['note']) <= 900, res.get('margin_picks_is')
+        g['margin_data'] = lambda: (_ for _ in ()).throw(ValueError('bad'))
+        res = g['run']({}, K())
+        assert res['margin_picks'] == [] and 'candidates' in res and 'margin_picks_is' not in res, res.keys()
+        # fit(): margin_picks goes (to 3, then away) before any asked item is cut
+        big = {'note': 'n', 'customer_asked_out_of_stock': [{'asked': ['쌀%d' % i], 'buy_options': [{'name': '가' * 235}]}
+                                                            for i in range(20)],
+               'margin_picks': [{'sku': 'G%d' % i, 'name': '나' * 200, 'net': 900, 'qty': i % 2, 'cost': 1} for i in range(8)],
+               'candidates': []}
+        f = g['fit'](big)
+        assert len(f['customer_asked_out_of_stock']) == 20 and f['more_picks'], (len(f['margin_picks']), f.get('more_asked'))
+        assert f['margin_picks'] == [{'sku': 'G1', 'name': '나' * 14, 'net': 900, 'qty': 1}], f['margin_picks']   # of the first 3, qty > 0, buy fields
+        assert len(g['json'].dumps(f, ensure_ascii=False)) <= 5900
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                g.pop(k, None)
+            else:
+                g[k] = v

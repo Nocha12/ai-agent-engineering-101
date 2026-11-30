@@ -33,6 +33,21 @@ COVER_H = 6                         # refill holds our sales of the next 6 h (24
                                     # 19:02-19:04 tofu sold 22 / held 11 got qty 4 twice in one window (8 bought); supply windows
                                     # open about every 20 min and C units expire in hours (7 C tofu at 0.7 h, floor < cost)
 REFILL_MAX = 8
+# margin_picks (margin-expand 1201, 대표님 12/1 03:22 "최대한 이윤이 많이 남는것들도 추가로 판매"): foods the market really sells
+# with a large profit per unit. The 볼락 (owner-0020) was bought on list x 0.6 with no market sale at all: here only a SKU
+# with both a real 24 h paid median (best_sellers_data, public ledger) and a real supply cost median (price_ceiling_data,
+# supply rows) is listed, so buy_food_lot's break-even uses that market median too, never the list x 0.6 fallback.
+PC = 'ops/price_ceiling_data.json'   # [name, kind, list, shelf_h, essential, median sell, median cost, sales, supplied]
+PICK_MAX = 8                         # picks listed
+PICK_PAID_24H = 5                    # paid sales of the SKU in the market in 24 h (with a price) ...
+PICK_PAID_6H = 2                     # ... and in the last 6 h: it sells now, not only once
+PICK_SHELF_H = 72                    # catalog shelf life: C sold 53% (check 03:10), short-dated food expires unsold
+PICK_NET = 500                       # credits per unit at the market median, after cost and fees
+PICK_SHARE = 0.15                    # our part of the market's 6 h paid sales (we had 9% of all sales 00:10-03:10)
+PICK_BUDGET = 0.15                   # all picks' units (held + to buy) at cost within this share of the balance
+FEE_UNIT = 205 + 210                 # gas + market fee per unit, as the sale floor (margin-2040)
+PICKS_IS = ('시장 24h 실거래 중앙값·실제 매입 원가로 건당 이익(net) 큰 식품. 손님 항목·refill 다음 qty만큼 산다'
+            '(1개 시험 대신, qty 0이면 가진 것 먼저). 첫 제시 median_24h, 하한 floor')
 OUT_OF_STOCK = ('재고없음', '재고 없음', '품절')
 STOP = {'국내산', '국산', '수입산', '손질', '두절', '특대', '대용량', '소용량', '소포장', '포장', '내외', '또는', '오늘',
         '등급', '상품', '일반', '신선', '구이용', '찌개용', '팩', '개입', '세트'}
@@ -811,6 +826,88 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
     return [x for x in listed if id(x) in keep]
 
 
+def sale_floor(cost):
+    """The profit floor of private_checkout (margin-2040): (cost + 205 + 210 + max(300, 10% of cost)) / 0.99, up."""
+    c = int(math.ceil(cost))
+    return -(-(c + FEE_UNIT + max(300, -(-c // 10))) * 100 // 99)
+
+
+def margin_data():
+    """(best_sellers_data, price_ceiling_data) as the operator's cron left them; a missing file reads as {}."""
+    out = []
+    for path in (SOLD, PC):
+        try:
+            out.append(json.load(open(path, encoding='utf-8')))
+        except Exception:
+            out.append({})
+    return tuple(out)
+
+
+def margin_picks(sold, pc, foods, held, balance, now, hist=None):
+    """[{sku, name, median_24h, cost, net, floor, paid_24h, paid_6h, shelf_h, cover, held, qty[, budget]}], best first.
+    net = 24 h paid median x 0.99 - supply cost median - 415 (the analysis table of margin-expand 1201). Listed only:
+    food of the catalog with a price_ceiling row (so buy_food_lot reads this market median, not list x 0.6), PICK_PAID_24H
+    priced sales in 24 h and PICK_PAID_6H in 6 h, shelf >= PICK_SHELF_H, net >= PICK_NET and the median at or above our
+    floor (else we could not sell at it), and not a SKU we bought 2+ of in 7 days and sold none. cover = our share of
+    the market's 6 h sales (1..4); qty = cover - held: what we hold is sold first, nothing stacks. Units held + bought
+    of all picks stay within PICK_BUDGET of the balance. Advice for goal (13): it blocks or refuses nothing."""
+    rows = sold.get('sales') if isinstance(sold, dict) else None
+    items = pc.get('items') if isinstance(pc, dict) else None
+    if not isinstance(rows, list) or not isinstance(items, dict) or not isinstance(foods, dict):
+        return []
+    held = held if isinstance(held, dict) else {}
+    hist = hist if isinstance(hist, dict) else {}
+    amts, n6 = {}, {}
+    for r in rows:
+        if not isinstance(r, list) or len(r) < 3:
+            continue
+        ts, sku, amount = r[0], r[1], r[2]
+        if type(ts) not in (int, float) or not math.isfinite(ts) or not isinstance(sku, str) or type(amount) is not int:
+            continue
+        if not now - 24 * 3600 <= ts <= now + 60 or amount <= 0:
+            continue
+        amts.setdefault(sku, []).append(amount)
+        if ts >= now - 6 * 3600:
+            n6[sku] = n6.get(sku, 0) + 1
+    out = []
+    for sku, a in amts.items():
+        cat, it = foods.get(sku), items.get(sku)
+        if not isinstance(cat, dict) or cat.get('kind') != 'food' or not isinstance(it, list) or len(it) < 7:
+            continue
+        cost, shelf = it[6], cat.get('shelf_hours')
+        if type(cost) not in (int, float) or not math.isfinite(cost) or cost <= 0 or it[5] is None:
+            continue
+        if type(shelf) not in (int, float) or shelf < PICK_SHELF_H:
+            continue
+        if len(a) < PICK_PAID_24H or n6.get(sku, 0) < PICK_PAID_6H:
+            continue
+        h = hist.get(sku)
+        if isinstance(h, dict) and (h.get('bought') or 0) >= 2 and not h.get('sold'):
+            continue                                    # the 볼락 pattern: bought again and again, sold none
+        a = sorted(a)
+        med = a[len(a) // 2] if len(a) % 2 else (a[len(a) // 2 - 1] + a[len(a) // 2]) // 2
+        cost = int(round(cost))
+        net = int(med * 0.99 - cost - FEE_UNIT)
+        fl = sale_floor(cost)
+        if net < PICK_NET or med < fl:
+            continue
+        cover = max(1, min(4, int(math.ceil(n6[sku] * PICK_SHARE))))
+        have = held.get(sku, 0) if type(held.get(sku, 0)) is int else 0
+        out.append({'sku': sku, 'name': str(cat.get('name') or '')[:28], 'median_24h': med, 'cost': cost, 'net': net,
+                    'floor': fl, 'paid_24h': len(a), 'paid_6h': n6[sku], 'shelf_h': shelf, 'cover': cover, 'held': have,
+                    'qty': max(0, cover - have)})
+    out.sort(key=lambda x: (-x['net'] * x['paid_6h'], -x['net'], x['sku']))     # profit the market makes per hour on it
+    out = out[:PICK_MAX]
+    room = (balance * PICK_BUDGET) if type(balance) in (int, float) and math.isfinite(balance) and balance > 0 else 0
+    room -= sum(x['held'] * x['cost'] for x in out)
+    for x in out:
+        fit_n = max(0, min(x['qty'], int(room // x['cost']))) if x['cost'] > 0 else 0
+        if fit_n < x['qty']:
+            x['qty'], x['budget'] = fit_n, True
+        room -= x['qty'] * x['cost']
+    return out
+
+
 def held_first(e):
     """The ask's first option is held (the rule of the rank and the cuts before check-0610 7-1): a later held option
     marked held changes the mark only, never where the ask goes or whether it is kept; nor does a hold marked only
@@ -934,6 +1031,12 @@ def run(args, kit):
                       'cover': cover(n), 'qty': max(0, min(4, cover(n) - held.get(k, 0))), **({'asked': True} if k in in_asked else {})}
                      for k, n in mine.items() if n > 0 and k in names),
                     key=lambda x: (-x['qty'], -x['sold_24h']))[:REFILL_MAX]
+    try:
+        bs, pcd = margin_data()
+        picks = margin_picks(bs, pcd, {x.get('sku'): x for x in foods}, held, inv.get('balance'), _clock(),
+                             hist if isinstance(hist, dict) else {})
+    except Exception:                                   # advice only: a bad file shows no picks and hides nothing
+        picks = []
     res = fit({'balance': inv.get('balance'), 'restock': inv.get('restock'), 'surge_skus': sorted(surge),
             'inventory_ok': isinstance(inv.get('units'), list),
             'note': ('customer_asked_out_of_stock: 최근 %dh 손님이 찾았는데 재고 0이었던 식품. 공급 창이 열리면 항목마다 '
@@ -947,7 +1050,7 @@ def run(args, kit):
                      'candidates는 카탈로그일 뿐 매입 근거가 아니다(우리 판매·손님 문의가 없는 품목은 1개만 시험). '
                      '한 창 3품목·품목당 4개는 최대치이지 채울 목표가 아니다: 근거 있는 품목이 없으면 그 창은 건너뛴다.') % (LOOKBACK_H, COVER_H),
             'customer_asked_out_of_stock': asked,
-            'refill': refill,
+            'refill': refill, 'margin_picks': picks, **({'margin_picks_is': PICKS_IS} if picks else {}),
             'candidates': out[:80], 'food_skus': n_food})
     try:
         with_history(res, hist)
@@ -999,6 +1102,16 @@ def fit(res, limit=FIT):
     while size() > limit and res.get('candidates'):
         res['candidates'] = res['candidates'][:len(res['candidates']) * 2 // 3]
         res['more_candidates'] = True
+    if size() > limit and isinstance(res.get('margin_picks'), list) and len(res['margin_picks']) > 3:
+        res['margin_picks'] = res['margin_picks'][:3]   # margin-expand 1201: picks give room before any asked item
+    if size() > limit and res.get('margin_picks'):       # then only the buy fields of picks still to buy: they stay, ~100
+        res['margin_picks'] = [{k: x[k] for k in ('sku', 'name', 'median_24h', 'net', 'qty') if k in x}   # characters each,
+                               for x in res['margin_picks'] if isinstance(x, dict) and x.get('qty')]   # before an ask
+        for x in res['margin_picks']:
+            x['name'] = str(x.get('name', ''))[:14]
+        res['more_picks'] = True
+        if not res['margin_picks']:
+            res.pop('margin_picks_is', None)
     if size() > limit and isinstance(res.get('refill'), list) and len(res['refill']) > 3:
         res['refill'] = res['refill'][:3]               # review I1: refill gives room before any asked item
     asked = res.get('customer_asked_out_of_stock')
