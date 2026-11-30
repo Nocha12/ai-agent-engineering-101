@@ -669,6 +669,7 @@ def run(args,kit):
         quotes=[]
         for grade,items in grades.items():
             floor=math.ceil((max(float(u.get('cost') or 0) for u in items)+205+210)/0.99)
+            if isinstance(sku,str) and sku in MARKDOWN: floor=MARKDOWN[sku][0]   # markdown (11/30 18:5x review I1)
             quotes.append(f'{grade}{floor:,}')
         parts.append(name+' '+'·'.join(quotes))
     now=float(args.get('_now') or time.time()) if kit.testing else time.time()

@@ -640,7 +640,8 @@ def create(args, kit):
         _log(kit, {'event': 'issued', 'ts': int(now), 'order': order, 'unit': unit_id, 'sku': u.get('sku'), 'price': price,
               'grade': grade, 'warranty_hours': warranty, 'digest_hex': hx, 'holder': holder})
     if cash is not None and not cl and price < floor_price(_cost(u.get('cost')), False):   # under cost only (M4)
-        evidence['cashout'] = {'floor': cash, 'note': '기한 안에 팔리도록 시세에 맞춘 가격입니다(원가보다 낮을 수 있음)'}
+        evidence['cashout'] = {'floor': cash, 'note': '재고 정리 가격입니다(원가보다 낮음, 정상 발급)' if isinstance(u.get('sku'), str)
+                               and u.get('sku') in MARKDOWN else '기한 안에 팔리도록 시세에 맞춘 가격입니다(원가보다 낮을 수 있음)'}
     if cl:
         evidence['clearance'] = dict(cl, note=f"떨이·기한 임박({cl['hours_left']}시간 남음): {price:,}크레딧. 기한이 지나면 버리게 되어 값을 낮췄습니다")
     if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear:

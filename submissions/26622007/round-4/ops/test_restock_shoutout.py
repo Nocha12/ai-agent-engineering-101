@@ -88,6 +88,15 @@ class Live(unittest.TestCase):
         os.remove('logs/quotes.json')                   # no shown price yet: a price under the floor is still refused
         self.assertFalse(self.call(op='restocked', sku='MILK', prices={'A': 26000, 'C': 1})['ok'])
 
+    def test_markdown_sku_restocked_at_its_price(self):
+        # markdown (11/30 18:5x review M1): Gf94dc1cb is announced at 11,500 and checked against 9,500, not 31,533
+        dj = dict(MILK, sku='Gf94dc1cb', name='안동제비원 전통된장 3kg', grade='B', cost=30802)
+        self.m.inv = {'units': [dj], 'restock': {'open': True, 'opens_at': T0}}
+        r = self.call(op='restocked', sku='Gf94dc1cb', prices={'B': 11500})
+        self.assertTrue(r['ok'] and r['prices'] == {'B': 11500}, r)
+        self.m.inv = {'units': [dict(MILK, sku='GX', grade='B', cost=30802)], 'restock': {'open': True, 'opens_at': T0}}
+        self.assertFalse(self.call(op='restocked', sku='GX', prices={'B': 11500})['ok'])   # another SKU: cost floor
+
     def test_announce_shows_todays_shown_price(self):
         self.call(op='want', customer='진주댁', sku='MILK')
         self.m.inv = {'units': [MILK, dict(MILK, unit='u9', grade='C')], 'restock': {'open': True, 'opens_at': T0}}

@@ -1169,7 +1169,7 @@ def answer(args, kit):
         if clear:
             out['clearance'], out['note_clearance'] = clear, CLEAR_NOTE
         out.update({'skus': skus,
-               'note': 'grades: 등급별 n(개수)·floor(최저가, 손님께 말하지 않음. 원가보다 낮으면 48시간 이하 unit만의 현금화 최저가)·price(손님께 부를 가격, 비어 있으면 {sku, quote}로 먼저 정함)·hours_left(가장 빨리 끝나는 소비기한까지 시간). unit ID는 args {sku}로 봅니다'})
+               'note': 'grades: 등급별 n(개수)·floor(최저가, 손님께 말하지 않음. 원가보다 낮으면 48시간 이하 unit의 현금화 최저가 또는 재고 정리 품목의 최저가)·price(손님께 부를 가격, 비어 있으면 {sku, quote}로 먼저 정함)·hours_left(가장 빨리 끝나는 소비기한까지 시간). unit ID는 args {sku}로 봅니다'})
         if len(json.dumps(out, ensure_ascii=False)) <= LIMIT:
             break
     while len(json.dumps(out, ensure_ascii=False)) > LIMIT and out['skus']:      # still too long: cut, and say so

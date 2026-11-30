@@ -1289,6 +1289,9 @@ def _op(op, args, kit, s, now, w=None):
         st = stock(inv, sku, now)
         if not st:
             return {'ok': False, 'error': '재고에 이 SKU가 없어 입고 안내를 하지 않습니다'}
+        if isinstance(sku, str) and sku in MARKDOWN:      # markdown (11/30 18:5x, review M1): its floor, under cost
+            mf = {g: min(f, MARKDOWN[sku][1]) for g, f in st['floors'].items()}
+            st = dict(st, floors=mf, floor=max(mf.values()))
         prices = grade_prices(args)
         given = dict(prices)
         # a restock is new, longer-dated stock: a cash-out grade (its price only for units with 48 h or less left) is

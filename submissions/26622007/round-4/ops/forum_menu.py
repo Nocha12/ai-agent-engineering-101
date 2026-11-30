@@ -654,7 +654,7 @@ def requote_plan(qb, inv, quotes, settles, now, on=True):
     rank = qb['QUOTE_RANK']
     for sku in sorted({u.get('sku') for u in inv.get('units') or [] if isinstance(u, dict) and u.get('sku')}):
         st = qb['stock'](inv, sku, now)
-        if not st or fixed(st['name'], sku):
+        if not st or fixed(st['name'], sku) or sku in qb.get('MARKDOWN', {}):   # markdown: a fixed price (review M3)
             continue
         for g in sorted(st['floors'], key=lambda g: qb['QUOTE_RANK'].index(g) if g in qb['QUOTE_RANK'] else -1):
             med = settles.median(sku, g)

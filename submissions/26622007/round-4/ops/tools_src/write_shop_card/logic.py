@@ -666,7 +666,7 @@ def stock_line(stock,inv,lim=1400,now=None,qpath=None):
             g=str(g).strip().upper()[:1]; same=[u for u in mine if str(u.get('grade') or '').upper()==g]
             if not same: return None,f'{sku}: {g}등급 재고가 없습니다'
             floor=math.ceil((max(float(u.get('cost') or 0) for u in same)+GAS+FEE)/0.99)
-            cash=[c for c in (unit_cash(q,u,now) for u in same) if c is not None] if q else []
+            cash=[c for c in (unit_cash(q,u,now) for u in same) if c is not None] if q or (now is not None and sku in MARKDOWN) else []   # review M2
             if cash: floor=min(floor,min(cash))   # a cash-out grade: the price of its units with 48 h or less left
             if isinstance(p,bool) or not isinstance(p,(int,float)) or not math.isfinite(p) or p<floor: return None,f'{sku} {g}등급: 가격이 하한 {floor:,}보다 낮습니다'
             bits.append(f'{g}{int(p):,}')

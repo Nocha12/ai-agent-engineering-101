@@ -26,6 +26,13 @@ def test(run,kit):
   assert out['clearance'] is None and '떨이' not in json.load(open('card.test.json',encoding='utf-8'))['description']
  finally:
   if os.path.exists('card.test.json'): os.remove('card.test.json')
+ # markdown (11/30 18:5x review I1): Gf94dc1cb on the card at 11,500, not at its cost floor 31,533
+ md={'units':[{'sku':'Gf94dc1cb','name':'안동제비원 전통된장 3kg','grade':'B','cost':30802,'expires_at':now+22*86400},{'sku':'B2','name':'쌀 5kg','grade':'C','cost':2000}]}
+ try:
+  out=run({'_inventory':md,'_now':now},kit)
+  assert 'B11,500' in out['stock'] and '31,533' not in out['stock'] and 'C2,440' in out['stock'], out
+ finally:
+  if os.path.exists('card.test.json'): os.remove('card.test.json')
  def alike(d):
   parts=[x.rsplit(' ',1)[0] for x in d.split('지금 재고')[-1].split(': ',1)[-1].split(' / ')]
   return len(parts)!=len(set(parts))
