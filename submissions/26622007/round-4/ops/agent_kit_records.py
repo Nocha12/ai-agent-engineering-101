@@ -301,6 +301,10 @@ def _had_checkout(logs, task, tail=1 << 22):
         return False
 
 
+HELD_OWN = ('잡고 있는 결제서({o})는 이 손님이 다른 대화에서 받은 미결제 결제서입니다(발급됨, 아직 결제 없음). 손님께 그 결제서로 '
+            '결제할 수 있다고 알리고, 새로 원하면 아래 시각 뒤에 다시 낼 수 있다고 안내합니다. ')
+
+
 def held_result(r, now=None, wanted=None):
     """private_checkout create answered code unit_held (or reissue_wait): pass only checked fields (no tool text) to
     the model so it can offer a free unit of the same item at that unit's floor or more. None for any other result."""
@@ -348,10 +352,15 @@ def held_result(r, now=None, wanted=None):
     good = [x for x in alts if x['grade'] != 'C' and not x['clearance']
             and (x['hours_left'] is None or x['hours_left'] >= LONG_MIN)]
     longest = max(good, key=lambda x: (x['hours_left'] is None, x['hours_left'] or 0, x['grade'] == 'A')) if good else None
+    own = r.get('own_other') is True            # review owner-1555 I1: the customer's own checkout, another conversation
+    own_order = r.get('own_order') if own and isinstance(r.get('own_order'), str) and PAY_ORDER.fullmatch(r['own_order']) \
+        else None
     return {'ok': False, 'code': 'unit_held', 'held_until': until if type(until) is int else None,
             'held_until_kst': held_kst(until), 'alternatives': alts, 'longest': longest,
+            'own_other': own, 'own_order': own_order,
             'held_unit': wanted if isinstance(wanted, str) and HELD_UNIT.fullmatch(wanted) else None,
-            'error': HELD_TEXT + (HELD_TIME.format(t=held_kst(until)) if held_kst(until) else '')
+            'error': (HELD_OWN.format(o=own_order or '?') if own else '')
+            + HELD_TEXT + (HELD_TIME.format(t=held_kst(until)) if held_kst(until) else '')
             + ((HELD_LONG if longest else HELD_NO_LONG) + HELD_LOOK if alts else '')
             + (HELD_CLEAR if any(x['clearance'] for x in alts) else '') + ('손님이 원하면 alternatives의 단위를 그 하한가(floor) 이상으로 다시 제안하고, 손님이 받아들이면 그 단위로 '
                                   '결제서를 냅니다.' if alts else '같은 품목의 다른 재고는 없습니다. held_until 뒤에 다시 확인합니다.')}
@@ -669,7 +678,9 @@ def install(ak, logs, checkout=False):
             "to a customer who already got one (they say it failed, 오류, or ask again), call private_checkout {op: status, "
             "reply_to} and decide from its payment_info: earlier_checkouts (order, unit, price, age_s, paid = money with "
             "that checkout came in, settle_pending, refund_owed, resendable, same_inquiry = false when this customer got "
-            "it in another conversation of theirs: it was issued, so never say none was) and the customer's open_market_orders (a "
+            "it in another conversation of theirs: it was issued, so never say none was; it cannot be resent here, and while "
+            "unpaid it keeps its unit for 5 min after issue (unit_held with own_other), so tell them they can pay that one "
+            "or get a new one after held_until, or offer a free unit) and the customer's open_market_orders (a "
             "payment usually follows its order within seconds; an order names no shop). When the checkout they mean is "
             "paid, tell them the payment is in and being confirmed and issue nothing more for that purchase (no other "
             "unit either); when an order of "

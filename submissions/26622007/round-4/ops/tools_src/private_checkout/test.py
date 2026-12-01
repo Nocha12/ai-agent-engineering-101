@@ -573,6 +573,19 @@ def test(run, kit):
         nbr = run(dict(pa, order='t-new', inquiry_task='t-pp-new', task='t-pp-new', resend=True), kit)
         assert nbr.get('code') == 'resend_unavailable', nbr                               # another task's: not resent
         assert [c['same_inquiry'] for c in nbr['payment_info']['checkouts']] == [False], nbr
+        # review owner-1555 I1: the unit is held by this customer's own unpaid checkout from the other task: said so
+        oh = run(dict(pa, order='t-new', inquiry_task='t-pp-new', task='t-pp-new', _inventory=dict(pinv, units=[up])), kit)
+        assert oh.get('code') == 'unit_held' and oh.get('own_other') is True and oh.get('own_order') == 't-pp', oh
+        oh2 = run(dict(pa, order='t-new', inquiry_task='t-pp-new', task='t-pp-new', buyer='남-1',
+                       _inventory=dict(pinv, units=[up])), kit)
+        assert oh2.get('code') == 'unit_held' and 'own_other' not in oh2, oh2                 # another name: as before
+        # an older issued row without buyer is found by its task only (as before)
+        lines_ = open(FILES[0]).read().splitlines(True)
+        nob = [l.replace(',"buyer":"김경열-9143"', '') if '"order":"t-pp"' in l and '"issued"' in l else l for l in lines_]
+        open(FILES[0], 'w').writelines(nob)
+        assert run({'op': 'status', 'inquiry_task': 't-pp-new', 'buyer': '김경열-9143', '_inventory': pinv},
+                   kit)['payment_info']['checkouts'] == []
+        open(FILES[0], 'w').writelines(lines_)
         assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # none of these issued anything
         g_ = run.__globals__
         clock0 = g_['time']

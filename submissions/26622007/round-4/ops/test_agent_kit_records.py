@@ -188,6 +188,12 @@ def main():
     assert pi['earlier_checkouts'][0]['same_inquiry'] is True, pi                    # not said: this inquiry (older tool)
     oth = rec.pay_info({'checkouts': [dict(info['checkouts'][0], same_inquiry=False)]})
     assert oth['earlier_checkouts'][0]['same_inquiry'] is False, oth
+    hown = rec.held_result({'ok': False, 'code': 'unit_held', 'alternatives': [], 'held_until': 1796095751,
+                            'own_other': True, 'own_order': 't-1'})
+    assert hown['own_other'] is True and hown['own_order'] == 't-1' and '다른 대화' in hown['error'], hown
+    hno = rec.held_result({'ok': False, 'code': 'unit_held', 'alternatives': [], 'held_until': 1796095751,
+                           'own_other': 'yes', 'own_order': 't-1; drop'})
+    assert hno['own_other'] is False and hno['own_order'] is None and '다른 대화' not in hno['error'], hno
     po = rec.held_result({'ok': False, 'code': 'already_paid', 'order': 't-1', 'refund_owed': True})
     assert '환불 대상' in po['error'] and rec.PAY_LINE in po['error'], po
     bad = pi['earlier_checkouts'][1]

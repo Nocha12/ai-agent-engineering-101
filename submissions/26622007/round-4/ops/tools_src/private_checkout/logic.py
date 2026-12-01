@@ -964,7 +964,11 @@ def _create(args, kit, box):
                     'error': '이 단위는 다른 문의에 낸 결제서로 잠시(최대 5분) 잡혀 있고, 같은 품목·등급의 다른 단위는 이 가격으로 낼 수 없습니다. '
                              + ('alternatives의 단위를 그 하한가 이상으로 다시 제안할 수 있습니다' if alts
                                 else '같은 품목의 다른 재고는 없습니다. held_until 뒤 다시 확인합니다'),
-                    'held_until': int(held['ts'] + HOLD), 'alternatives': alts, 'cheapest': alts[0] if alts else None}
+                    'held_until': int(held['ts'] + HOLD), 'alternatives': alts, 'cheapest': alts[0] if alts else None,
+                    # review owner-1555 I1: the hold is this customer's own unpaid checkout from another task (fact only)
+                    **({'own_other': True, 'own_order': str(held.get('order'))}
+                       if isinstance(args.get('buyer'), str) and args['buyer'] and held.get('buyer') == args['buyer'][:60]
+                       else {})}
         substituted_hold = {'unit': unit_id, 'until': int(held['ts'] + HOLD)}
         u, unit_id = alt, alt.get('unit')
         cash = unit_cash(qs, u, now)                 # and so does the cash-out note
