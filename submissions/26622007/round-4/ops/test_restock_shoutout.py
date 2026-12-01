@@ -284,7 +284,7 @@ class Live(unittest.TestCase):
         self.assertIn('결제서·정산 안내 뒤', b['note'])
         import re as _re
         goal = json.loads((Path(__file__).resolve().parent.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
-        self.assertIn('정산 없이 결제서만 내는 답에는 설문·연락 동의를 붙이지 않는다', goal)
+        self.assertIn('정산 없이 결제서만 내는 답에는 설문·연락 동의를 직접 붙이지 않는다', goal)
         self.assertIn('survey_ask는 그 결제서 안내보다 뒤, 답의 맨 끝에만 둔다', goal)
         # review I1: the exact args the goal gives carry the conversation's task (anonymous once a conversation)
         self.assertIn('op bought(customer, task(이 대화의 task 그대로), sku, name, order)', goal)
