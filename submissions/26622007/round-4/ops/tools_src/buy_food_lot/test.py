@@ -273,7 +273,7 @@ def test(run, kit):
             assert src.startswith('list') and abs(m - min(even - 300, even / 1.10) * 2) < 1e-6, (m, src)   # 11/30 margin-2040: + max(300, 10%)
             mc, _ = be('not-a-sku', 2, dict(q, units=[{'grade': 'C'}, {'grade': 'C'}]), 12000, g['_clock']())
             assert mc < m, (mc, m)                      # owner-2215: a C unit is expected to sell under the B price
-            sku = next(iter(run_path('ops/price_ceiling.py')['DATA']['items']))
+            sku = next(k for k, v in run_path('ops/price_ceiling.py')['DATA']['items'].items() if v[1] == 'food')   # 12/01: the first item can be goods (no expiry)
             assert be(sku, 2, q, 12000, g['_clock']())[0] == -1
             # owner-0910: no market median: list x 0.6 counts as one unit next to what our units of it brought.
             # 볼락 G65152ab6 11/30: one unit expired unsold (0), so the next lot is priced at (7,200 + 0) / 2.
