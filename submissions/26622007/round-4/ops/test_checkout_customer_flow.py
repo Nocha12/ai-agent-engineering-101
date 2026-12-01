@@ -180,6 +180,14 @@ class Tools(ak.Toolbox):
                                                                              'grades': {'B': {'n': 1, 'floor': 8000, 'price': 8534}}}]}}
         if name != 'private_checkout':
             return {'ok': True, 'result': {'ok': True}}
+        if RESEND['tok']:                                   # the tool answered with the inquiry's earlier checkout
+            tok, pl0 = RESEND['tok'], RESEND['payload']
+            return {'ok': True, 'result': {'ok': True, 'order': pl0['order'], 'checkout_jwt': tok, 'payload': pl0,
+                                           'quote': 8534, 'reused': True,
+                                           'checkout_hash': b64url(hashlib.sha256(tok.encode()).digest())}}
+        if RESEND['pending']:
+            return {'ok': True, 'result': {'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': 'o-x',
+                                           'error': 'RAW'}}
         pl = {'id': 'checkout', 'item': 'G1', 'price': 8534, 'claim': 'B', 'unit': args['unit'], 'order': args.get('order'),
               'task': args.get('inquiry_task'), 'iat': int(time.time()), 'n': len(ISSUED), 'cert': {'pad': 'x' * 450}}
         if args['unit'] == 'u-abcdefabcdef':
@@ -194,6 +202,7 @@ class Tools(ak.Toolbox):
 
 
 FORCE = {'mismatch': False}
+RESEND = {'tok': None, 'payload': None, 'pending': False}
 _tokens = cd.tokens
 
 
@@ -433,6 +442,50 @@ class CustomerFlow(unittest.TestCase):
             self.assertEqual(d['checkout_jwt'], tok)
         self.assertEqual(paid, 'paid')
         self.assertEqual(cu.paid[-1], t2)
+
+    def test_error_reissue_gets_the_same_checkout_and_the_pay_line(self):
+        """W-20261201-1250 (62e52c37 12:19): after a checkout the customer says 오류 and asks again; the tool hands back
+        the same checkout (reused): it is attached to this reply too, and the reply says not to pay again."""
+        async def go():
+            async with self.client() as c:
+                cu = Customer(c)
+                first = await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
+                t1 = ISSUED[-1]
+                body = t1.split('.')[1]
+                RESEND.update(tok=t1, payload=json.loads(base64.urlsafe_b64decode(body + '=' * (-len(body) % 4))))
+                try:
+                    again = await cu.talk('nocha12', 'Maroo에서 오류가 나고 못 샀어요. 결제서 다시 주세요')
+                finally:
+                    RESEND.update(tok=None, payload=None)
+                return first, again, t1
+        first, again, t1 = run(go())
+        self.assertTrue(again.get('data'), again)
+        self.assertEqual(again['data'][0].get('checkout_jwt'), t1, again)
+        self.assertEqual(again['agent_says'].count(rec.PAY_LINE), 1, again['agent_says'][-300:])
+        self.assertNotIn(rec.PAY_LINE, first['agent_says'])
+
+    def test_error_with_payment_pending_issues_nothing_and_says_the_pay_line(self):
+        async def go():
+            async with self.client() as c:
+                cu = Customer(c)
+                await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
+                n = len(ISSUED)
+                RESEND['pending'] = True
+                try:
+                    again = await cu.talk('nocha12', '결제 오류가 났어요. 결제서 다시 주세요')
+                finally:
+                    RESEND['pending'] = False
+                return again, n
+        again, n = run(go())
+        self.assertEqual(len(ISSUED), n)
+        self.assertFalse(any('checkout_jwt' in x for x in again.get('data') or []), again)
+        self.assertEqual(again['agent_says'].count(rec.PAY_LINE), 1, again['agent_says'][-300:])
+
+    def test_error_word_without_any_checkout_has_no_pay_line(self):
+        async def go():
+            async with self.client() as c:
+                return await Customer(c).talk('nocha12', '사이트 오류인가요? 뭐 파세요?', new_conversation=True)
+        self.assertNotIn(rec.PAY_LINE, run(go())['agent_says'])
 
     def test_plain_reply_has_no_hint(self):
         async def go():

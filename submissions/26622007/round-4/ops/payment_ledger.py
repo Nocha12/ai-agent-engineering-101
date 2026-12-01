@@ -759,6 +759,21 @@ def reconcile(d, market, name, chain, address, tolerance, now=None, scan_blocks=
     return rec
 
 
+def sold_already(d, e):
+    """W-20261201-1250: the sale line (logs/sales.jsonl) of the unit or the checkout a paid_unsettled payment was for,
+    paid by another tx: then this payment is a second one (6465 and 8165: the same checkout paid twice; 2159: the -2
+    checkout of the same unit sold). None when there is none."""
+    co, unit, tx = e.get("checkout_order"), e.get("unit"), str(e.get("tx_hash") or "").lower()
+    dg = next((str(r["digest_hex"]).lower() for _, r in jsonl(d / "logs" / "checkouts.jsonl")
+               if co and r.get("event") == "issued" and str(r.get("order")) == str(co) and r.get("digest_hex")), None)
+    for _, r in jsonl(d / "logs" / "sales.jsonl"):
+        if str(r.get("tx_hash") or "").lower() == tx:
+            continue
+        if (unit and r.get("unit") == unit) or (dg and str(r.get("checkout_digest_hex") or "").lower() == dg):
+            return r
+    return None
+
+
 def alerts(d, lines, new, rec, now=None, pending=()):
     """What the operator should hear about: [{kind, id, text}]. id is stable, so a watcher tells each one once."""
     now, out = now or time.time(), []
@@ -816,10 +831,24 @@ def alerts(d, lines, new, rec, now=None, pending=()):
                                 f"sealed sale {e['held_order']} at our shop still has no sale record: this may be that "
                                 "sale's payment: do not refund until that sale is recorded or ruled out (an operator decides)"})
         elif e.get("kind") == "paid_unsettled":
-            out.append({"kind": "paid_unsettled", "id": f"owed-{e['tx_hash']}",
-                        "text": f"{e.get('counterparty')} paid {e['amount']:g} on chain ({e['tx_hash']}) for our checkout "
-                                f"{e.get('checkout_order')} ({e.get('item')}), order {e.get('order')}, and the market never "
-                                "settled it: no sale, the unit is still ours; settle it or refund it (an operator decides)"})
+            try:
+                sold = sold_already(d, e)
+            except Exception:
+                sold = None
+            if sold is not None:
+                out.append({"kind": "paid_unsettled", "id": f"owed-{e['tx_hash']}", "class": "duplicate_payment",
+                            "text": f"DUPLICATE PAYMENT, refund due: {e.get('counterparty')} paid {e['amount']:g} on chain "
+                                    f"({e['tx_hash']}) for our checkout {e.get('checkout_order')} ({e.get('item')}), order "
+                                    f"{e.get('order')}, which never settled; unit {e.get('unit')} was already sold (order "
+                                    f"{sold.get('order')}, checkout {sold.get('checkout_order')}, payment {sold.get('tx_hash')}): "
+                                    "the market cannot settle this one, so it is owed back once to the payer (an operator "
+                                    "sends it; check logs/refunds.jsonl first)"})
+            else:
+                out.append({"kind": "paid_unsettled", "id": f"owed-{e['tx_hash']}",
+                            "text": f"{e.get('counterparty')} paid {e['amount']:g} on chain ({e['tx_hash']}) for our checkout "
+                                    f"{e.get('checkout_order')} ({e.get('item')}), order {e.get('order')}, and the market never "
+                                    f"settled it: no sale of unit {e.get('unit')} is recorded yet; settle it or refund it "
+                                    "(an operator decides)"})
         elif (e.get("note") or "").startswith("reclassifies owed-"):
             out.append({"kind": "owed_settled_later", "id": f"settled-later-{e['id']}",
                         "text": f"{e['id']} settled later with the payment {e.get('tx_hash')} that was written as owed: "

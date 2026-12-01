@@ -174,6 +174,15 @@ def main():
     missed_messages()
     assert rec.held_result({'ok': False, 'code': 'no_quote', 'error': 'RAW TOOL OUTPUT'})['code'] == 'no_quote'
     assert 'RAW' not in str(rec.held_result({'ok': False, 'code': 'no_quote', 'error': 'RAW TOOL OUTPUT'}))
+    pp = rec.held_result({'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': 'o-1', 'error': 'RAW'})
+    assert pp['code'] == 'payment_pending' and 'RAW' not in str(pp) and rec.PAY_LINE in pp['error'], pp
+    assert pp['order'] == 'o-1' and pp['reason'] == 'paid', pp
+    pu = rec.held_result({'ok': False, 'code': 'payment_check_unavailable', 'order': 'o-1', 'error': 'RAW'})
+    assert pu['code'] == 'payment_check_unavailable' and 'RAW' not in str(pu) and rec.PAY_LINE in pu['error'], pu
+    assert rec.held_result({'ok': False, 'code': 'payment_pending', 'order': 'o-1; drop', 'reason': 'x'})['order'] is None
+    assert rec.pay_error_line('Maroo에서 오류가 나고 아무것도 사지 못했소', '결제서 다시 보냅니다.') == '\n' + rec.PAY_LINE
+    assert rec.pay_error_line('결제 에러가 났어요', '확인 중입니다. ' + rec.PAY_LINE) == ''   # once
+    assert rec.pay_error_line('두부 있나요', '네') == ''
     held_longest()
     held_chain()
     print('records tests ok')

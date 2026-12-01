@@ -681,6 +681,44 @@ class InflowGap(unittest.TestCase):
         self.assertEqual(again["new_lines"], 0)
         self.assertEqual([a for a in again["alerts"] if a["kind"] == "paid_unsettled"], [])
 
+    def test_payment_for_a_unit_already_sold_is_a_duplicate_refund_due(self):
+        # W-20261201-1250: 6465/8165 (the same checkout paid twice) and 2159 (the -2 checkout of the same unit sold):
+        # the alert said "no sale, the unit is still ours" all three times; the unit had been sold
+        pay = ("0x" + "f2" * 32, "0xkim", 13126 * W, "6c" * 32, True, 1795509501, 1500)
+        C = self._inflow_setup([pay])
+        with open(self.d / "logs" / "sales.jsonl", "a") as f:
+            f.write(json.dumps({"ts": 1795509510, "order": "o-other", "checkout_order": "7c30-2", "unit": "u-k",
+                                "tx_hash": "0x" + "e1" * 32, "checkout_digest_hex": "7d" * 32}) + "\n")
+        _, bal = pl.sync(self.d, "m", "nocha12", FakeChain(0), SHOP)
+        rec = pl.reconcile(self.d, "m", "nocha12", C(bal + 13126 * W), SHOP, 1.0, now=1795512000)
+        a = [x for x in rec["alerts"] if x["kind"] == "paid_unsettled"][0]
+        self.assertTrue(a["text"].startswith("DUPLICATE PAYMENT, refund due"), a)
+        self.assertEqual(a.get("class"), "duplicate_payment")
+        self.assertIn("o-other", a["text"])
+        self.assertNotIn("the unit is still ours", a["text"])
+
+    def test_payment_for_the_same_checkout_settled_by_another_tx_is_a_duplicate(self):
+        pay = ("0x" + "f2" * 32, "0xkim", 13126 * W, "6c" * 32, True, 1795509501, 1500)
+        C = self._inflow_setup([pay])
+        with open(self.d / "logs" / "sales.jsonl", "a") as f:     # no unit on the line: the digest says it
+            f.write(json.dumps({"ts": 1795509510, "order": "o-first", "tx_hash": "0x" + "e2" * 32,
+                                "checkout_digest_hex": "6c" * 32}) + "\n")
+        _, bal = pl.sync(self.d, "m", "nocha12", FakeChain(0), SHOP)
+        rec = pl.reconcile(self.d, "m", "nocha12", C(bal + 13126 * W), SHOP, 1.0, now=1795512000)
+        a = [x for x in rec["alerts"] if x["kind"] == "paid_unsettled"][0]
+        self.assertEqual(a.get("class"), "duplicate_payment", a)
+        self.assertIn("o-first", a["text"])
+
+    def test_payment_for_an_unsold_unit_is_not_called_a_duplicate(self):
+        pay = ("0x" + "f2" * 32, "0xkim", 13126 * W, "6c" * 32, True, 1795509501, 1500)
+        C = self._inflow_setup([pay])
+        _, bal = pl.sync(self.d, "m", "nocha12", FakeChain(0), SHOP)
+        rec = pl.reconcile(self.d, "m", "nocha12", C(bal + 13126 * W), SHOP, 1.0, now=1795512000)
+        a = [x for x in rec["alerts"] if x["kind"] == "paid_unsettled"][0]
+        self.assertNotIn("class", a)
+        self.assertNotIn("DUPLICATE", a["text"])
+        self.assertNotIn("the unit is still ours", a["text"])          # it was not true in 3 of 3 (12/1)
+
     def test_no_scan_while_the_balance_matches(self):
         C = self._inflow_setup([])
         _, bal = pl.sync(self.d, "m", "nocha12", FakeChain(0), SHOP)

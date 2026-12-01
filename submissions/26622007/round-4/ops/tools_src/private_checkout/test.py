@@ -470,6 +470,69 @@ def test(run, kit):
         finally:
             run.__globals__['SENT_OPEN'] = g1
         assert late.get('refund') is True, late
+        # W-20261201-1250 (12/1 12:19 김경열-9143 2,159): the customer paid checkout 62e52c37 (tx mined 12:19:13, market
+        # order open), said "오류" at 12:19:21, and the agent issued -2 for the same unit at 12:19:34; both were paid.
+        # Before a new checkout for an inquiry that has one for the same SKU within REISSUE_SPAN: money in with that
+        # digest, or an open market order of the buyer since it -> no new checkout (payment_pending). Neither, and the
+        # last one still valid with the same terms -> that checkout again (reused), not a new -2.
+        up = dict(unit, unit='u-pp', sku='GPP', cert={'unit': 'u-pp', 'grade': 'B'})
+        up2 = dict(up, unit='u-pp2', cert={'unit': 'u-pp2', 'grade': 'B'})
+        pinv = dict(inv, units=[up, up2])
+        pa = dict(a, unit='u-pp', order='t-pp', inquiry_task='t-pp', task='t-pp', price=78675, _inventory=pinv,
+                  buyer='김경열-9143', _chain_paid=[], _ledger=[])
+        p1 = run(pa, kit)
+        assert p1['ok'] and p1['order'] == 't-pp', p1
+        dg1 = logic_digest(p1['checkout_jwt'])
+        n_issued = sum(1 for l in open(FILES[0]) if '"issued"' in l)
+        tnow = time.time()
+        paid = run(dict(pa, order='t-pp-2', _chain_paid=[{'input': dg1, 'ok': True, 'tx': '0x' + '5' * 64}]), kit)
+        assert not paid['ok'] and paid.get('code') == 'payment_pending' and paid.get('reason') == 'paid', paid
+        assert paid['order'] == 't-pp' and '다시 결제하지' in paid['error'], paid
+        failed = run(dict(pa, order='t-pp-2', _chain_paid=[{'input': dg1, 'ok': False, 'tx': '0x' + '6' * 64}]), kit)
+        assert failed.get('code') != 'payment_pending', failed                   # a failed tx moved no money
+        other = run(dict(pa, order='t-pp-2', _chain_paid=[{'input': 'ab' * 32, 'ok': True, 'tx': '0x' + '7' * 64}]), kit)
+        assert other.get('code') != 'payment_pending', other                     # another checkout's payment
+        o_open = {'kind': 'order', 'ts': tnow - 5, 'data': {'order': 'o-kk', 'buyer': '김경열-9143', 'expires': tnow + 590}}
+        opened = run(dict(pa, order='t-pp-2', _ledger=[o_open]), kit)
+        assert opened.get('code') == 'payment_pending' and opened.get('reason') == 'order_open', opened
+        assert opened.get('market_order') == 'o-kk', opened
+        s_kk = {'kind': 'settle', 'ts': tnow - 1, 'data': {'order': 'o-kk', 'shop': 'x', 'sealed': 'y'}}
+        for led in ([dict(o_open, data=dict(o_open['data'], buyer='남-1'))],          # another buyer
+                    [dict(o_open, data=dict(o_open['data'], expires=tnow - 1))],      # expired
+                    [o_open, s_kk],                                                   # settled
+                    [dict(o_open, ts=tnow - 3600)]):                                  # before the checkout
+            r_ = run(dict(pa, order='t-pp-2', _ledger=led), kit)
+            assert r_.get('code') != 'payment_pending', (led, r_)
+        no_buyer = run(dict(pa, order='t-pp-2', buyer=None, _ledger=[o_open]), kit)
+        assert no_buyer.get('code') != 'payment_pending', no_buyer               # no claimed name: chain only
+        down = run(dict(pa, order='t-pp-2', _chain_paid=None), kit)
+        assert not down['ok'] and down.get('code') == 'payment_check_unavailable', down   # unknown: no new checkout
+        ldown = run(dict(pa, order='t-pp-2', _ledger=None), kit)
+        assert not ldown['ok'] and ldown.get('code') == 'payment_check_unavailable', ldown
+        assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # none of these issued anything
+        again = run(dict(pa, order='t-pp-2', price=None), kit)                   # nothing paid: the same checkout again
+        assert again['ok'] and again.get('reused') and again['order'] == 't-pp', again
+        assert again['checkout_jwt'] == p1['checkout_jwt'], again
+        same_p = run(dict(pa, order='t-pp-2'), kit)                               # the same price named: the same too
+        assert same_p['ok'] and same_p.get('reused') and same_p['order'] == 't-pp', same_p
+        assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # no -2 row
+        newp = run(dict(pa, order='t-pp-2', price=80000), kit)                    # other terms: a new checkout, as before
+        assert newp['ok'] and not newp.get('reused') and newp['order'] == 't-pp-2', newp
+        first_only = run(dict(pa, unit='u-pp2', order='t-q1', inquiry_task='t-q', task='t-q', _chain_paid=None,
+                              _ledger=None), kit)
+        assert first_only['ok'], first_only                                       # no earlier checkout: no check
+        # the real data: the issued rows of 62e52c37 and its -2, the -2 refused now
+        rows_ = [{'event': 'issued', 'ts': 1796095130, 'order': '62e52c37', 'unit': 'u-370e4b80770a', 'sku': 'G0746760c',
+                  'price': 2392, 'grade': 'C', 'warranty_hours': 0, 'digest_hex': '035486e6', 'holder': '62e52c37'}]
+        pr = run.__globals__['_prior_checkouts'](rows_, '62e52c37', 'G0746760c', 1796095174)
+        assert [x['order'] for x in pr] == ['62e52c37'], pr
+        assert run.__globals__['_prior_checkouts'](rows_, '62e52c37', 'G0746760c', 1796095130 + 901) == []
+        assert run.__globals__['_prior_checkouts'](rows_ + [{'event': 'delivery_waived', 'digest_hex': '035486e6'}],
+                                                   '62e52c37', 'G0746760c', 1796095174) == []
+        led_ = [{'kind': 'order', 'ts': 1796095152.004, 'data': {'order': 'o-b62d9cd8a3b3', 'buyer': '김경열-9143',
+                                                                 'expires': 1796095751}}]
+        oo = run.__globals__['_open_orders'](led_, '김경열-9143', 1796095130, 1796095174)
+        assert [x['order'] for x in oo] == ['o-b62d9cd8a3b3'], oo
         return 'ok'
     finally:
         for f in FILES:

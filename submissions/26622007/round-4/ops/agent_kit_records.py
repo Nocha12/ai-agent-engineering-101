@@ -245,12 +245,46 @@ def _fit_view(v, limit):
     return v
 
 
+# W-20261201-1250 (12/1 12:19 62e52c37; 6465 and 8165 the same checkout paid twice): a customer who says 오류 after a
+# checkout hears this once, in the reply's own words (not a separate message)
+PAY_LINE = '이미 보낸 결제가 체인에 있으면 다시 결제하지 마세요.'
+PAY_ERR = re.compile(r'오류|에러|error|실패', re.I)
+PAY_ORDER = re.compile(r'[A-Za-z0-9-]{1,80}')
+CLAIMED = re.compile(r"says it is '([^'\"]{1,60})'")
+
+
+def pay_error_line(said, reply):
+    """The line to add to a reply when the customer's message names an error and the reply does not say it yet."""
+    return '\n' + PAY_LINE if PAY_ERR.search(str(said or '')) and PAY_LINE not in str(reply or '') else ''
+
+
+def _had_checkout(logs, task, tail=1 << 22):
+    """True when this conversation had a checkout (an issued or delivery_bound line of its task, last 4 MB)."""
+    try:
+        p = logs / 'checkouts.jsonl'
+        with open(p, 'rb') as f:
+            f.seek(max(0, p.stat().st_size - tail))
+            data = f.read().decode('utf-8', 'replace')
+        return any(task in line and ('"issued"' in line or '"delivery_bound"' in line) for line in data.splitlines())
+    except Exception:
+        return False
+
+
 def held_result(r, now=None, wanted=None):
     """private_checkout create answered code unit_held (or reissue_wait): pass only checked fields (no tool text) to
     the model so it can offer a free unit of the same item at that unit's floor or more. None for any other result."""
     if isinstance(r, dict) and r.get('code') == 'no_quote':
         return {'ok': False, 'code': 'no_quote',
                 'error': '이 품목·등급 안내가가 아직 없습니다. 가격을 정해 price로 넘기거나 check_item_inventory {sku, quote}로 먼저 정합니다'}
+    if isinstance(r, dict) and r.get('code') in ('payment_pending', 'payment_check_unavailable'):
+        o = r.get('order')
+        o = o if isinstance(o, str) and PAY_ORDER.fullmatch(o) else None
+        why = r.get('reason') if r.get('reason') in ('paid', 'order_open') else None
+        what = ('낸 결제가 이미 체인에 들어왔습니다' if why == 'paid' else '연 시장 주문이 아직 열려 있습니다(결제 진행 중)'
+                if why == 'order_open' else '결제가 들어왔는지 지금 확인할 수 없습니다')
+        return {'ok': False, 'code': r['code'], 'order': o, 'reason': why,
+                'error': f'이 문의에 앞서 낸 결제서({o or "?"})로 {what}. 새 결제서를 내지 않았습니다. 손님께 결제를 확인하고 '
+                         f'있다고 답하고, 이 문장을 그대로 넣습니다: {PAY_LINE} 결제서를 다시 내지 않습니다.'}
     if isinstance(r, dict) and r.get('code') == 'reissue_wait':
         until = r.get('held_until')
         return {'ok': False, 'code': 'reissue_wait', 'held_until': until if type(until) is int else None,
@@ -993,6 +1027,13 @@ def install(ak, logs, checkout=False):
                 pass
         if fixed:
             args = dict(args, text=str(args.get('text') or '') + fixed)
+        try:                                    # W-20261201-1250: never stops a reply
+            if checkout and ev is not None and getattr(ev, 'kind', None) == 'a2a' and not ev.done.is_set():
+                extra = pay_error_line(getattr(ev, 'text', ''), str(args.get('text') or ''))
+                if extra and (getattr(ev, 'checkout_issued', ()) or _had_checkout(logs, str(ev.task))):
+                    args = dict(args, text=str(args.get('text') or '') + extra)
+        except Exception:
+            pass
         issued = getattr(ev, 'checkout_issued', ()) if checkout else ()
         effective = args
         if issued and not ev.done.is_set():
@@ -1211,8 +1252,12 @@ def install(ak, logs, checkout=False):
             if not ORDER.fullmatch(order):
                 order = None                    # not an order id: the tool makes its own o-..., as before
             # The hold owner is the live inquiry's A2A task, never a value the model passed.
-            args = dict({k: v for k, v in args.items() if k not in ('reply_to', 'inquiry_task', 'task', 'order')},
-                        inquiry_task=ev.task, task=str(ev.task), **({'order': order} if order else {}))
+            # W-20261201-1250: the name the message claims (unverified) only looks for that buyer's open market
+            # order before a reissue; a wrong one at most holds back that one inquiry's new checkout
+            said = CLAIMED.search(str(getattr(ev, 'frm', '') or ''))
+            args = dict({k: v for k, v in args.items() if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer')},
+                        inquiry_task=ev.task, task=str(ev.task), **({'order': order} if order else {}),
+                        **({'buyer': said.group(1)} if said else {}))
         if ev is not None:
             try:
                 out = call(self, name, args)
@@ -1248,7 +1293,8 @@ def install(ak, logs, checkout=False):
                 if expiry <= now:
                     del owners[digest]
             owner_key = (ev.task, ev.id)
-            if c.digest in owners and owners[c.digest][1] != owner_key:
+            # W-20261201-1250: the same inquiry (task) may get its checkout again in a later message (reused)
+            if c.digest in owners and owners[c.digest][1][0] != ev.task:
                 return {'ok': False, 'error': 'this checkout digest is already bound to a different inquiry'}
             owners[c.digest] = (c.at + HOLD_SECONDS, owner_key)
             live = req.open and not ev.done.is_set() and 0 <= now - c.at < HOLD_SECONDS

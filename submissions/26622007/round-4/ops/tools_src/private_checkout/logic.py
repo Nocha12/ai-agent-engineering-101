@@ -1,6 +1,10 @@
 """private_checkout - a sealed (private) checkout for one unit we really hold, and the settle that follows it.
 
-op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?}
+op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?}
+  W-20261201-1250: an inquiry with a checkout for the same SKU from the last 15 min gets no new one while money with
+  that checkout's digest came in or the buyer (the name the A2A message claims, set by the wrapper) has an open market
+  order since it (code payment_pending; payment_check_unavailable when that cannot be read); else the same checkout
+  again (reused) while it holds the unit with the same terms.
   Before signing: the unit is in our inventory now (GET /api/inventory), not promised to another inquiry's open checkout
   (an open checkout issued for the same inquiry - the same customer - does not block that customer's reissue; the
   inquiry is inquiry_task, set only by the A2A wrapper from the live message's task; without it nothing is spared),
@@ -50,6 +54,19 @@ HOLD = 300                   # an open checkout keeps its unit for 5 minutes (�
 REISSUE_SPAN = 900           # one inquiry's back-to-back reissues of a unit stop sparing it its own hold after 15 min
 MAX_WARRANTY = 72
 LOG = 'logs/checkouts.jsonl'
+# W-20261201-1250 (12/1 12:18:50 김경열-9143 62e52c37, 2,159): the customer paid the checkout (tx mined 12:19:13, its
+# market order o-b62d9cd8a3b3 open since 12:19:12), said "Maroo에서 오류" at 12:19:21, and a -2 checkout for the same unit
+# went out at 12:19:34; the customer paid that too and the first payment had to be refunded. Before a new checkout for
+# an inquiry that has one for the same SKU from the last REISSUE_SPAN, create looks for money in with that checkout's
+# digest (the chain, PAY_SCAN_MAX blocks back at most) and for an open market order of the buyer the A2A message
+# names since it: either one -> no new checkout (payment_pending); not readable -> none either
+# (payment_check_unavailable). Neither, and the last one still has RESEND_SPAN of its hold, the same unit and terms:
+# that same checkout again (reused), never a second one the customer could also pay.
+PAY_SCAN_MAX = 1500          # blocks (about one a second) read back from the head
+PAY_SCAN_BUDGET = 20         # s for the whole chain read
+RESEND_SPAN = HOLD - 60      # s: an earlier checkout handed back again only with a minute of its hold left
+PAY_TEXT = ('이 문의에 앞서 낸 결제서({order})로 {what}. 새 결제서를 내지 않습니다. 손님께 결제를 확인하고 있다고 답하고, '
+            '이미 보낸 결제가 체인에 있으면 다시 결제하지 마시라고 안내합니다')
 
 
 # --- shared quote block (same text in check_item_inventory, restock_shoutout, private_checkout, write_shop_card,
@@ -451,6 +468,132 @@ def _last_price(rows, holder, sku, grade, now):
     return None
 
 
+def _prior_checkouts(rows, holder, sku, now):
+    """W-20261201-1250: this inquiry's checkouts for the SKU issued in the last REISSUE_SPAN seconds that the customer
+    may have paid: not sold (settled), not dropped from their reply (delivery_waived, or bound when the inquiry could
+    no longer take it). Oldest first."""
+    gone = {r.get('digest_hex') for r in rows if r.get('event') in ('settled', 'delivery_waived')
+            or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}
+    return [r for r in rows if r.get('event') == 'issued' and holder and r.get('holder') == holder
+            and r.get('sku') == sku and r.get('digest_hex') and r.get('digest_hex') not in gone
+            and type(r.get('ts')) in (int, float) and 0 <= now - r['ts'] < REISSUE_SPAN]
+
+
+def _open_orders(ledger, buyer, t0, now):
+    """The buyer's market orders made since t0 (5 s slack) that are not expired and not settled."""
+    done = {str((r.get('data') or {}).get('order')) for r in ledger if isinstance(r, dict) and r.get('kind') == 'settle'}
+    out = []
+    for r in ledger:
+        dt = r.get('data') if isinstance(r, dict) else None
+        if r.get('kind') != 'order' or not isinstance(dt, dict) or dt.get('buyer') != buyer:
+            continue
+        ts, exp = r.get('ts'), dt.get('expires')
+        if type(ts) in (int, float) and type(exp) in (int, float) and ts >= t0 - 5 and exp > now \
+                and str(dt.get('order')) not in done:
+            out.append({'order': str(dt.get('order')), 'expires': int(exp)})
+    return out
+
+
+def _rpc(calls):
+    """JSON-RPC batch to the chain: results in the order of calls (an error raises)."""
+    body = [{'jsonrpc': '2.0', 'id': i, 'method': m, 'params': p} for i, (m, p) in enumerate(calls)]
+    req = urllib.request.Request(RPC, data=json.dumps(body).encode(),
+                                 headers={'content-type': 'application/json', 'user-agent': 'ax-shop/1.0'})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        got = json.loads(r.read().decode())
+    by = {x.get('id'): x for x in got if isinstance(x, dict)} if isinstance(got, list) else {}
+    if len(by) != len(calls) or any('result' not in by.get(i, {}) for i in range(len(calls))):
+        raise RuntimeError('rpc batch incomplete')
+    return [by[i]['result'] for i in range(len(calls))]
+
+
+def chain_paid(kit, args, digests, t0):
+    """[{tx, input}] of ok transfers to our shop wallet whose data is one of digests, in blocks from t0 (10 s slack) to
+    the head. Raises when the chain cannot be read that far back."""
+    if kit.testing:
+        v = args.get('_chain_paid', [])
+        if v is None:
+            raise RuntimeError('chain down (test)')
+        return [{'tx': x.get('tx'), 'input': x.get('input')} for x in v if x.get('ok') and x.get('input') in digests]
+    me, cand, t_start = kit.address('shop').lower(), [], time.time()
+    n = int(_rpc([('eth_blockNumber', [])])[0], 16)
+    read = 0
+    while True:
+        if read >= PAY_SCAN_MAX or time.time() - t_start > PAY_SCAN_BUDGET or n < 0:
+            raise RuntimeError('payment scan did not reach the checkout')
+        lo = max(0, n - 49)
+        blocks = _rpc([('eth_getBlockByNumber', [hex(b), True]) for b in range(lo, n + 1)])
+        if any(not isinstance(b, dict) for b in blocks):
+            raise RuntimeError('block not readable')
+        for b in blocks:
+            for tx in b.get('transactions') or []:
+                if isinstance(tx, dict) and str(tx.get('to') or '').lower() == me \
+                        and str(tx.get('input') or '').lower().removeprefix('0x') in digests:
+                    cand.append(tx)
+        read += n + 1 - lo
+        n = lo - 1
+        if min(int(b['timestamp'], 16) for b in blocks) < t0 - 10:
+            break
+    out = []
+    for tx in cand:
+        rc = _rpc([('eth_getTransactionReceipt', [tx['hash']])])[0]
+        if not isinstance(rc, dict) or rc.get('status') == '0x1':      # mined with no receipt yet: counted as paid
+            out.append({'tx': tx['hash'], 'input': str(tx.get('input') or '').lower().removeprefix('0x')})
+    return out
+
+
+def market_tail(kit, args, t0, now):
+    """The market ledger's rows from before t0 to now. Raises when it cannot be read that far back."""
+    if kit.testing:
+        v = args.get('_ledger', [])
+        if v is None:
+            raise RuntimeError('ledger down (test)')
+        return v
+    rows = {}
+    for back in (500, 1000, 1500, 2000):            # ?after=-N: the 500 rows from N rows before the head
+        st, page = _http(kit, 'GET', f'/api/ledger?after=-{back}', auth=False)
+        if st != 200 or not isinstance(page, list) or not page or not all(isinstance(r, dict) for r in page):
+            raise RuntimeError(f'ledger unreadable ({st})')
+        if back == 500 and not float(page[-1].get('ts') or 0) >= now - 3600:
+            raise RuntimeError('ledger tail is not recent')   # not the tail (a changed API): never read as no order
+        for r in page:
+            rows[r.get('seq')] = r
+        if float(page[0].get('ts') or 0) <= t0 - 10:
+            break
+    else:
+        raise RuntimeError('ledger tail does not reach the checkout')
+    return [rows[k] for k in sorted(rows, key=lambda x: (x is None, x or 0))]
+
+
+def payment_pending(kit, args, rows, prior, now):
+    """An answer for create when the inquiry's earlier checkout is paid or being paid (or that cannot be read)."""
+    t0, digests = min(r['ts'] for r in prior), {str(r['digest_hex']) for r in prior}
+    last = str(prior[-1].get('order'))
+    by_digest = {str(r['digest_hex']): str(r.get('order')) for r in prior}
+    unsettled = [r for r in rows if r.get('event') == 'unsettled' and r.get('digest_hex') in digests]
+    if unsettled:                                    # paid on chain, the market refused the settle: money is in
+        o = by_digest.get(str(unsettled[-1].get('digest_hex')), last)
+        return {'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': o,
+                'error': PAY_TEXT.format(order=o, what='낸 결제가 이미 체인에 들어왔습니다')}
+    buyer = args.get('buyer')
+    try:
+        paid = chain_paid(kit, args, digests, t0)
+        opened = _open_orders(market_tail(kit, args, t0, now), buyer, t0, now) \
+            if isinstance(buyer, str) and buyer else []
+    except Exception:
+        return {'ok': False, 'code': 'payment_check_unavailable', 'order': last,
+                'error': PAY_TEXT.format(order=last, what='결제가 들어왔는지 지금 확인할 수 없습니다')}
+    if paid:
+        o = by_digest.get(paid[-1]['input'], last)
+        return {'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': o, 'tx_hash': paid[-1]['tx'],
+                'error': PAY_TEXT.format(order=o, what='낸 결제가 이미 체인에 들어왔습니다')}
+    if opened:
+        return {'ok': False, 'code': 'payment_pending', 'reason': 'order_open', 'order': last,
+                'market_order': opened[-1]['order'], 'until': opened[-1]['expires'],
+                'error': PAY_TEXT.format(order=last, what='연 시장 주문이 아직 열려 있습니다(결제 진행 중)')}
+    return None
+
+
 def digest(jwt):
     d = hashlib.sha256(jwt.encode()).digest()
     return d.hex(), base64.urlsafe_b64encode(d).decode().rstrip('=')
@@ -584,6 +727,16 @@ def create(args, kit):
         return {'ok': False, 'error': '안내할 등급이 지금 등급이나 인증서 등급과 다릅니다', 'grade_now': grade, 'cert_grade': cgrade}
     now = time.time()
     sku = u.get('sku')
+    holder0 = str(holder) if holder else None
+    rows0 = _lines(_p(kit, LOG)) if holder0 else []
+    prior = _prior_checkouts(rows0, holder0, sku, now) if holder0 else []
+    if prior:                                        # W-20261201-1250: see PAY_TEXT
+        pend = payment_pending(kit, args, rows0, prior, now)
+        if pend is not None:
+            return pend
+        again = resend(kit, args, rows0, prior, u, unit_id, grade, price, warranty, task, now)
+        if again is not None:
+            return again
     gfloors = {}                                     # every grade of this SKU, as check_item_inventory (review r1 I4)
     for x in inv.get('units') or []:
         if isinstance(x, dict) and x.get('sku') == sku and x.get('grade') and unit_now(inv, x.get('unit')):
@@ -771,6 +924,34 @@ def create(args, kit):
                      'payload': payload, 'reused': True}, **evidence)
     return dict({'ok': True, 'order': order, 'checkout_jwt': jwt, 'checkout_hash': b64, 'payload': payload}, **evidence,
                 **({'duplicate_of': str(dup.get('order'))} if dup else {}))
+
+
+def resend(kit, args, rows, prior, u, unit_id, grade, price, warranty, task, now):
+    """The inquiry's last checkout signed again (the same bytes: its iat is kept) when it still has RESEND_SPAN of its
+    hold, is for this unit, grade and warranty at the price asked (or none asked), its chain of reissues is under
+    REISSUE_SPAN (else reissue_wait as before) and the signature comes out the same; None otherwise."""
+    last = prior[-1]
+    if not (last.get('unit') == unit_id and last.get('grade') == grade and last.get('warranty_hours') == warranty
+            and (price is None or price == last.get('price')) and type(last.get('price')) is int
+            and type(last.get('ts')) is int and 0 <= now - last['ts'] < RESEND_SPAN
+            and now - (_own_chain_start(rows, unit_id, last.get('holder')) or now) < REISSUE_SPAN):
+        return None
+    payload = {'id': 'checkout', 'shop': kit.name, 'shop_url': kit.shop_url, 'item': u.get('sku'), 'price': last['price'],
+               'task': task, 'currency': 'credits', 'iat': last['ts'], 'unit': unit_id, 'claim': grade,
+               'warranty_hours': warranty, 'private': True}
+    if u.get('cert') is not None:
+        payload['cert'] = u['cert']
+    jwt = kit.sign_jwt(payload, 'shop')
+    hx, b64 = digest(jwt)
+    if hx != last.get('digest_hex'):
+        return None                                  # another shop_url, cert or task since: issued as before
+    out = {'ok': True, 'order': str(last.get('order')), 'checkout_jwt': jwt, 'checkout_hash': b64, 'payload': payload,
+           'reused': True, 'reissue': {'price': last['price'], 'order': str(last.get('order')),
+                                       'note': f'같은 문의에 낸 결제서({last.get("order")})를 그대로 다시 보냅니다'}}
+    ev = grade_evidence(u, unit_id, grade)
+    if ev:
+        out['grade_evidence'] = ev
+    return out
 
 
 SETTLE_LOCK_WAIT = 30         # seconds settle waits while a refund_send holds logs/refunds.jsonl, then asks to retry
