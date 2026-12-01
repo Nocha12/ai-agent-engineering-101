@@ -54,6 +54,12 @@ SALE_HOURS = {'A': 0.7, 'B': 1.3, 'C': 7.3}   # our median hours from purchase t
 C_RATIO = 0.73                                # our C median / our B median, median over the 12 SKUs with 3+ of each
 SALES_PATH = 'logs/sales.jsonl'               # our sales (sku, grade, amount, ts)
 OWN_RECENT_H, OWN_MIN = 24, 3                 # our last 24 h of a grade when 3+, else the whole round when 3+
+# owner-0910 (12/1): a SKU with no market median was priced at list x 0.6 alone. 볼락 G65152ab6 (list 27,900, no market
+# sale): after the first unit expired unsold (11/30 15:18) two more lots were bought at 19:03 and 23:05; 5 bought, 0 sold,
+# 46,961 lost. Its expected sale price now counts what our units of it brought (sold: the amount, expired unsold: 0),
+# list x 0.6 weighing as PRIOR_UNITS units. Only the price estimate (not a new refusal rule); units still held are left out.
+DECISIONS_PATH = 'logs/decisions.jsonl'       # our buys: buy_food_lot results with each unit's expires_at
+PRIOR_UNITS = 1
 _basis = {}                                   # the last break_even's unit prices, returned with the buy for the log
 _sleep, _clock = time.sleep, time.time
 
@@ -264,6 +270,50 @@ def own_prices(sku, now):
     return out
 
 
+def own_outcomes(sku, now):
+    """What each of our resolved units of the SKU brought: its sale amount when sold, 0 when it expired unsold (bought by
+    buy_food_lot, expires_at passed, no sale). Units still held are left out. [] when a file cannot be read."""
+    sold, expires = {}, {}
+    try:
+        with open(SALES_PATH, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if sku not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get('sku') == sku and _num(row.get('amount')) and row['amount'] > 0:
+                    unit = row.get('unit')
+                    sold[unit if isinstance(unit, str) and unit else ('row', len(sold))] = row['amount']
+        with open(DECISIONS_PATH, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if sku not in line or 'buy_food_lot' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                res = row.get('result') if isinstance(row, dict) and row.get('tool') == 'buy_food_lot' and row.get('ok') else None
+                res = res.get('result') if isinstance(res, dict) else None
+                for u in (res.get('units') if isinstance(res, dict) else None) or []:
+                    if isinstance(u, dict) and u.get('sku') == sku and isinstance(u.get('unit'), str):
+                        expires[u['unit']] = u.get('expires_at')
+    except OSError:
+        return []
+    out = list(sold.values())
+    out += [0] * sum(1 for u, e in expires.items() if u not in sold and _num(e) and e < now)
+    return out
+
+
+def no_median_base(sku, list_base, now):
+    """The sale price of a SKU with no market median: list x 0.6 (list_base) as PRIOR_UNITS units, averaged with what
+    our resolved units of it brought (own_outcomes)."""
+    got = own_outcomes(sku, now)
+    _basis['outcomes'] = len(got)
+    return (PRIOR_UNITS * list_base + sum(got)) / (PRIOR_UNITS + len(got))
+
+
 def expected_sells(sku, units, now, shelf, base):
     """Expected sale price of each unit: the grade it will have SALE_HOURS (of its grade now) from now. Its grade now is
     the worse of the quote's grade and the one its share of shelf life left gives; the quote's grade alone when the shelf
@@ -288,7 +338,10 @@ def expected_sells(sku, units, now, shelf, base):
 
 def lot_sells(sku, qty, quote, now, shelf, base):
     """Expected sale price of each of the qty units (units the quote does not describe: base, as before)."""
+    outcomes = _basis.get('outcomes')
     _basis.clear()
+    if outcomes is not None:
+        _basis['outcomes'] = outcomes
     units = [u for u in quote.get('units') or [] if isinstance(u, dict)][:qty]
     sells = expected_sells(sku, units, now, shelf, base)
     sells += [base] * (qty - len(sells))
@@ -304,8 +357,9 @@ def break_even(sku, qty, quote, list_price, now):
     dues = int(quote.get('storage') or 0) + int(quote.get('forum_fees') or 0)
     pc = run_path('ops/price_ceiling.py')
     item = pc['DATA']['items'].get(sku)
+    _basis.clear()
     if not item:
-        sells = lot_sells(sku, qty, quote, now, None, list_price * 0.6)
+        sells = lot_sells(sku, qty, quote, now, None, no_median_base(sku, list_price * 0.6, now))
         even = (sum(sells) * 0.99 - 210 * qty - 206 - dues) / qty
         return with_profit(even) * qty, 'list x0.6 (no price_ceiling data)'
     shelf = item[3]
@@ -317,7 +371,8 @@ def break_even(sku, qty, quote, list_price, now):
     if remaining < SELL_HOURS and qty > NEAR_EXPIRY_QTY:
         return -1, 'expires in %.0f h (< %d h of selling): buy at most %d' % (remaining, SELL_HOURS, NEAR_EXPIRY_QTY)
     goods = quote['goods']
-    base = item[5] if item[5] is not None else item[2] * pc['DATA']['fallback']['sell_list_multiplier']
+    base = item[5] if item[5] is not None else \
+        no_median_base(sku, item[2] * pc['DATA']['fallback']['sell_list_multiplier'], now)
     sell = int(sum(lot_sells(sku, qty, quote, now, shelf, base)) / qty)     # floored like price_ceiling's own default
     r = pc['quote'](dict(sku=sku, action='buy', cost=goods / qty, qty=qty, batch_size=qty, lot_dues=dues, unsold=0, sell=sell,
                          hold_hours=max(HOLD_HOURS, min(SELL_HOURS, remaining * 0.75)), remaining_hours=remaining))

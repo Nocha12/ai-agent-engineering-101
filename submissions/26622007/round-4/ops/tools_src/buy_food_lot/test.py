@@ -267,6 +267,44 @@ def test(run, kit):
             assert mc < m, (mc, m)                      # owner-2215: a C unit is expected to sell under the B price
             sku = next(iter(run_path('ops/price_ceiling.py')['DATA']['items']))
             assert be(sku, 2, q, 12000, g['_clock']())[0] == -1
+            # owner-0910: no market median: list x 0.6 counts as one unit next to what our units of it brought.
+            # 볼락 G65152ab6 11/30: one unit expired unsold (0), so the next lot is priced at (7,200 + 0) / 2.
+            import tempfile
+            paths = {k: g.get(k) for k in ('SALES_PATH', 'DECISIONS_PATH')}
+            tmp = tempfile.mkdtemp()
+            try:
+                now = g['_clock']()
+                g['SALES_PATH'], g['DECISIONS_PATH'] = tmp + '/sales.jsonl', tmp + '/decisions.jsonl'
+                buy = {'tool': 'buy_food_lot', 'ok': True, 'result': {'result': {'units': [
+                    {'unit': 'u-x1', 'sku': 'not-a-sku', 'expires_at': now - 60},        # expired unsold: 0
+                    {'unit': 'u-x2', 'sku': 'not-a-sku', 'expires_at': now + 3600}]}}}  # still held: left out
+                with open(g['DECISIONS_PATH'], 'w', encoding='utf-8') as f:
+                    f.write(json.dumps(buy) + '\n')
+                open(g['SALES_PATH'], 'w').close()
+                far = dict(q, units=[{'expires_at': now + 86400}] * 2)
+                m0, _ = be('not-a-sku', 2, far, 12000, now)                      # sales file empty: 1 outcome (0)
+                even = (3600 * 0.99 * 2 - 420 - 206 - 1000) / 2
+                assert abs(m0 - min(even - 300, even / 1.10) * 2) < 1e-6, m0
+                with open(g['SALES_PATH'], 'w', encoding='utf-8') as f:            # a sold unit at 10,800 lifts it
+                    f.write(json.dumps({'sku': 'not-a-sku', 'unit': 'u-x3', 'grade': 'B', 'amount': 10800, 'ts': now}) + '\n')
+                m1, _ = be('not-a-sku', 2, far, 12000, now)
+                even = ((7200 + 0 + 10800) / 3 * 0.99 * 2 - 420 - 206 - 1000) / 2
+                assert abs(m1 - min(even - 300, even / 1.10) * 2) < 1e-6 and m1 > m0, (m1, m0)
+                none = [k for k, v in run_path('ops/price_ceiling.py')['DATA']['items'].items()
+                        if v[1] == 'food' and v[5] is None and v[3] and v[3] >= 72][:1]
+                if none:                                                          # a priced SKU with no market median
+                    buy['result']['result']['units'][0]['sku'] = buy['result']['result']['units'][1]['sku'] = none[0]
+                    open(g['SALES_PATH'], 'w').close()
+                    open(g['DECISIONS_PATH'], 'w').close()
+                    cheap = dict(far, goods=100, units=[{'expires_at': now + 60 * 3600}] * 2)
+                    a, _ = be(none[0], 2, cheap, 0, now)
+                    with open(g['DECISIONS_PATH'], 'w', encoding='utf-8') as f:
+                        f.write(json.dumps(buy) + '\n')
+                    b, _ = be(none[0], 2, cheap, 0, now)
+                    assert b < a, (b, a)                                           # its unsold unit lowers the price
+                    assert g['_basis'].get('outcomes') == 1, g['_basis']
+            finally:
+                g.update(paths)
         g['append'](files[0], {'quote': 'q9', 'state': 'paying'})     # an operator 'resolved' row closes an open one
         g['append'](files[0], {'quote': 'q9', 'state': 'resolved'})
         assert g['unconfirmed'](files[0]) == {}
