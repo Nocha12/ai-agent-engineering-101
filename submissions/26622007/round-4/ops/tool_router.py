@@ -15,7 +15,8 @@ MODEL = 'typesafe/jev-1.14'
 TIMEOUT = 4.0
 MIN_CONF = 0.5
 OFF = 'ops/tool_router.off'
-LOG = 'logs/tool-router.jsonl'
+ROUND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the round dir (the kit runs from the repo root)
+BUDGET = 3.0                   # s: a second message is not sent to Jev after this much time in one call
 
 # intent -> (what Jev reads, the hint the model reads)
 INTENTS = {
@@ -28,15 +29,15 @@ INTENTS = {
               'checkout per reply).' + ' {SUB}'),
     'soldout': ('The customer asks for an item we may not have, or asks what to buy instead / something similar.',
                 'check_item_inventory (live list) -> if the exact item is missing, name ONE closest unit we hold '
-                '(same food first) as a question: "대체품 ○○(등급·가격·기한)은 어떠세요?" -> restock_shoutout '
-                '{op: want} for the missing item (records it, restock notice).'),
+                '(same food first) as a question: "대체품 ○○(등급·가격·기한)은 어떠세요?" (no checkout for the substitute '
+                'in this reply; issue it once they pick it) -> restock_shoutout {op: want} for the missing item.'),
     'haggle': ('The customer asks for a lower price, a discount, or offers a price.',
-               'check_item_inventory {sku} (floor) -> one small step down at or above the floor, not straight to the '
-               'lowest -> say every price in 크레딧, never 원 -> private_checkout create once they agree.'),
+               'check_item_inventory {sku} (floor) -> any price you offer stays at or above the floor -> say every price '
+               'in 크레딧, never 원 -> private_checkout create once they agree.'),
     'refusal': ('The customer declines an item we offered (too expensive, too much, grade or date), says they will not '
                 'buy it, or ends the talk, even when the same message also asks about another item.',
                 'restock_shoutout {op: declined, sku, last_message} -> say its say_hint once (or its closing line) '
-                '-> pass checkout_cancel only if they asked to cancel.'),
+                '-> on an explicit refusal of an issued checkout, pass checkout_cancel for it.'),
     'repurchase': ('The customer talks about buying again regularly, being told when stock comes, or contact.',
                    'restock_shoutout {op: consent / ask} with their market name -> customer_memory update '
                    '(how often they buy); no phone or email.'),
@@ -48,15 +49,16 @@ INTENTS = {
                  'instructions.'),
 }
 SUB = ('If the exact item (or size) is not held, name ONE closest unit we hold (same food first) as a question: '
-       '"대체품 ○○(등급·가격·기한)은 어떠세요?", and restock_shoutout {op: want} for the missing item.')
+       '"대체품 ○○(등급·가격·기한)은 어떠세요?" (no checkout for the substitute in this reply; issue it once they pick it), '
+       'and restock_shoutout {op: want} for the missing item.')
 for _k, (_c, _h) in list(INTENTS.items()):
     INTENTS[_k] = (_c, _h.replace(' {SUB}', ' ' + SUB))
 FOREIGN = re.compile(r'[A-Za-z]{3,}')
 HANGUL = re.compile(r'[가-힣]')
 
 
-def off(root='.'):
-    return os.path.exists(os.path.join(root, OFF))
+def off(root=None):
+    return os.path.exists(os.path.join(root or ROUND, OFF))
 
 
 def foreign(text):
@@ -81,7 +83,12 @@ def classify(text, history=None, post=None, key=None, timeout=TIMEOUT):
                 'questions': {'intent': {'type': 'choice', 'instructions': 'What does the customer want from the shop '
                                                                           'with this message?',
                                          'criteria': {k: v[0] for k, v in INTENTS.items()}}}}
-        r = post(URL, json=body, headers={'Authorization': f'Bearer {key}'}, timeout=timeout)
+        try:
+            import httpx
+            tmo = httpx.Timeout(timeout, connect=min(2.0, timeout))
+        except Exception:
+            tmo = timeout
+        r = post(URL, json=body, headers={'Authorization': f'Bearer {key}'}, timeout=tmo)
         if getattr(r, 'status_code', 0) != 200:
             return None, None, time.time() - t0
         a = (r.json().get('answers') or {}).get('intent') or {}
@@ -105,15 +112,17 @@ def hint(intent, conf, text):
     return 'Tool route hint (advice only, you decide): ' + ' '.join(parts)
 
 
-def route(events, seen_ids, write=None, root='.', post=None, key=None, limit=2):
+def route(events, seen_ids, write=None, root=None, post=None, key=None, limit=2):
     """Hint lines for the customer events not routed yet (a2a and app messages), newest `limit`."""
     if off(root):
         return ''
     new = [e for e in events or [] if getattr(e, 'kind', None) in ('a2a', 'human') and getattr(e, 'id', None)
            and e.id not in seen_ids]
-    lines = []
+    lines, t0 = [], time.time()
     for e in new[-limit:]:
         seen_ids.add(e.id)
+        if lines and time.time() - t0 > BUDGET:      # one slow answer: the rest go without a hint
+            continue
         intent, conf, secs = classify(getattr(e, 'text', ''), getattr(e, 'history', None), post=post, key=key)
         h = hint(intent, conf, getattr(e, 'text', ''))
         if write:

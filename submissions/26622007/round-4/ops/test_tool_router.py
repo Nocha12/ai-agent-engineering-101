@@ -48,7 +48,9 @@ class Unit(unittest.TestCase):
         self.assertEqual(set(b['questions']['intent']['criteria']), set(R.INTENTS))
         self.assertIn('earlier_in_this_conversation', b['state'])
         self.assertEqual(calls[0]['auth'], 'Bearer k')
-        self.assertLessEqual(calls[0]['timeout'], 5)
+        t = calls[0]['timeout']
+        self.assertLessEqual(t.read, 5)
+        self.assertLessEqual(t.connect, 2)
 
     def test_classify_fails_quiet(self):
         for post in (jev(RuntimeError('down')), jev('soldout', code=500), jev('nonsense'), jev('order', conf=float('nan')),
@@ -94,6 +96,27 @@ class Unit(unittest.TestCase):
             self.assertEqual(R.route([Ev('m9', '두부 있어요?')], set(), root=d, post=jev('soldout', calls=calls), key='k'), '')
             self.assertEqual(len(calls), 2)                                           # off: no call at all
 
+    def test_off_file_is_in_this_round_dir_whatever_the_cwd(self):   # review r1 I1: the kit runs from the repo root
+        self.assertEqual(R.ROUND, str(Path(__file__).resolve().parent.parent))
+        saved, cwd = R.ROUND, os.getcwd()
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as elsewhere:
+            try:
+                R.ROUND = d
+                os.chdir(elsewhere)
+                calls = []
+                self.assertIn('[m1]', R.route([Ev('m1', '두부?')], set(), post=jev('stock', calls=calls), key='k'))
+                os.makedirs(os.path.join(d, 'ops'))
+                Path(d, R.OFF).write_text('')
+                self.assertEqual(R.route([Ev('m2', '두부?')], set(), post=jev('stock', calls=calls), key='k'), '')
+                self.assertEqual(len(calls), 1)
+            finally:
+                R.ROUND = saved
+                os.chdir(cwd)
+
+    def test_substitute_line_says_no_checkout_yet(self):          # review r1 M2
+        for k in ('stock', 'order', 'soldout'):
+            self.assertIn('no checkout for the substitute in this reply', R.INTENTS[k][1])
+
     def test_route_limit_marks_the_rest_seen(self):
         seen, calls = set(), []
         evs = [Ev(f'm{i}', '두부 있어요?') for i in range(5)]
@@ -125,13 +148,14 @@ class Hook(unittest.TestCase):
             self.model.complete([{'role': 'user', 'content': 'context'}, {'role': 'user', 'content': 'Observation: ok'}])
 
         ak.Mind.fresh, ak.Mind.run_once, ak.Model = fresh, run_once, Model
-        saved = R.classify
+        saved, round_ = R.classify, R.ROUND
         R.classify = lambda text, history=None, post=None, key=None, timeout=None: saved(text, history, post=post_, key='k')
         post_ = post
         cwd = os.getcwd()
         try:
             with tempfile.TemporaryDirectory() as d:
                 os.chdir(d)
+                R.ROUND = d
                 if off:
                     os.makedirs('ops')
                     Path(R.OFF).write_text('')
@@ -144,6 +168,7 @@ class Hook(unittest.TestCase):
         finally:
             os.chdir(cwd)
             R.classify = saved
+            R.ROUND = round_
         return got, log
 
     def test_hint_added_once(self):
