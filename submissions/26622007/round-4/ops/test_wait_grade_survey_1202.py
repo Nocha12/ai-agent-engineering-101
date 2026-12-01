@@ -86,6 +86,10 @@ class GradeLine(unittest.TestCase):
         n = Checkout('o3', token('C', kind='goods'), T)
         self.assertEqual(rec.sent_grade_line(n, 'x · C등급(가게 서명) · y'), '')
 
+    def test_line_without_unit_term(self):                          # review r3 m1: unit not UNIT-shaped
+        c = Checkout('o1', token(), T)
+        self.assertEqual(rec.sent_grade_line(c, 'checkout_jwt: x\nC등급(가게 서명) · 가격 3,929크레딧'), 'C등급(가게 서명)')
+
     def test_model_quote_alone_is_not_the_line(self):              # review r2 m2: no product line (2 active)
         c = Checkout('o1', token(), T)
         self.assertEqual(rec.sent_grade_line(c, "결제서 답장의 'C등급(가게 서명)'이 가게가 서명한 등급이에요"), '')
@@ -207,6 +211,26 @@ class SurveyFromMessages(unittest.TestCase):
               {'ts': ASK['ts'] + 900, 'status': 'answered', 'customer': '장준호-b547', 'answer': 'y'}]
         ans, _ = h.counted(rs)
         self.assertEqual([r['answer'] for r in ans], ['y'])
+
+    def test_found_answer_rewrites_the_day_report(self):           # review r3 m2 (r2 m1)
+        self.put(h.LOG, ASK)
+        self.put(h.MESSAGES, IN)
+        day = __import__('time').strftime('%Y-%m-%d', __import__('time').localtime(ASK['ts'] + 600))
+        os.makedirs(os.path.join(self.d, h.OUT), exist_ok=True)
+        with open(os.path.join(self.d, h.STATE), 'w', encoding='utf-8') as f:
+            json.dump({'day': day, 'answers': 0, 'ts': 0}, f)
+        out = h.run(self.d, ASK['ts'] + 600)
+        self.assertEqual(out['answer_added'], 1)
+        self.assertTrue(out['report'])
+        self.assertIsNone(h.run(self.d, ASK['ts'] + 700)['report'])           # nothing new: no rewrite
+
+    def test_anonymous_reissued_task(self):                         # review r3 m2 (r2 m4)
+        ask = dict(ASK, customer=None, conversation='29d7b6fb', ref='x')
+        self.put(h.LOG, ask)
+        self.put(h.MESSAGES, dict(IN, **{'from': 'an agent over A2A', 'task': '29d7b6fb-2'}))
+        h.run(self.d, ASK['ts'] + 600)
+        a = [r for r in self.read() if r['status'] == 'answered']
+        self.assertEqual([(r['customer'], r['from_message']) for r in a], [('(익명)', 'mb6f49d')])
 
     def test_contact_hidden(self):
         self.put(h.LOG, ASK)
