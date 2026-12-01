@@ -1,5 +1,6 @@
-"""buy_food_lot v4 (operator): only the checks on 대표님's minimum list (11/25 02:25 "안전장치 최대한 빼봐"): food only,
-expected sale price above cost + fees (price_ceiling break-even ceiling), at most 4 per item, and a confirm that does
+"""buy_food_lot v4 (operator): only the checks on 대표님's minimum list (11/25 02:25 "안전장치 최대한 빼봐"): food or
+goods (12/01 #759 "잘팔리는 비식품을 해야해": the food-only rule is lifted; goods take the same checks, their break-even
+with storage 0.5%/h over GOODS_HOLD and the grade's broken-unit refund from price_ceiling), expected sale price above cost + fees (price_ceiling break-even ceiling), at most 4 per item, and a confirm that does
 not lose a paid lot (same quote re-confirmed). Market facts stay: the restock window, the balance must cover the lot.
 11/26 removed (no 대표님 source): no-buy while holding 2+ of the SKU, sale-price cap 20,000, cash kept for a next lot.
 
@@ -60,6 +61,12 @@ OWN_RECENT_H, OWN_MIN = 24, 3                 # our last 24 h of a grade when 3+
 # list x 0.6 weighing as PRIOR_UNITS units. Only the price estimate (not a new refusal rule); units still held are left out.
 DECISIONS_PATH = 'logs/decisions.jsonl'       # our buys: buy_food_lot results with each unit's expires_at
 PRIOR_UNITS = 1
+# 12/01 #759: goods have no expiry; their cost is storage 0.5%/h (price_ceiling STORAGE) and the warranty refund of the
+# grade they will have. GOODS_HOLD is the hold the break-even charges: 12 h = price_ceiling DEFAULT_HOLD and the market's
+# p90 hours from supply to sale of the best-selling goods (크리넥스 3겹 24롤 Ge7c7a1f6: 239 sales, median 2.7 h, p90
+# 12.6 h, ledger to seq 54272). The goal's target stays a sale inside 24 h. Only the price estimate, not a refusal rule.
+GOODS_HOLD = 12
+GOODS_KINDS = ('food', 'goods')
 _basis = {}                                   # the last break_even's unit prices, returned with the buy for the log
 _sleep, _clock = time.sleep, time.time
 
@@ -349,7 +356,32 @@ def lot_sells(sku, qty, quote, now, shelf, base):
     return sells
 
 
-def break_even(sku, qty, quote, list_price, now):
+def lot_grade(quote):
+    """The worst grade the quote's units carry; B (price_ceiling's default) when none says."""
+    gs = [u.get('grade') for u in quote.get('units') or [] if isinstance(u, dict) and u.get('grade') in ('A', 'B', 'C')]
+    return max(gs) if gs else 'B'
+
+
+def goods_break_even(sku, qty, quote, list_price, now, pc, item, dues):
+    """Goods: price_ceiling's own goods math (storage 0.5%/h over GOODS_HOLD, the grade it has by then and that grade's
+    warranty refund) at the expected sale price; a SKU price_ceiling lacks: list x 0.6 with the same storage and refund."""
+    grade = lot_grade(quote)
+    if not item:
+        sells = lot_sells(sku, qty, quote, now, None, no_median_base(sku, list_price * 0.6, now))
+        d = float(pc['DEFECT'][grade]); carrying = 1 + float(pc['STORAGE']) * GOODS_HOLD
+        net = sum(s * 0.99 - 210 - d * (s * 0.99 - 210 + 206) for s in sells)
+        return with_profit((net - 206 - dues) / qty / carrying) * qty, 'list x0.6 (no price_ceiling data; goods, hold %d h)' % GOODS_HOLD
+    base = item[5] if item[5] is not None else \
+        no_median_base(sku, item[2] * pc['DATA']['fallback']['sell_list_multiplier'], now)
+    sell = int(sum(lot_sells(sku, qty, quote, now, None, base)) / qty)
+    r = pc['quote'](dict(sku=sku, action='buy', cost=quote['goods'] / qty, qty=qty, batch_size=qty, lot_dues=dues, unsold=0,
+                         sell=sell, hold_hours=GOODS_HOLD, grade=grade))
+    if r['max_buy_cost'] is None:
+        return -1, 'price_ceiling: no profitable price (goods)'
+    return with_profit(r['max_buy_cost']) * qty, 'price_ceiling + profit (goods, hold %d h)' % GOODS_HOLD
+
+
+def break_even(sku, qty, quote, list_price, now, kind='food'):
     """Most the goods of this lot may cost: price_ceiling's break-even ceiling per unit (its median paid price, fee 1% +
     210, gas, this quote's storage + forum fees; unsold 0 because the goal sizes qty to sales speed) x qty.
     A SKU price_ceiling has no data for falls back to selling at list x 0.6. Returns (max goods total, source).
@@ -358,6 +390,8 @@ def break_even(sku, qty, quote, list_price, now):
     pc = run_path('ops/price_ceiling.py')
     item = pc['DATA']['items'].get(sku)
     _basis.clear()
+    if (item[1] if item else kind) == 'goods':
+        return goods_break_even(sku, qty, quote, list_price, now, pc, item, dues)
     if not item:
         sells = lot_sells(sku, qty, quote, now, None, no_median_base(sku, list_price * 0.6, now))
         even = (sum(sells) * 0.99 - 210 * qty - 206 - dues) / qty
@@ -512,7 +546,7 @@ def run(args, kit):
         entry = next((x for x in records(catalog) if skuval(x) == sku), None)
         if not entry: return {'ok': False, 'error': 'SKU not found in catalog'}
         kind = str(entry.get('kind', '')).lower(); name = str(entry.get('name', '')); category = str(entry.get('category', ''))
-        if kind != 'food': return {'ok': False, 'error': 'food only'}
+        if kind not in GOODS_KINDS: return {'ok': False, 'error': 'food or goods only'}
         list_price = entry.get('list_price')
         if not isinstance(list_price, (int, float)) or list_price <= 0: return {'ok': False, 'error': 'no list price'}
         bal = inv.get('balance', 0)
@@ -533,7 +567,7 @@ def run(args, kit):
         if not isinstance(goods, (int, float)): return {'ok': False, 'error': 'quote has no goods price', 'response': quote}
         _basis.clear()
         try:
-            ceiling, source = break_even(sku, qty, quote, list_price, _clock())
+            ceiling, source = break_even(sku, qty, quote, list_price, _clock(), kind=kind)
         except Exception as e:
             return {'ok': False, 'error': 'break-even check failed: ' + type(e).__name__ + ': ' + str(e)[:120]}
         basis = dict(_basis)

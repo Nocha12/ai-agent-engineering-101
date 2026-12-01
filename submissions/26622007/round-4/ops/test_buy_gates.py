@@ -1,6 +1,6 @@
 """Buy gates outside the owner's minimum list (대표님 11/25 02:25 list, 11/26 09:3x "병신같은 가드 넣지 말라고",
 11/26 09:35 "라운드 종료시간은 고려하지마"); audit review/W-20261124-1650-AXRound4준비/purchase-gate-audit-1127.md D-1..D-5.
-Allowed: class kit limits, food only, expected sale > cost + fees, 3 items a window / 4 each, same-quote re-confirm.
+Allowed: class kit limits, food or goods (대표님 12/01 #759: 잘 팔리는 비식품도), expected sale > cost + fees, 3 items a window / 4 each, same-quote re-confirm.
 Market facts (supply window closed, 429, balance) are not gates.
 Run from ops/: ~/ax-round4-venv/bin/python -m unittest -q test_buy_gates"""
 import json
@@ -37,7 +37,7 @@ class GoalHasNoStockOrEndGate(unittest.TestCase):
 
     def test_owner_minimum_list_kept(self):
         g = goal()
-        for s in ('품목당 최대 4개', '한 창 최대 3품목', '후보는 식품뿐', '실제로 팔리는 값으로 팔아도 남지 않으면 사지 않는다',
+        for s in ('품목당 최대 4개', '한 창 최대 3품목', '실제로 팔리는 값으로 팔아도 남지 않으면 사지 않는다',
                   '손님이 찾은 품목은 다른 규격 재고가 있어도 그것만으로 매입을 멈추지 않는다', '있는 품목을 바로 산다'):
             self.assertIn(s, g)
 
@@ -368,6 +368,79 @@ class BuyPriceKnowsGradeAndTimeLeft(unittest.TestCase):
         even_c = 12000 * 0.6 * self.g['C_RATIO'] * 0.99 - 210 - 206
         self.assertAlmostEqual(c, self.g['with_profit'](even_c))
         self.assertLess(c, b)
+
+
+class NonFoodBuy(unittest.TestCase):
+    """대표님 12/01 #759 (decision #756): the food-only rule is lifted for well-selling non-food. Same checks as food:
+    price_ceiling break-even (storage 0.5%/h, grade fall, warranty refund), at most 4, balance; no new gate."""
+
+    def setUp(self):
+        import os
+        from runpy import run_path
+        self.cwd = os.getcwd()
+        os.chdir(HERE.parent)
+        self.g = run_path(str(HERE / 'tools_src/buy_food_lot/logic.py'))['break_even'].__globals__
+        self.pc = run_path(str(HERE / 'price_ceiling.py'))
+        self.sku, self.item = max(((s, v) for s, v in self.pc['DATA']['items'].items()
+                                   if v[1] == 'goods' and v[5] and v[7] >= 10), key=lambda sv: (sv[1][7], sv[0]))
+
+    def tearDown(self):
+        import os
+        os.chdir(self.cwd)
+
+    def be(self, goods, grade='A', storage=0, qty=1):
+        import time
+        q = {'goods': goods, 'storage': storage, 'forum_fees': 0,
+             'units': [{'unit': 'u-%d' % i, 'grade': grade} for i in range(qty)]}
+        return self.g['break_even'](self.sku, qty, q, self.item[2], time.time(), kind='goods')
+
+    def test_goods_get_a_price_ceiling_not_an_error(self):
+        ceiling, source = self.be(1)
+        self.assertEqual(source, 'price_ceiling + profit (goods, hold %d h)' % self.g['GOODS_HOLD'])
+        self.assertGreater(ceiling, 0)
+
+    def test_goods_ceiling_counts_storage_and_warranty(self):
+        """Under what food math gives at the same sale price: 0.5%/h storage over the hold and the grade's
+        broken-unit refund (A 3%, net basis) come off."""
+        ceiling, _ = self.be(1)
+        sell = int(self.item[5])
+        self.assertLess(ceiling, self.g['with_profit'](sell * 0.99 - 210 - 206))
+        carrying = 1 + 0.005 * self.g['GOODS_HOLD']
+        fee = sell // 100 + 210
+        refund = 0.03 * (sell - fee + 206)
+        expect = self.g['with_profit'](((sell - fee - refund) - 206) / carrying)
+        self.assertAlmostEqual(ceiling, expect, delta=2)
+
+    def test_b_goods_ceiling_under_a(self):
+        a, _ = self.be(1, 'A')
+        b, _ = self.be(1, 'B')
+        self.assertLess(b, a)
+
+    def test_quote_storage_lowers_the_ceiling(self):
+        a, _ = self.be(1)
+        s, _ = self.be(1, storage=2000)
+        self.assertLess(s, a)
+
+    def test_goods_not_in_price_data_use_list_with_storage(self):
+        import time
+        q = {'goods': 1, 'storage': 0, 'forum_fees': 0, 'units': [{'unit': 'u-1', 'grade': 'A'}]}
+        c, src = self.g['break_even']('not-a-sku', 1, q, 20000, time.time(), kind='goods')
+        self.assertTrue(src.startswith('list'))
+        food, _ = self.g['break_even']('not-a-sku', 1, q, 20000, time.time())
+        self.assertLess(c, food)
+
+    def test_goal_lets_non_food_in_with_evidence(self):
+        g = goal()
+        self.assertNotIn('후보는 식품뿐', g)
+        self.assertNotIn('비식품은 주문으로 확인된 것만 1개씩 사고', g)
+        for s in ('잘 팔리는 비식품', "best_sellers {kind: 'goods'}", '비식품은 1개씩'):
+            self.assertIn(s, g)
+
+    def test_description_says_food_or_goods(self):
+        from runpy import run_path
+        d = run_path(str(HERE / 'install_tools.py'))['TOOLS']['buy_food_lot'][0]
+        self.assertNotIn('식품만', d)
+        self.assertIn('비식품', d)
 
 
 if __name__ == '__main__':

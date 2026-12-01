@@ -74,7 +74,7 @@ def test(run, kit):
             if os.path.exists(f): os.remove(f)
         del confirms[:]
     try:
-        g.update(getj=fake_getj, rpc=fake_rpc, _sleep=lambda s: None, break_even=lambda *a: (10 ** 9, 'test'))
+        g.update(getj=fake_getj, rpc=fake_rpc, _sleep=lambda s: None, break_even=lambda *a, **k: (10 ** 9, 'test'))
         # 0. 11/26: no sale-price cap (it had no 대표님 source) - a dear food goes to the quote and the break-even check
         CAT.append({'sku': 'rice', 'kind': 'food', 'name': '쌀 20kg', 'category': '곡물', 'list_price': 104900})
         g['post'] = market([(200, {'units': ['u-1', 'u-2']})])
@@ -142,11 +142,19 @@ def test(run, kit):
             assert again or r['status'] == 429, r
             clean(); del asks[:], slept[:]
         g['_sleep'] = lambda s: None
-        # non-food is never bought
+        # 12/01 #759: non-food (goods) goes to the same quote and break-even check; another kind is still refused
         CAT.append({'sku': 'chair', 'kind': 'goods', 'name': '의자', 'category': '가구', 'list_price': 50000})
+        seen = []
+        g['break_even'] = lambda *a, **k: (seen.append(k.get('kind')), (8999, 'test'))[1]
+        g['post'] = market([(200, {'units': ['u-1']})])
         w = Wallet()
-        assert run({'sku': 'chair', 'qty': 2}, w)['error'] == 'food only' and not w.paid
-        CAT.pop()
+        r = run({'sku': 'chair', 'qty': 2}, w)
+        assert 'break-even' in r['error'] and seen == ['goods'] and not w.paid, (r, seen)
+        g['break_even'] = lambda *a, **k: (10 ** 9, 'test')
+        CAT.append({'sku': 'svc', 'kind': 'service', 'name': '배달', 'category': '?', 'list_price': 5000})
+        assert run({'sku': 'svc', 'qty': 1}, w)['error'] == 'food or goods only' and not w.paid
+        del CAT[-2:]
+        clean()
         # 1. confirm fails once (chain not readable), then the lot is handed over: one payment, same quote+tx
         g['post'] = market([(503, {'error': 'the chain cannot be read right now'}), (200, {'units': ['u-1', 'u-2']})])
         w = Wallet()
@@ -231,10 +239,10 @@ def test(run, kit):
         clean()
         # 8. the break-even ceiling (대표님 02:25: 예상 판매가 > 원가+수수료); the balance only has to cover this lot and its gas
         g['post'] = market([(200, {'units': ['u-1', 'u-2']})])
-        g['break_even'] = lambda *a: (8999, 'test')
+        g['break_even'] = lambda *a, **k: (8999, 'test')
         r = run({'sku': 'egg', 'qty': 2}, Wallet())
         assert 'break-even' in r['error'] and r['max_goods'] == 8999, r
-        g['break_even'] = lambda *a: (9000, 'test')
+        g['break_even'] = lambda *a, **k: (9000, 'test')
         INV['balance'] = 9000 + 1000 - 1
         w = Wallet()
         assert 'does not cover' in run({'sku': 'egg', 'qty': 2}, w)['error'] and not w.paid
