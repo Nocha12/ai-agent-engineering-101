@@ -43,6 +43,11 @@ class WaitNote(unittest.TestCase):
         self.assertEqual(rec.wait_note(None, T, 80), '')
         self.assertEqual(rec.wait_note([object()], T, 80), '')              # odd event: ignored, no error
 
+    def test_advice_says_reply_first_not_want(self):              # review r1 M5b
+        note = rec.wait_note([Ev('a', T)], T + 50, 80)
+        self.assertNotIn('want', note)
+        self.assertIn('customer_memory update comes after the reply', note)
+
     def test_several_messages_each_once(self):
         a, b = Ev('ma655df', T), Ev('m62a650', T + 10)
         note = rec.wait_note([a, b, a], T + 60, 80)
@@ -50,30 +55,53 @@ class WaitNote(unittest.TestCase):
         self.assertIn('m62a650 has waited 50 s', note)
 
 
-class C:
-    def __init__(self, note):
-        self.note = note
+import base64  # noqa: E402
+from checkout_delivery import Checkout, grade_free_reply  # noqa: E402
+
+UNIT = 'u-19b33ee994aa'                     # 허주연 66098bb1 03:41 (repro_grade.out)
+
+
+def token(claim='C', kind='food', grade=None, unit=UNIT):
+    pl = {'item': 'G78043c87', 'price': 3929, 'claim': claim, 'unit': UNIT,
+          'cert': {'kind': kind, 'unit': unit, 'grade': grade, 'expires_at': T + 7 * 3600}}
+    return 'h.' + base64.urlsafe_b64encode(json.dumps(pl).encode()).decode().rstrip('=') + '.s'
 
 
 class GradeLine(unittest.TestCase):
-    BODY = ('checkout_jwt: eyJ...\n구매 방법: ...\n두부(국산 500g) · C등급(가게 서명) · 재고 ID u-19b33ee994aa · 3,929 크레딧 · '
-            '소비기한 12/02 13:35 KST\n...')
+    def body(self, c):
+        return ('checkout_jwt: ' + c.token + '\n구매 방법: ...\n'
+                + grade_free_reply([c], set(), T + 10, {'G78043c87': '두부(국산 500g)'}) + '\n\n모델 문장')
 
-    def test_food_signed_line_is_logged(self):
-        self.assertEqual(rec.sent_grade_line(C('등급 근거: ...'), self.BODY), 'C등급(가게 서명)')
-        self.assertEqual(rec.sent_grade_line(C(None), self.BODY), 'C등급(가게 서명)')
+    def test_food_signed_line_is_logged_as_composed(self):
+        c = Checkout('o1', token(), T)
+        b = self.body(c)
+        self.assertIn('두부(국산 500g) · C등급(가게 서명) · 재고 ID ' + UNIT, b)
+        self.assertEqual(rec.sent_grade_line(c, b), 'C등급(가게 서명)')
+
+    def test_only_this_checkouts_claim_on_ungraded_food(self):
+        c = Checkout('o1', token('B'), T)
+        self.assertEqual(rec.sent_grade_line(c, 'x · C등급(가게 서명) · y'), '')        # another claim in the prose
+        g = Checkout('o2', token('C', grade='C'), T)                                    # graded certificate: c.note only
+        self.assertEqual(rec.sent_grade_line(g, 'x · C등급(가게 서명) · y'), '')
+        n = Checkout('o3', token('C', kind='goods'), T)
+        self.assertEqual(rec.sent_grade_line(n, 'x · C등급(가게 서명) · y'), '')
 
     def test_graded_note_kept_and_none_when_absent(self):
-        self.assertEqual(rec.sent_grade_line(C('등급 근거: 시장 B'), 'x 등급 근거: 시장 B y'), '등급 근거: 시장 B')
-        self.assertEqual(rec.sent_grade_line(C('등급 근거'), 'no grade here'), '')
+        c = Checkout('o1', token(grade='B'), T, note='등급 근거: 시장 B')
+        self.assertEqual(rec.sent_grade_line(c, 'x 등급 근거: 시장 B y'), '등급 근거: 시장 B')
+        self.assertEqual(rec.sent_grade_line(Checkout('o1', token(), T), 'no grade here'), '')
+        self.assertEqual(rec.sent_grade_line(Checkout('o1', 'not-a-jwt', T), 'C등급(가게 서명)'), '')
 
 
 class FoodNote(unittest.TestCase):
     def test_not_first_line(self):
         note = rec.food_reply_note('C', {'x': 1}, '12/02 13:35 KST')
         self.assertNotIn('맨 앞 줄', note)
-        self.assertIn('첫 줄은 결제 토큰', note)
-        self.assertIn("'C등급(가게 서명)'", note)
+        self.assertNotIn('바로 아래', note)                     # review r1 I4: a 구매 방법 line can come between
+        self.assertIn('맨 위는 결제 토큰 줄이고 구매 방법 줄이 이어질 수 있으며', note)
+        self.assertIn("'상품명 · 등급 · 재고 ID · 가격'으로 시작하는 상품 줄", note)
+        self.assertEqual(note.count('C등급(가게 서명)'), 1)                 # test_sales_text: said once
+        self.assertNotIn('등급(가게 서명)', rec.food_reply_note(None, {'x': 1}, None))
 
 
 ASK = {"ts": 1796158933, "status": "asked", "customer": "장준호-b547", "conversation": None, "kind": "안 산",
@@ -128,6 +156,50 @@ class SurveyFromMessages(unittest.TestCase):
         self.put(h.MESSAGES, dict(IN, text='두부 있어요? 010-1234-5678'), dict(IN, id='late', ts=ASK['ts'] + 20 * 60))
         h.run(self.d, ASK['ts'] + 3 * 3600)
         self.assertEqual([r['status'] for r in self.read()], ['asked', '무응답'])
+
+    def test_split_and_channel(self):                              # review r1 I3
+        self.put(h.LOG, ASK)
+        self.put(h.MESSAGES, IN)
+        h.run(self.d, ASK['ts'] + 600)
+        a = [r for r in self.read() if r['status'] == 'answered'][0]
+        self.assertEqual(a['channel'], 'a2a')
+        self.assertTrue(a['good'].startswith('좋은 점은 반찬용 두부와'), a['good'])
+        self.assertEqual(a['bad'], '아쉬운 점은 오늘 찾던 두부나 채소가 없다는 거네요.')
+        self.assertEqual(h.split('두부 있어요? 아쉽네요'), (None, None))
+        self.assertEqual(h.split('재고 없다고 솔직하게 확인해 주신 점은 좋네요. 다만 생선 재고가 계속 없는 건 아쉽습니다. 들어오면 알려 주세요.'),
+                         ('재고 없다고 솔직하게 확인해 주신 점은 좋네요', '다만 생선 재고가 계속 없는 건 아쉽습니다.'))   # 양선효 md56ec7
+
+    def test_silence_replaced_by_the_answer(self):                 # review r1 I2: 김경열-9143 etc. already 무응답
+        self.put(h.LOG, ASK, {'ts': ASK['ts'] + 7200, 'status': '무응답', 'asked_ts': ASK['ts'], 'customer': '장준호-b547'})
+        self.put(h.MESSAGES, IN)
+        h.run(self.d, ASK['ts'] + 7300)
+        rs = self.read()
+        self.assertEqual([r['status'] for r in rs], ['asked', '무응답', 'answered'])
+        ans, silent = h.counted(h.without_withdrawn(rs))
+        self.assertEqual((len(ans), len(silent)), (1, 0))
+        h.run(self.d, ASK['ts'] + 9000)
+        self.assertEqual(len(self.read()), 3)                       # once
+
+    def test_stop_or_not_first_message_is_left(self):               # review r1 M2, M3
+        self.put(h.LOG, ASK)
+        self.put(h.MESSAGES, dict(IN, text='이제 이런 설문은 안 받을게요. 좋은 점 아쉬운 점 없어요'))
+        h.run(self.d, ASK['ts'] + 600)
+        self.assertFalse([r for r in self.read() if r['status'] == 'answered'])
+        d2 = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d2, 'logs'))
+        self.d = d2
+        self.put(h.LOG, ASK)
+        self.put(h.MESSAGES, dict(IN, id='m2', ts=IN['ts'] + 60, text='결제가 거절돼 불편해요, 다시 발급해 주세요'),
+                 dict(IN, id='m1', text='두부 결제서 주세요'))        # out of order in the file: sorted by time
+        h.run(self.d, ASK['ts'] + 600)
+        self.assertFalse([r for r in self.read() if r['status'] == 'answered'])
+
+    def test_model_answer_later_not_counted_twice(self):           # review r1 M4
+        rs = [ASK, {'ts': IN['ts'], 'status': 'answered', 'customer': '장준호-b547', 'asked_ts': ASK['ts'],
+                    'by': 'survey_harness', 'answer': 'x'},
+              {'ts': ASK['ts'] + 900, 'status': 'answered', 'customer': '장준호-b547', 'answer': 'y'}]
+        ans, _ = h.counted(rs)
+        self.assertEqual([r['answer'] for r in ans], ['y'])
 
     def test_contact_hidden(self):
         self.put(h.LOG, ASK)

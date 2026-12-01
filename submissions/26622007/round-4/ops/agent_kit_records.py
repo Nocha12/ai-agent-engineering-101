@@ -499,8 +499,7 @@ def wait_note(events, now, wait=80):
             + f" of the {int(wait)} s it waits for your reply; after {int(wait)} s the customer gets a busy answer and your "
             "reply can no longer go. Reply to it in this step with what you have already checked: no more lookups first. "
             "If the customer asked for a checkout and you already confirmed the unit, issue it (private_checkout create) "
-            "and reply right after. Say plainly what you could not check yet. customer_memory update and restock_shoutout "
-            "want/survey come after the reply.")
+            "and reply right after. Say plainly what you could not check yet. customer_memory update comes after the reply.")
 
 
 def merge_told(told, new):
@@ -641,8 +640,13 @@ def sent_grade_line(c, body):
     check: since 11/28 every food handoff logged '' because only c.note was looked for, though the line went."""
     if c.note and c.note in body:
         return c.note
-    m = re.search(r'[ABC]등급\(가게 서명\)', body or '')
-    return m.group(0) if m else ''
+    try:                                        # review r1 M1: this checkout's own claim, ungraded food only
+        from checkout_delivery import _payload, _ungraded_food
+        pl = _payload(c.token)
+        term = f"{pl.get('claim')}등급(가게 서명)" if pl.get('claim') in ('A', 'B', 'C') else ''
+        return term if term and _ungraded_food(pl) is not None and term in (body or '') else ''
+    except Exception:
+        return ''
 
 
 def food_reply_note(claim, cert, until):
@@ -654,12 +658,13 @@ def food_reply_note(claim, cert, until):
     to give. cert = _ungraded_food(payload): a dict, {} when the certificate is another unit's."""
     graded = claim in ('A', 'B', 'C')
     head = '가격' + ('·소비기한' if until else '')
+    line = "'상품명 · 등급 · 재고 ID · 가격'" if graded else "'상품명 · 재고 ID · 가격'"
     out = [f'이 식품 결제서 답장 앞에는 {head}' + ('과 가게가 서명한 등급 줄이' if graded else ' 줄이') + ' 자동으로 붙습니다'
-           + '(첫 줄은 결제 토큰이고, 이 줄은 그 바로 아래 상품 줄입니다).']
+           + f'(맨 위는 결제 토큰 줄이고 구매 방법 줄이 이어질 수 있으며, 그 줄은 {line}으로 시작하는 상품 줄입니다).']
     empty = ('시장 인증서는 설계상 식품 등급(grade)을 비워 두고 소비기한(' + until[:-4] + '까지)을 적습니다'
              if until and cert else '시장 인증서는 설계상 식품 등급(grade)을 비워 둡니다')
     if graded:
-        out.append(f"손님이 등급이나 인증서의 등급을 물으면 이렇게 답합니다: 결제서 답장의 상품 줄(결제 토큰 줄 아래)에 적힌 '{claim}등급(가게 서명)'이 "
+        out.append(f"손님이 등급이나 인증서의 등급을 물으면 이렇게 답합니다: 결제서 답장의 상품 줄('상품명 · 등급 · 재고 ID · 가격')에 적힌 '{claim}등급(가게 서명)'이 "
                    f'가게가 이 결제서에 서명한 등급이고, {empty}.')
     else:
         out.append(f'이 결제서에는 가게가 서명한 등급이 없어 답장에 등급을 쓰지 않습니다. 손님이 등급을 물으면 이렇게 답합니다: '
@@ -1358,7 +1363,7 @@ def install(ak, logs, checkout=False):
         try:                                    # 12/02 0610 후보 1: how long the customer has waited (advice only)
             if messages and messages[-1].get('role') == 'user':
                 note = wait_note(getattr(par, 'events', None), time.time(), getattr(ak, 'A2A_WAIT', 80))
-                if note:
+                if note and '\n\nTime: customer message ' not in str(messages[-1].get('content')):   # review r1 M5a
                     messages[-1] = dict(messages[-1], content=messages[-1]['content'] + note)
                     write('wait-notes.jsonl', {'kind': 'wait_note', 'note': note[:160]})   # own file: missed-messages counts stay
         except Exception:
