@@ -248,13 +248,15 @@ def _fit_view(v, limit):
 # W-20261201-1250 (12/1 12:19 62e52c37; 6465 and 8165 the same checkout paid twice): a customer who says 오류 after a
 # checkout hears this once, in the reply's own words (not a separate message)
 PAY_LINE = '이미 보낸 결제가 체인에 있으면 다시 결제하지 마세요.'
-PAY_ERR = re.compile(r'오류|에러|error|실패|결제.{0,10}안 ?(돼|되|됩|넘어)', re.I)   # r2 M3: 결제가 안 돼요
+# r2 M3 / r3 M2: 결제가 안 돼요, 막혔어요, 반영이 안 됐어요; not 오류 없이 / 에러 없이
+PAY_ERR = re.compile(r'(오류|에러|error)(?! ?없)|실패|failed|결제.{0,10}(안 ?(돼|되|됩|넘어|먹)|막혔|끊겼)|반영이? ?안', re.I)
 PAY_ORDER = re.compile(r'[A-Za-z0-9-]{1,80}')
 # r1 I1: the customer's kit refused the checkout (12/1: 28 of 52 same-terms reissues followed one): a fresh checkout
 # r2 I1/M2: a refusal word next to 서명/결제서/checkout/signature (not 가격이 예산에 맞지 않네요, 검증된 상품인가요)
 _RF_WHO = r'(서명|결제서|checkout|signature|jwt)'
-_RF_WHAT = r'(거절|불일치|안 ?맞|맞지 ?않|유효하지 ?않|아니(래|라|에|랍)|위조|invalid|mismatch|reject|not (valid|signed))'
-REFUSED = re.compile(_RF_WHO + r'.{0,20}' + _RF_WHAT + '|' + _RF_WHAT + r'.{0,20}' + _RF_WHO
+_RF_WHAT = (r'(거절|거부|불일치|안 ?맞|맞지 ?않|유효하지 ?않|아니래|아니랍|위조|검증|확인이? ?안|실패|틀리|틀렸|달라|다르|잘못|'
+            r'invalid|mismatch|reject|verif|fail|bad|wrong|not (valid|signed))')
+REFUSED = re.compile(_RF_WHO + r'[^.,?!]{0,12}' + _RF_WHAT + '|' + _RF_WHAT + r'[^.,?!]{0,12}' + _RF_WHO
                      + r'|(서명|signature).{0,12}(오류|에러|error)', re.I)
 CLAIMED = re.compile(r"says it is '([^'\"]{1,60})'")
 
@@ -286,10 +288,9 @@ def held_result(r, now=None, wanted=None):
     if isinstance(r, dict) and r.get('code') in ('payment_pending', 'payment_check_unavailable'):
         o = r.get('order')
         o = o if isinstance(o, str) and PAY_ORDER.fullmatch(o) else None
-        why = r.get('reason') if r.get('reason') in ('paid', 'order_open', 'sold') else None
+        why = r.get('reason') if r.get('reason') in ('paid', 'order_open') else None
         what = ('낸 결제가 이미 체인에 들어왔습니다' if why == 'paid' else '연 시장 주문이 아직 열려 있습니다(결제 진행 중)'
-                if why == 'order_open' else '낸 결제는 이미 결제되어 판매가 끝났습니다(손님이 하나 더 원한다고 분명히 말하면 그 '
-                '메시지에서 다시 냅니다)' if why == 'sold' else '결제가 들어왔는지 지금 확인할 수 없습니다')
+                if why == 'order_open' else '결제가 들어왔는지 지금 확인할 수 없습니다')
         until = r.get('until')
         return {'ok': False, 'code': r['code'], 'order': o, 'reason': why,
                 'until_kst': held_kst(until) if why == 'order_open' else None,
@@ -1272,8 +1273,7 @@ def install(ak, logs, checkout=False):
                          if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer', 'fresh', 'said_error')},
                         inquiry_task=ev.task, task=str(ev.task), **({'order': order} if order else {}),
                         **({'buyer': said.group(1)} if said else {}),
-                        **({'fresh': True} if REFUSED.search(str(getattr(ev, 'text', '') or '')) else {}),
-                        **({'said_error': True} if PAY_ERR.search(str(getattr(ev, 'text', '') or '')) else {}))
+                        **({'fresh': True} if REFUSED.search(str(getattr(ev, 'text', '') or '')) else {}))
         if ev is not None:
             try:
                 out = call(self, name, args)

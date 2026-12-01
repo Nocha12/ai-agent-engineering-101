@@ -779,7 +779,7 @@ def sold_already(d, e):
         if r.get("event") != "settled" or str(r.get("tx_hash") or "").lower() == tx:
             continue
         if (unit and r.get("unit") == unit) or (dg and str(r.get("digest_hex") or "").lower() == dg):
-            return {"ts": r.get("ts"), "order": r.get("order"), "checkout_order": None, "tx_hash": r.get("tx_hash")}
+            return {"ts": r.get("ts"), "order": r.get("order"), "checkout_order": r.get("order"), "tx_hash": r.get("tx_hash")}
     return None
 
 

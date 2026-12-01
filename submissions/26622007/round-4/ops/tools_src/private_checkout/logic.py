@@ -1,6 +1,6 @@
 """private_checkout - a sealed (private) checkout for one unit we really hold, and the settle that follows it.
 
-op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?, fresh?, said_error?}
+op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?, fresh?}
   W-20261201-1250: an inquiry with a checkout for the same SKU from the last 15 min gets no new one while money with
   that checkout's digest came in or the buyer (the name the A2A message claims, set by the wrapper) has an open market
   order since it (code payment_pending; payment_check_unavailable when that cannot be read); else the same checkout
@@ -69,7 +69,6 @@ PAY_SCAN_BUDGET = 15         # s for the whole chain read (live 12/1: 60 s back 
 PAY_SCAN_WINDOW = 420        # s: the chain is read back this far at most (a payment comes seconds after its market
                              # order and an order lives 600 s: older ones are the open-order check's)
 RESEND_SPAN = 120            # s: an earlier checkout handed back again only with 3 of its 5 min of hold left (r1 M5)
-SOLD_SPAN = 600              # s: r2 M1, a customer saying 오류 this long after their checkout sold hears it sold
 ORDER_FRESH = 120            # s: an open market order counts only this young (r1 M1: orders name no shop; a payment
                              # comes seconds after its order, and the chain read covers one already paid)
 PAY_TEXT = ('이 문의에 앞서 낸 결제서({order})로 {what}. 새 결제서를 내지 않습니다. 손님께 결제를 확인하고 있다고 답하고, '
@@ -753,13 +752,6 @@ def create(args, kit):
     holder0 = str(holder) if holder else None
     rows0 = _lines(_p(kit, LOG)) if holder0 else []
     prior = _prior_checkouts(rows0, holder0, sku, now, inv) if holder0 else []
-    if holder0 and args.get('said_error') is True:   # r2 M1: their first checkout sold (its unit left), they say 오류
-        sold = [r for r in _prior_checkouts(rows0, holder0, sku, now) if now - r['ts'] < SOLD_SPAN
-                and not unit_now(inv, r.get('unit'))]
-        if sold:
-            o = str(sold[-1].get('order'))
-            return {'ok': False, 'code': 'payment_pending', 'reason': 'sold', 'order': o,
-                    'error': PAY_TEXT.format(order=o, what='낸 결제는 이미 결제되어 판매가 끝났습니다')}
     if prior:                                        # W-20261201-1250: see PAY_TEXT
         pend = payment_pending(kit, args, rows0, prior, now)
         if pend is not None:

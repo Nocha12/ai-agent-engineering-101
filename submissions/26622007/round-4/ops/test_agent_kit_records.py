@@ -182,15 +182,21 @@ def main():
     assert rec.held_result({'ok': False, 'code': 'payment_pending', 'order': 'o-1; drop', 'reason': 'x'})['order'] is None
     assert rec.pay_error_line('Maroo에서 오류가 나고 아무것도 사지 못했소', '결제서 다시 보냅니다.') == rec.PAY_LINE + '\n'
     for yes in ('결제서 서명이 가게 지갑과 맞지 않아 거절됐어요', '서명 불일치라고 나와요', '서명이 안 맞아요', '서명 오류가 납니다',
-                '결제서가 유효하지 않대요', '가게 서명이 아니래요', 'checkout rejected: signature mismatch'):
+                '결제서가 유효하지 않대요', '가게 서명이 아니래요', 'checkout rejected: signature mismatch',
+                '서명 검증 실패', '결제서 검증에 실패했어요', '결제서가 검증이 안 돼요', 'signature verification failed',
+                'signature check failed', 'bad signature', '서명이 틀렸대요', '서명이 달라요', '서명이 잘못됐대요',
+                '결제서 거부됐어요', '서명 확인이 안 돼요'):
         assert rec.REFUSED.search(yes), yes
     for no in ('새 서명 결제서를 보내주시오', '검증된 상품인가요?', '등급 검증서 있어요?', '가격이 예산에 맞지 않네요',
-               '거절할게요, 너무 비싸요', 'invalid grade?', 'Maroo에서 오류가 나고 못 샀어요. 결제서 다시 주세요'):
+               '거절할게요, 너무 비싸요', 'invalid grade?', 'Maroo에서 오류가 나고 못 샀어요. 결제서 다시 주세요',
+               '결제서 받았어요. 근데 가격이 맞지 않네요', '결제서 보내주세요. 아니라면 시장에서 살게요',
+               '결제서 가격이 아니라 등급이 궁금해요', '검증된 상품인가요? 결제서 주세요'):
         assert not rec.REFUSED.search(no), no
-    for yes in ('결제가 안 돼요', '결제가 안 됩니다', '결제했는데 안 넘어가요', '결제 오류'):
+    for yes in ('결제가 안 돼요', '결제가 안 됩니다', '결제했는데 안 넘어가요', '결제 오류', '결제했는데 반영이 안 됐어요',
+                '결제 막혔어요', '결제가 안 먹혀요', 'payment failed', 'Maroo에서 오류가 나고 못 샀어요'):
         assert rec.PAY_ERR.search(yes), yes
-    ps = rec.held_result({'ok': False, 'code': 'payment_pending', 'reason': 'sold', 'order': 'o-1', 'error': 'RAW'})
-    assert ps['reason'] == 'sold' and '판매가 끝났습니다' in ps['error'] and 'RAW' not in str(ps), ps
+    for no in ('오류 없이 잘 받았어요', '에러 없죠?', '두부 있나요'):
+        assert not rec.PAY_ERR.search(no), no
     po = rec.held_result({'ok': False, 'code': 'payment_pending', 'reason': 'order_open', 'order': 'o-1', 'until': 1796095751,
                           'market_order': 'o-kk'})
     assert po['until_kst'] and po['market_order'] == 'o-kk' and '결제 진행 중' in po['error'], po

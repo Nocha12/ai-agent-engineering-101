@@ -545,9 +545,9 @@ def test(run, kit):
         sold = run(dict(pa, unit='u-pp2', order='t-pp-5', price=80000, _inventory=dict(pinv, units=[up2]),
                         _chain_paid=[{'input': dg1, 'ok': True, 'tx': '0x' + '5' * 64}]), kit)
         assert sold['ok'] and sold['order'] == 't-pp-5', sold
-        # r2 M1: the first checkout sold (its unit left the inventory) and the customer says 오류: no sibling unit
-        sib = run(dict(pa, unit='u-pp2', order='t-pp-7', price=80000, said_error=True, _inventory=dict(pinv, units=[up2])), kit)
-        assert sib.get('code') == 'payment_pending' and sib.get('reason') == 'sold', sib
+        # review-r3 I1: the live t-pp-5 of the same inquiry is resent, never hidden behind the sold t-pp (u-pp gone)
+        sib = run(dict(pa, unit='u-pp2', order='t-pp-7', price=80000, _inventory=dict(pinv, units=[up2])), kit)
+        assert sib['ok'] and sib.get('reused') and sib['order'] == 't-pp-5', sib
         # r1 M2: the ledger's paid_unsettled line names the checkout: paid, whatever the chain read says
         ow = run(dict(pa, order='t-pp-6', _payments=[{'kind': 'paid_unsettled', 'checkout_order': 't-pp',
                                                       'tx_hash': '0x' + '8' * 64}]), kit)
