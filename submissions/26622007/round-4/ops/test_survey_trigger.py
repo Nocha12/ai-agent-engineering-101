@@ -507,6 +507,11 @@ class Correct(unittest.TestCase):
         got = [json.loads(x) for x in open(os.path.join(d, st.LOG), encoding='utf-8')]
         self.assertEqual([r['status'] for r in got], ['asked', 'withdrawn'])
         self.assertFalse(st.asked_today('강순옥-a520', None, got, {}, t + 1800))
+        # 03:07 the harness wrote 무응답 for it before the correction: that row goes too, another 무응답 stays
+        silent = [{'ts': t + 7221, 'status': '무응답', 'asked_ts': t, 'customer': '강순옥-a520'},
+                  {'ts': t + 7221, 'status': '무응답', 'asked_ts': t + 1, 'customer': '김씨-0001'}]
+        left = sh.without_withdrawn(got[:1] + silent + got[1:])
+        self.assertEqual([(r['status'], r['customer']) for r in left], [('무응답', '김씨-0001')])
 
 
 class Wiring(unittest.TestCase):

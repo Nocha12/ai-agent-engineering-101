@@ -114,8 +114,12 @@ def report(rs, now):
 def without_withdrawn(rs):
     """An ask whose reply never went (ops/survey_trigger.py withdraw) is neither an ask nor a 무응답."""
     gone = {(r.get('ref'), r.get('asked_ts')) for r in rs if r.get('status') == 'withdrawn'}
+    # 12/02 survey3: an ask corrected as never sent (reason not_sent) loses the 무응답 row written before the correction
+    void = {(r.get('customer'), r.get('asked_ts')) for r in rs
+            if r.get('status') == 'withdrawn' and r.get('reason') == 'not_sent'}
     return [r for r in rs if r.get('status') != 'withdrawn'
-            and not (r.get('status') == 'asked' and (r.get('ref'), r.get('ts')) in gone)]
+            and not (r.get('status') == 'asked' and (r.get('ref'), r.get('ts')) in gone)
+            and not (r.get('status') == '무응답' and (r.get('customer'), r.get('asked_ts')) in void)]
 
 
 def run(root='.', now=None):
