@@ -961,6 +961,23 @@ def install(ak, logs, checkout=False):
     def conv_key(ev):
         return str(getattr(ev, 'task', None) or getattr(ev, 'id', ''))
 
+    def sold_out_here(ev):
+        """12/02 (4): the SKU this run found sold out for this customer, else None. A named mark (restock_shoutout
+        want) only for its own customer; a stock answer of count 0 only when this run serves this conversation alone."""
+        marks = list(getattr(par, 'sold_out', None) or ())
+        if not marks or ev is None:
+            return None
+        key = survey_trigger.customer_key(getattr(ev, 'frm', None))
+        mine = [sku for who, sku in marks if who and key and who == key]
+        if mine:
+            return mine[-1]
+        convs = {survey_trigger.conversation(conv_key(e)) for e in (getattr(par, 'events', None) or [])
+                 if getattr(e, 'kind', None) == 'a2a'}
+        if convs != {survey_trigger.conversation(conv_key(ev))}:
+            return None
+        anon = [sku for who, sku in marks if not who]
+        return anon[-1] if anon else None
+
     def mine_only():
         try:                                    # a copy: other threads add and answer messages meanwhile (r2 M1)
             ids = [e.id for e in list(par.mind.pending.values())
@@ -1147,6 +1164,22 @@ def install(ak, logs, checkout=False):
                 if got:
                     effective = dict(effective, text=str(effective.get('text') or '').rstrip() + got[0])
                     asked = got[1]
+                elif not live and not issued:
+                    # 12/02 owner 1202 (1): the reply right after the one that carried this conversation's checkout;
+                    # (4): this run found the item asked for sold out and no checkout goes. Same limits (take_now).
+                    path, sku = None, None
+                    if survey_trigger.checkout_reply_before(logs.parent, str(getattr(ev, 'task', '') or ''),
+                                                            getattr(ev, 'id', None)):
+                        path = 'after_checkout'
+                    else:
+                        sku = sold_out_here(ev)
+                        path = 'sold_out' if sku else None
+                    got = survey_trigger.take_now(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
+                                                  str((effective or {}).get('text') or ''), getattr(ev, 'text', ''),
+                                                  path, checkout_now=live, sku=sku) if path else None
+                    if got:
+                        effective = dict(effective, text=str(effective.get('text') or '').rstrip() + got[0])
+                        asked = got[1]
         except Exception:
             asked = None
         out = reply(self, effective)
@@ -1192,6 +1225,7 @@ def install(ak, logs, checkout=False):
     def run_seen(self, events):
         seen.mind, seen.taken, seen.readded = self, list(events or []), set()   # the run's first prompt is cut too (r5 M2)
         par.stock_at, par.told, par.asked, par.calls = 0, {}, set(), 0
+        par.sold_out = []                       # 12/02 (4): (customer or None, sku) sold out in this run
         par.events, par.slept_back = list(events or []), False
         par.deadline = time.time() + 60 * float((getattr(self, 'agent', None) or {}).get('run_minutes') or 8)   # as the kit's run (r3 M2)
         # every run that serves a customer starts with a live stock lookup
@@ -1500,6 +1534,12 @@ def install(ak, logs, checkout=False):
             pass
         try:
             _record_call(self, name, args, out)
+        except Exception:
+            pass
+        try:                                    # 12/02 (4): the item asked for has no stock (survey_trigger.sold_out)
+            so = survey_trigger.sold_out(name, args, out) if survey_trigger is not None else None
+            if so and isinstance(getattr(par, 'sold_out', None), list):
+                par.sold_out.append(so)
         except Exception:
             pass
         try:                                    # what the model reads of the stock in this run (the reply check's base)

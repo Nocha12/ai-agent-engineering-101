@@ -17,6 +17,13 @@ customer who says no once gets one re-offer and usually leaves, so the second no
    - anyone else: take_for_reply() is called by the kit (ops/agent_kit_records.py) right before a reply goes to that
      customer (named: any conversation; anonymous: the same conversation) and puts the sentence at the very end.
      Never in a reply that carries a checkout: the checkout always comes first, the survey in a later reply.
+2b. 12/02 (owner 1202, 대표님 다섯 조건 ①·④): two more moments decided in the kit's own reply, take_now():
+   - after_checkout: the reply right after the one that carried a checkout in the same conversation
+     (checkout_reply_before(): its delivery_bound row in logs/checkouts.jsonl, that reply out in logs/messages.jsonl,
+     and no other reply of the conversation since);
+   - sold_out: a reply in which the item the customer asked for showed no stock (sold_out(): restock_shoutout op
+     want recorded a lost deal, or check_item_inventory {sku} answered count 0) and no checkout goes.
+   Neither ever goes in a reply that carries a checkout.
 3. Limits, all paths together: one ask a customer a day (an anonymous conversation once), never after a stop
    (shoutout.json opt_out, or a survey.jsonl opt_out row), never in the same reply as the customer's own stop.
 
@@ -344,6 +351,98 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
                 f.write(json.dumps(row, ensure_ascii=False) + '\n')
         except OSError:
             return None                                 # not counted anywhere: not asked
+    return '\n\n' + SURVEY_Q, row
+
+
+NOW_PATHS = ('after_checkout', 'sold_out')
+
+
+def checkout_reply_before(root, task, ev_id, now=None):
+    """True when the last reply of this conversation carried a checkout and this reply (ev_id) is the very next one.
+    The checkout reply: the newest delivery_bound row of the conversation (logs/checkouts.jsonl) that could go
+    (can_attach_at_issue_return, no delivery_waived) and went (its id out in logs/messages.jsonl), within
+    NEXT_REPLY_TTL; no other reply of the conversation after it."""
+    now = time.time() if now is None else now
+    conv = conversation(task)
+    if not conv:
+        return False
+    root = str(root)
+    rows = _tail_rows(os.path.join(root, 'logs/checkouts.jsonl'), CHECKOUTS_TAIL)
+    bound = [r for r in rows if r.get('event') == 'delivery_bound' and isinstance(r.get('message_id'), str) and r.get('task')
+             and conversation(r['task']) == conv]
+    if not bound:
+        return False
+    last = max(bound, key=lambda r: _num(r.get('ts')))
+    mid, t = last['message_id'], _num(last.get('ts'))
+    if mid == ev_id or not (0 <= now - t < NEXT_REPLY_TTL):
+        return False
+    outs = [m for m in _tail_rows(os.path.join(root, 'logs/messages.jsonl'), MSGS_TAIL)
+            if m.get('dir') == 'out' and m.get('task') and conversation(m['task']) == conv and _num(m.get('ts')) >= t - 5]
+    went = [m for m in outs if m.get('id') == mid]
+    # the kit logs the model's prose only (the middleware adds the checkout to the HTTP answer): the reply went (its id
+    # out) and the checkout could go with it (bound while the inquiry was open, never waived)
+    if not went or last.get('can_attach_at_issue_return') is False or any(
+            r.get('event') == 'delivery_waived' and r.get('message_id') == mid for r in rows):
+        return False
+    last_out = max(_num(m.get('ts')) for m in went)
+    return not any(m.get('id') != mid and _num(m.get('ts')) > last_out for m in outs)
+
+
+def sold_out(name, args, out):
+    """(customer or None, sku) when this tool answer says the item asked for has no stock, else None.
+    restock_shoutout op want answers lost_deal_recorded only when the shop has none (a named customer);
+    check_item_inventory {sku} answers count 0 with no unit (anyone)."""
+    if not isinstance(args, dict) or not isinstance(out, dict) or not out.get('ok'):
+        return None
+    res = out.get('result')
+    if not isinstance(res, dict) or res.get('ok') is False:
+        return None
+    sku = args.get('sku') if isinstance(args.get('sku'), str) and args.get('sku').strip() else None
+    if not sku:
+        return None
+    if name == 'restock_shoutout' and args.get('op') == 'want' and res.get('lost_deal_recorded') is True:
+        who = res.get('customer') if isinstance(res.get('customer'), str) else customer_key(args.get('customer'))
+        return (who or None, sku.strip()[:40])
+    if name == 'check_item_inventory' and type(res.get('count')) is int and res['count'] == 0 and not res.get('items'):
+        return (None, sku.strip()[:40])
+    return None
+
+
+def _paid(root, conv):
+    return any(isinstance(r.get('checkout_order'), str) and conversation(r['checkout_order']) == conv and r.get('tx_hash')
+               for r in _tail_rows(os.path.join(str(root), 'logs/sales.jsonl'), SALES_TAIL))
+
+
+def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sku=None):
+    """(line, ask row) for the two moments of 12/02 (path: after_checkout or sold_out) under the same limits as
+    take_for_reply(); else None. Never in a reply that carries a checkout (checkout_now). The ask row is written first
+    (under LOCK): a reply that then fails is withdrawn()."""
+    now = time.time() if now is None else now
+    if path not in NOW_PATHS or checkout_now:
+        return None
+    if SURVEY_Q in str(text or '') or APP in str(frm or '') or is_stop(said):
+        return None
+    if len(str(text or '')) > TEXT_ROOM:
+        return None
+    name, conv = customer_key(frm), conversation(task)
+    if not name and not conv:
+        return None
+    shout = _shoutout(root)
+    if shout is None:
+        return None                                     # opt_out unreadable: ask nothing
+    with LOCK:
+        survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
+        if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
+            return None
+        kind = '산' if path == 'after_checkout' and conv and _paid(root, conv) else '안 산'
+        row = {'ts': int(now), 'status': 'asked', 'customer': name or '(익명)', 'conversation': None if name else conv,
+               'kind': kind, 'sku': sku, 'item': None, 'channel': 'next_reply', 'path': path,
+               'ref': '%s:%s:%d' % (path, name or conv, int(now))}
+        try:
+            with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
+                f.write(json.dumps(row, ensure_ascii=False) + '\n')
+        except OSError:
+            return None
     return '\n\n' + SURVEY_Q, row
 
 

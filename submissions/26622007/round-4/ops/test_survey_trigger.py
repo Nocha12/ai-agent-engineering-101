@@ -229,6 +229,113 @@ class Reply(unittest.TestCase):
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0 + 60))   # still the day's one
 
 
+class NowPaths(unittest.TestCase):
+    """12/02 owner 1202: (1) the reply right after the one that carried a checkout, (4) a reply that ends on a sold-out
+    item with no checkout. Same limits as every other path: one a day, opt_out, never in a checkout reply."""
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.d, 'logs'))
+
+    def put(self, name, *rows):
+        with open(os.path.join(self.d, 'logs', name), 'a', encoding='utf-8') as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+    def log(self):
+        p = os.path.join(self.d, st.LOG)
+        return [json.loads(x) for x in open(p, encoding='utf-8')] if os.path.exists(p) else []
+
+    def checkout_reply(self, task='t1', mid='m1', ts=T0 - 60, sent=True, live=True):
+        self.put('checkouts.jsonl', {'event': 'issued', 'order': task, 'ts': ts - 1, 'buyer': '김씨-0001'},
+                 {'event': 'delivery_bound', 'task': task, 'message_id': mid, 'order': task, 'issued_at': ts - 1,
+                  'can_attach_at_issue_return': live, 'ts': ts})
+        if sent:                                    # the kit logs the model's prose only, the checkout is added later
+            self.put('messages.jsonl', {'dir': 'out', 'id': mid, 'kind': 'a2a', 'task': task,
+                                        'text': '두부 B 결제서예요.', 'data': None, 'ts': ts + 5})
+
+    def test_the_very_next_reply_after_a_checkout_reply(self):
+        self.checkout_reply()
+        self.assertTrue(st.checkout_reply_before(self.d, 't1', 'm2', T0))
+        self.assertTrue(st.checkout_reply_before(self.d, 't1-2', 'm2', T0))          # a reissue of the same conversation
+        self.assertFalse(st.checkout_reply_before(self.d, 't2', 'm2', T0))           # another conversation
+        self.assertFalse(st.checkout_reply_before(self.d, 't1', 'm1', T0))           # the checkout reply itself
+        self.assertFalse(st.checkout_reply_before(self.d, 't1', 'm2', T0 + st.NEXT_REPLY_TTL))
+        self.put('messages.jsonl', {'dir': 'out', 'id': 'm2', 'kind': 'a2a', 'task': 't1', 'text': '네', 'ts': T0 - 30})
+        self.assertFalse(st.checkout_reply_before(self.d, 't1', 'm3', T0))           # not the next one any more
+
+    def test_a_checkout_that_never_went_out_is_not_a_checkout_reply(self):
+        self.checkout_reply(sent=False)
+        self.assertFalse(st.checkout_reply_before(self.d, 't1', 'm2', T0))           # the reply never went
+        self.checkout_reply('t2', 'm5', live=False)
+        self.assertFalse(st.checkout_reply_before(self.d, 't2', 'm6', T0))           # bound after the inquiry closed
+        self.checkout_reply('t3', 'm7')
+        self.put('checkouts.jsonl', {'event': 'delivery_waived', 'task': 't3', 'message_id': 'm7', 'ts': T0 - 50})
+        self.assertFalse(st.checkout_reply_before(self.d, 't3', 'm8', T0))           # waived: it did not go
+
+    def test_after_checkout_asks_once_with_the_same_sentence_at_the_end(self):
+        self.checkout_reply()
+        got = st.take_now(self.d, FROM % '김씨-0001', 't1', '네, 천천히 보세요.', '고민해 볼게요', 'after_checkout', T0)
+        self.assertEqual(got[0], '\n\n' + st.SURVEY_Q)
+        r = got[1]
+        self.assertEqual((r['status'], r['channel'], r['path'], r['kind'], r['customer']),
+                         ('asked', 'next_reply', 'after_checkout', '안 산', '김씨-0001'))
+        self.assertEqual([x['status'] for x in self.log()], ['asked'])
+        # one a day, every path together
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't7', '네', '', 'sold_out', T0 + 60))
+        with open(os.path.join(self.d, st.PENDING), 'w', encoding='utf-8') as f:
+            json.dump({'pending': [{'ref': 'sale:o9', 'kind': '산', 'customer': '김씨-0001', 'conversation': 't1',
+                                    'ts': T0 + 30}]}, f)
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0 + 90))
+        self.assertTrue(st.take_now(self.d, FROM % '김씨-0001', 't1', '네', '', 'after_checkout', T0 + 86400 + 1))
+
+    def test_a_paid_conversation_is_kind_bought(self):
+        self.checkout_reply()
+        self.put('sales.jsonl', {'ts': T0 - 20, 'order': 'o1', 'checkout_order': 't1', 'tx_hash': '0x1'})
+        got = st.take_now(self.d, FROM % '김씨-0001', 't1', '잘 받으셨어요?', '', 'after_checkout', T0)
+        self.assertEqual(got[1]['kind'], '산')
+
+    def test_never_with_a_checkout_or_a_stop_or_an_opt_out(self):
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't1', '결제서예요', '', 'sold_out', T0, checkout_now=True))
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't1', '네', '그만 보내세요', 'sold_out', T0))
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't1', '네 ' + st.SURVEY_Q, '', 'sold_out', T0))
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't1', 'x' * 1300, '', 'sold_out', T0))
+        self.assertIsNone(st.take_now(self.d, 'a person in your app', 't1', '네', '', 'sold_out', T0))
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't1', '네', '', 'second_no', T0))   # no other paths
+        self.put('survey.jsonl', {'ts': T0 - 9 * 86400, 'status': 'opt_out', 'customer': '최씨-0002'})
+        self.assertIsNone(st.take_now(self.d, FROM % '최씨-0002', 't2', '네', '', 'sold_out', T0))
+        with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
+            json.dump({'customers': {'한씨-0003': {'opt_out': T0 - 10}, '오씨-0004': {'survey_asked': T0 - 100}}}, f,
+                      ensure_ascii=False)
+        self.assertIsNone(st.take_now(self.d, FROM % '한씨-0003', 't3', '네', '', 'sold_out', T0))
+        self.assertIsNone(st.take_now(self.d, FROM % '오씨-0004', 't4', '네', '', 'sold_out', T0))   # contact_book asked today
+        with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
+            f.write('{broken')
+        self.assertIsNone(st.take_now(self.d, FROM % '정씨-0005', 't5', '네', '', 'sold_out', T0))   # opt_out unreadable
+        self.assertEqual(self.log()[1:], [])
+
+    def test_sold_out_anonymous_once_per_conversation(self):
+        got = st.take_now(self.d, ANON, 't-a', '지금은 없어요.', '두부 있어요?', 'sold_out', T0, sku='두부')
+        self.assertEqual((got[1]['customer'], got[1]['conversation'], got[1]['kind'], got[1]['path'], got[1]['sku']),
+                         ('(익명)', 't-a', '안 산', 'sold_out', '두부'))
+        self.assertIsNone(st.take_now(self.d, ANON, 't-a-2', '네', '', 'sold_out', T0 + 10))
+        self.assertTrue(st.take_now(self.d, ANON, 't-b', '네', '', 'sold_out', T0 + 10))   # another anonymous conversation
+
+    def test_sold_out_read_from_the_tool_answers(self):
+        want = {'ok': True, 'result': {'ok': True, 'customer': '김씨-0001', 'want': '두부', 'lost_deal_recorded': True}}
+        self.assertEqual(st.sold_out('restock_shoutout', {'op': 'want', 'customer': '김씨-0001', 'sku': '두부'}, want),
+                         ('김씨-0001', '두부'))
+        self.assertIsNone(st.sold_out('restock_shoutout', {'op': 'want', 'customer': '김씨-0001', 'sku': '두부'},
+                                      {'ok': True, 'result': {'ok': False, 'in_stock': 2}}))   # it is in stock
+        self.assertIsNone(st.sold_out('restock_shoutout', {'op': 'bought', 'sku': '두부'}, want))
+        zero = {'ok': True, 'result': {'ok': True, 'sku': 'G9', 'count': 0, 'items': []}}
+        self.assertEqual(st.sold_out('check_item_inventory', {'sku': 'G9'}, zero), (None, 'G9'))
+        self.assertIsNone(st.sold_out('check_item_inventory', {'sku': 'G9'},
+                                      {'ok': True, 'result': {'ok': True, 'sku': 'G9', 'count': 2, 'items': [{'sku': 'G9'}]}}))
+        self.assertIsNone(st.sold_out('check_item_inventory', {}, {'ok': True, 'result': {'ok': True, 'skus': []}}))
+        self.assertIsNone(st.sold_out('check_item_inventory', {'sku': 'G9'}, {'ok': False, 'error': 'x'}))
+        self.assertIsNone(st.sold_out('private_checkout', {'sku': 'G9'}, zero))
+
+
 class Wiring(unittest.TestCase):
     def test_checkout_watch_and_the_kit_call_it_without_a_checkout_reply(self):
         cw = (HERE / 'checkout_watch.py').read_text(encoding='utf-8')
@@ -238,6 +345,11 @@ class Wiring(unittest.TestCase):
         i = kit.index('survey_trigger.take_for_reply(')
         self.assertIn('checkout_now=live', kit[i:i + 600])                           # after a checkout, never before
         self.assertIn('_had_checkout(logs', kit[i:i + 600])
+        j = kit.index('survey_trigger.take_now(')                                 # 12/02 (1) and (4)
+        self.assertLess(i, j)
+        self.assertIn('not live', kit[i:j])
+        self.assertIn('survey_trigger.sold_out(name, args, out)', kit)
+        self.assertIn('par.sold_out = []', kit)
         self.assertLess(i, kit.index('out = reply(self, effective)'))
         goal = json.loads((HERE.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
         self.assertIn('그 대화의 결제서보다 먼저 붙지는 않는다', goal)
