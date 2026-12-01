@@ -962,21 +962,11 @@ def install(ak, logs, checkout=False):
         return str(getattr(ev, 'task', None) or getattr(ev, 'id', ''))
 
     def sold_out_here(ev):
-        """12/02 (4): the SKU this run found sold out for this customer, else None. A named mark (restock_shoutout
-        want) only for its own customer; a stock answer of count 0 only when this run serves this conversation alone."""
-        marks = list(getattr(par, 'sold_out', None) or ())
-        if not marks or ev is None:
-            return None
-        key = survey_trigger.customer_key(getattr(ev, 'frm', None))
-        mine = [sku for who, sku in marks if who and key and who == key]
-        if mine:
-            return mine[-1]
-        convs = {survey_trigger.conversation(conv_key(e)) for e in (getattr(par, 'events', None) or [])
-                 if getattr(e, 'kind', None) == 'a2a'}
-        if convs != {survey_trigger.conversation(conv_key(ev))}:
-            return None
-        anon = [sku for who, sku in marks if not who]
-        return anon[-1] if anon else None
+        """12/02 (4): the SKU this run recorded sold out for this message's own named customer (restock_shoutout want,
+        review r1 C1), else None."""
+        key = survey_trigger.customer_key(getattr(ev, 'frm', None)) if ev is not None else None
+        mine = [sku for who, sku in list(getattr(par, 'sold_out', None) or ()) if key and who == key]
+        return mine[-1] if mine else None
 
     def mine_only():
         try:                                    # a copy: other threads add and answer messages meanwhile (r2 M1)
@@ -1167,27 +1157,24 @@ def install(ak, logs, checkout=False):
                 elif not live and not issued:
                     # 12/02 owner 1202 (1): the reply right after the one that carried this conversation's checkout;
                     # (4): this run found the item asked for sold out and no checkout goes. Same limits (take_now).
-                    path, sku = None, None
-                    if survey_trigger.checkout_reply_before(logs.parent, str(getattr(ev, 'task', '') or ''),
-                                                            getattr(ev, 'id', None)):
-                        path = 'after_checkout'
-                    else:
-                        sku = sold_out_here(ev)
-                        path = 'sold_out' if sku else None
                     got = survey_trigger.take_now(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
                                                   str((effective or {}).get('text') or ''), getattr(ev, 'text', ''),
-                                                  path, checkout_now=live, sku=sku) if path else None
+                                                  'auto', checkout_now=live, sku=sold_out_here(ev),
+                                                  ev_id=getattr(ev, 'id', None))
                     if got:
                         effective = dict(effective, text=str(effective.get('text') or '').rstrip() + got[0])
                         asked = got[1]
         except Exception:
             asked = None
-        out = reply(self, effective)
-        if asked is not None and out != 'sent':
-            try:
-                survey_trigger.withdraw(logs.parent, asked)
-            except Exception:
-                pass
+        out = None
+        try:
+            out = reply(self, effective)
+        finally:                                # review r1 M2: a reply that raised did not go either
+            if asked is not None and out != 'sent':
+                try:
+                    survey_trigger.withdraw(logs.parent, asked)
+                except Exception:
+                    pass
         if checkout and out != 'sent' and ev is not None:
             ev.checkout_plan = None
         try:
