@@ -79,10 +79,50 @@ class Cards(unittest.TestCase):
         line, err = ns['stock_line']({KLEENEX: {'B': 18220}}, {'units': [food]}, 1400, T, None)
         self.assertIsNone(err)
 
-    def test_refresh_full_card_shows_the_goods_floor(self):
-        ns = load('tools_src/refresh_full_card/logic.py')
-        src = (OPS / 'tools_src/refresh_full_card/logic.py').read_text(encoding='utf-8')
-        self.assertIn('goods_floor(', src.split('def run', 1)[-1] if 'def run' in src else src)
+    # refresh_full_card: its forge test (tools_src/refresh_full_card/test.py) runs the card with a goods unit (B20,865)
+
+
+class Shared(unittest.TestCase):
+    def test_goods_floor_block_is_the_same_everywhere(self):
+        blocks = set()
+        for rel in ('tools_src/private_checkout/logic.py', 'tools_src/check_item_inventory/logic.py',
+                    'tools_src/write_shop_card/logic.py', 'tools_src/refresh_full_card/logic.py', 'restock_shoutout/logic.py'):
+            t = (OPS / rel).read_text(encoding='utf-8')
+            blocks.add(t[t.index('# --- shared goods floor block'):t.index('# --- end shared goods floor block')])
+        self.assertEqual(len(blocks), 1)
+
+    def test_whole_hours_and_nested_cert(self):
+        pc = load('tools_src/private_checkout/logic.py')
+        u = goods('B', 24)
+        self.assertEqual(pc['goods_floor'](u, T + 59 * 60), pc['goods_floor'](u, T))      # a floor shown now holds for the hour
+        self.assertGreater(pc['goods_floor'](u, T + 3600), pc['goods_floor'](u, T))
+        n = dict(u, supplied_at=None, cert={'cert': {'unit': 'u-g1', 'supplied_at': T - 24 * 3600}, 'sig': 'x'})
+        self.assertEqual(pc['goods_floor'](n, T), pc['goods_floor'](u, T))
+
+
+class Restock(unittest.TestCase):
+    def setUp(self):
+        self.rs = load('restock_shoutout/logic.py')
+        self.rs['PC_LOGIC'] = str(OPS / 'tools_src/private_checkout/logic.py')
+
+    def test_stock_floors_keep_the_goods_floor(self):
+        st = self.rs['stock']({'units': [goods('B', 24)]}, KLEENEX, T)
+        self.assertEqual(st['floors']['B'], 20865)
+        self.assertEqual(st['floor'], 20865)
+        food = dict(goods('B', 24), kind='food', expires_at=T + 86400)
+        self.assertEqual(self.rs['stock']({'units': [food]}, KLEENEX, T)['floors']['B'], food_floor(16020))
+
+    def test_regular_offer_never_under_the_goods_floor(self):
+        pc = self.rs['_checkout']()
+        pc['quotes_load'] = lambda path: {}
+        pc['_quotes_path'] = lambda kit: 'none'
+        pc['quote_prices'] = lambda q, sku, floors, now: {'B': 21000}
+        pc['unit_now'] = lambda inv, unit: True
+        inv = {'units': [goods('B', 24)]}
+        off = self.rs['regular_offer'](None, inv, KLEENEX, T)
+        self.assertIsNotNone(off)
+        self.assertEqual(off['floor'], 20865)
+        self.assertGreaterEqual(off['price'], 20865)
 
 
 class TissueWait(unittest.TestCase):

@@ -666,7 +666,8 @@ GOODS_STORE, GOODS_FEE = 0.005, 210
 
 
 def goods_floor(u, now):
-    """The goal (3) floor of a goods unit (a grade we do not know as B, price_ceiling's default); None for food."""
+    """The goal (3) floor of a goods unit (a grade we do not know as B, price_ceiling's default), hours held counted in
+    whole hours; None for food."""
     if not isinstance(u, dict) or u.get('kind') != 'goods':
         return None
     try:
@@ -674,11 +675,13 @@ def goods_floor(u, now):
     except (TypeError, ValueError):
         c = 0.0
     s = u.get('supplied_at')
-    if not isinstance(s, (int, float)) or isinstance(s, bool):
-        s = (u.get('cert') or {}).get('supplied_at') if isinstance(u.get('cert'), dict) else None
-    held = 0.0
+    if not isinstance(s, (int, float)) or isinstance(s, bool):         # the market nests the signed unit as cert.cert
+        c2 = u.get('cert') if isinstance(u.get('cert'), dict) else {}
+        c2 = c2.get('cert') if isinstance(c2.get('cert'), dict) else c2
+        s = c2.get('supplied_at')
+    held = 0
     if isinstance(s, (int, float)) and not isinstance(s, bool) and isinstance(now, (int, float)) and s == s:
-        held = max((float(now) - float(s)) / 3600, 0.0)
+        held = max(int((float(now) - float(s)) // 3600), 0)   # whole hours: a floor shown now is still the floor (review r1 I3)
     keep = GOODS_KEEP.get(str(u.get('grade') or 'B').upper()[:1], GOODS_KEEP['B'])
     return math.ceil((c * (1 + GOODS_STORE * held) + GOODS_FEE) / keep)
 # --- end shared goods floor block

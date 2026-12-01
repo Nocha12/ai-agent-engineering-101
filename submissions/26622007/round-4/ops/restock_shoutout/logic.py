@@ -1047,6 +1047,35 @@ def forum(kit, args):
 def post(kit, text):
     return _http(kit, 'POST', '/api/forum', {'text': text})
 
+# --- shared goods floor block (owner-1202 nonfood3, 대표님 #759 지시 8번 후속, review-nonfood M1)
+# goal (3): a non-food unit's sale floor is (cost x (1 + 0.005 x hours held) + 210) / 0.96 for A, / 0.87 for B (fee 1% and
+# the warranty refund 3% / 12%; C / 0.64 by the same rule with 35%). Callers keep the higher of it and the food floor, so a
+# goods unit is never offered under what it was before and the floor rises with storage held.
+GOODS_KEEP = {'A': 0.96, 'B': 0.87, 'C': 0.64}
+GOODS_STORE, GOODS_FEE = 0.005, 210
+
+
+def goods_floor(u, now):
+    """The goal (3) floor of a goods unit (a grade we do not know as B, price_ceiling's default), hours held counted in
+    whole hours; None for food."""
+    if not isinstance(u, dict) or u.get('kind') != 'goods':
+        return None
+    try:
+        c = max(float(u.get('cost') or 0), 0.0)
+    except (TypeError, ValueError):
+        c = 0.0
+    s = u.get('supplied_at')
+    if not isinstance(s, (int, float)) or isinstance(s, bool):         # the market nests the signed unit as cert.cert
+        c2 = u.get('cert') if isinstance(u.get('cert'), dict) else {}
+        c2 = c2.get('cert') if isinstance(c2.get('cert'), dict) else c2
+        s = c2.get('supplied_at')
+    held = 0
+    if isinstance(s, (int, float)) and not isinstance(s, bool) and isinstance(now, (int, float)) and s == s:
+        held = max(int((float(now) - float(s)) // 3600), 0)   # whole hours: a floor shown now is still the floor (review r1 I3)
+    keep = GOODS_KEEP.get(str(u.get('grade') or 'B').upper()[:1], GOODS_KEEP['B'])
+    return math.ceil((c * (1 + GOODS_STORE * held) + GOODS_FEE) / keep)
+# --- end shared goods floor block
+
 
 def stock(inv, sku, now=None):
     now = time.time() if now is None else now
@@ -1060,6 +1089,8 @@ def stock(inv, sku, now=None):
     for u in units:
         g, c = str(u.get('grade') or '?'), _num(u.get('cost'))
         f = math.ceil((c + GAS + FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99)
+        gf = goods_floor(u, now)                        # owner-1202 nonfood3 (review r1 I2): goods keep the goal (3) floor
+        f = f if gf is None else max(f, gf)
         floors[g], top = min(floors.get(g, f), f), max(top, f)
         even[g] = max(even.get(g, 0), math.ceil((c + GAS + FEE) / 0.99))   # break-even: forum_menu's cash-out trigger (dearest, as before)
     return {'count': len(units), 'name': units[0].get('name') or sku, 'grades': sorted(floors), 'floors': floors,
@@ -1312,7 +1343,7 @@ def regular_offer(kit, inv, sku, now):
         floors = {}
         for x in units:
             g = str(x.get('grade'))
-            f = pc['floor_price'](pc['_cost'](x.get('cost')), False)
+            f = pc['floor_price'](pc['_cost'](x.get('cost')), False, x, now)
             floors[g] = min(floors.get(g, f), f)
         shown = pc['quote_prices'](q, sku, floors, now)
         best = None
@@ -1326,7 +1357,7 @@ def regular_offer(kit, inv, sku, now):
                     continue
             except Exception:                           # unsure: not offered
                 continue
-            fl = pc['floor_price'](pc['_cost'](x.get('cost')), False)
+            fl = pc['floor_price'](pc['_cost'](x.get('cost')), False, x, now)
             p = max(fl, int(sp * (1 - REG_DISCOUNT)) // 10 * 10)
             k = (-QUOTE_RANK.index(g) if g in QUOTE_RANK else 9, p)   # QUOTE_RANK is C, B, A: the best grade first
             if best is None or k < best[0]:
@@ -1474,7 +1505,7 @@ def unit_prices(kit, inv, sku, now):
     floors = {}
     for x in units:                                     # create's gfloors
         g = str(x.get('grade'))
-        f = pc['floor_price'](pc['_cost'](x.get('cost')), False)
+        f = pc['floor_price'](pc['_cost'](x.get('cost')), False, x, now)
         floors[g] = min(floors.get(g, f), f)            # owner-0910 D1, as create's gfloors
     shown = pc['quote_prices'](q, sku, floors, now)
     out = {}
@@ -1617,7 +1648,7 @@ def persuade_plan(kit, inv, sku, unit, said, reasons, now, past=()):
     if 'price' in reasons and type(row['price']) is int:
         try:
             pc = _checkout()
-            goal = pc['floor_price'](pc['_cost'](pick.get('cost')), False)
+            goal = pc['floor_price'](pc['_cost'](pick.get('cost')), False, pick, now)
         except Exception:
             goal = None
         base = said if type(said) is int and said > 0 else row['price']
