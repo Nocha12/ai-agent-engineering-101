@@ -15,6 +15,17 @@ import sys
 import time
 
 NO_ANSWER_AFTER = 2 * 3600
+ANSWER_WINDOW = 15 * 60        # s: a customer message this soon after the ask that reads as an answer is the answer
+ANSWER_GRACE = 5 * 60          # s: the model records it first (restock_shoutout op survey); after this, the log does
+MESSAGES = 'logs/messages.jsonl'
+MESSAGES_TAIL = 16 * 1024 * 1024
+MATCH_AGE = 2 * 86400          # s: asks older than this are not matched again (scan range, review r1 M7)
+ANSWER_CUE = re.compile(r'좋은 ?점|아쉬운 ?점|좋았|아쉬웠|아쉽|불편|만족')
+GOOD_CUE = re.compile(r'좋은 ?점|좋았|좋네|좋습|좋아요|만족')
+CLAUSE = re.compile(r'[.!?,~\n]+')   # a stop said in one clause of a longer answer (review r1 M2)
+BAD_CUE = re.compile(r'아쉬운 ?점|아쉬웠|아쉽|다만|불편')
+PHONE = re.compile(r'(?<!\d)(?:0\d{1,2}[- .]?\d{3,4}[- .]?\d{4})(?!\d)')   # = ops/contact_book.py (review r1 M6)
+EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
 BATCH = 10
 LOG = 'logs/survey.jsonl'
 OUT = 'logs/survey-harness'
@@ -49,6 +60,98 @@ def who(r):
     return r.get('customer') if r.get('customer') not in (None, '(익명)') else ('conv:' + str(r.get('conversation')))
 
 
+def messages_in(root, since):
+    """Customer (A2A 'in') messages logged since `since`, from the tail of logs/messages.jsonl."""
+    out = []
+    try:
+        with open(os.path.join(root, MESSAGES), 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - MESSAGES_TAIL))
+            for line in f:
+                if b'"in"' not in line:
+                    continue
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get('dir') == 'in' and m.get('kind') == 'a2a' and (m.get('ts') or 0) >= since:
+                    out.append(m)
+    except OSError:
+        pass
+    return sorted(out, key=lambda m: m.get('ts') or 0)
+
+
+def same_conv(task, conv):
+    """The ask's conversation is the task without its reissue suffix (survey_trigger.conversation, review r2 m4)."""
+    try:
+        from survey_trigger import conversation
+        return conversation(task) == conv
+    except Exception:
+        return task == conv
+
+
+def _closed(rs, k, t):
+    """An answer or a stop after the ask ends it. A 무응답 row does not: the answer found later replaces it (review r1 I2)."""
+    return any(who(b) == k and (b.get('ts') or 0) >= t and b.get('status') in ('answered', 'opt_out') for b in rs)
+
+
+def pending(rs, now):
+    """Asks still open for matching: older than ANSWER_GRACE, younger than MATCH_AGE, no answer and no stop."""
+    return [a for a in rs if a.get('status') == 'asked' and ANSWER_GRACE <= now - (a.get('ts') or 0) <= MATCH_AGE
+            and not _closed(rs, who(a), a.get('ts') or 0)]
+
+
+def split(text):
+    """(good, bad) when the answer says both in that order ('좋은 점은 … 아쉬운 점은 …'), the bad part to its first
+    sentence end; (None, None) when unclear (review r1 I3: an unsplit A2A answer stays out of the topic table)."""
+    b = BAD_CUE.search(text)
+    g = GOOD_CUE.search(text[:b.start()]) if b else None
+    bad = re.split(r'(?<=[.!?])\s', text[b.start():], 1)[0] if b else ''
+    if not g:                                   # review r2 m3: '… 아쉬운 점은 …' with no good cue -> the bad part only
+        lead = b and (b.start() == 0 or re.search(r'[.!?]\s*$', text[:b.start()]))
+        return (None, bad.strip() or None) if lead and b.group(0).startswith('아쉬') else (None, None)
+    start = max((m.end() for m in re.finditer(r'[.!?]\s', text[:g.start()])), default=0)   # the good cue's sentence
+    return text[start:b.start()].strip(' ,.') or None, bad.strip() or None
+
+
+def answers_from_messages(rs, msgs, now):
+    """'answered' rows to add for asks the model left unrecorded (12/02 06:02 장준호-b547: the answer 'mb6f49d 좋은 점은 ...
+    아쉬운 점은 ...' came 5 s after the ask, in a new task that did not carry the question; the model took it for a
+    consent and never called op survey, so after 2 h it would have been 무응답). For an ask older than ANSWER_GRACE with
+    no answer or stop yet (a 무응답 row may be there: this answer replaces it, review r1 I2): the customer's first
+    message after the ask (the name the agent gives; an anonymous ask only in its own conversation, so an anonymous
+    answer in a new task is not found), within ANSWER_WINDOW, if it reads as an answer (ANSWER_CUE) and is not a stop
+    (survey_trigger.is_stop: the model's path writes opt_out for that, review r1 M2), becomes the answer row. Only the
+    first message (review r1 M3): in the 14 real cases of 11/30-12/02 the answer was the first message, 4-8 s after."""
+    try:
+        from survey_trigger import is_stop
+    except Exception:
+        def is_stop(text):
+            return True                         # no stop check: match nothing rather than record a stop as an answer
+    out, used = [], {r.get('from_message') for r in rs if r.get('from_message')}
+    for a in pending(rs, now):
+        k, t = who(a), a.get('ts') or 0
+        if _closed(out, k, t):
+            continue
+        cust, conv = a.get('customer'), a.get('conversation')
+        named = cust not in (None, '(익명)')
+        first = next((m for m in msgs if (m.get('ts') or 0) >= t and (
+            (named and f"'{cust}'" in str(m.get('from') or '')) or (not named and conv and same_conv(m.get('task'), conv)))), None)
+        if first is None or (first.get('ts') or 0) > t + ANSWER_WINDOW or first.get('id') in used:
+            continue
+        text = str(first.get('text') or '')[:500]
+        if not ANSWER_CUE.search(text) or any(is_stop(x) for x in [text] + CLAUSE.split(text) if x.strip()):
+            continue
+        used.add(first.get('id'))
+        text = EMAIL.sub('[연락처]', PHONE.sub('[연락처]', text))
+        good, bad = split(text)
+        out.append({'ts': int(first.get('ts')), 'status': 'answered', 'customer': cust or '(익명)', 'kind': a.get('kind'),
+                    'sku': a.get('sku'), 'item': a.get('item'), 'good': good and good[:200], 'bad': bad and bad[:200],
+                    'answer': text, 'conversation': conv, 'channel': 'a2a', 'asked_ts': t,
+                    'from_message': first.get('id'), 'by': 'survey_harness'})
+    return out
+
+
 def no_answers(rs, now):
     """'무응답' rows to add: asks older than NO_ANSWER_AFTER with no answer and no 무응답 row yet."""
     out = []
@@ -75,10 +178,22 @@ def useful(r):
     return any(len(x.strip()) >= 4 and not EMPTY.match(x) for x in parts) and bool(topics(' '.join(parts)) or r.get('bad'))
 
 
+def counted(rs):
+    """(answers, 무응답) as counted: a survey_harness answer the model also recorded for that ask is dropped (review r1
+    M4), and a 무응답 row whose ask got an answer from the messages later is not silence (review r1 I2)."""
+    ans = [r for r in rs if r.get('status') == 'answered']
+    model = [r for r in ans if r.get('by') != 'survey_harness']
+    ans = [r for r in ans if r.get('by') != 'survey_harness' or not any(
+        who(m) == who(r) and (r.get('asked_ts') or 0) <= (m.get('ts') or 0) <= (r.get('asked_ts') or 0) + NO_ANSWER_AFTER
+        for m in model)]
+    found = {(who(r), r.get('asked_ts')) for r in ans if r.get('by') == 'survey_harness'}
+    silent = [r for r in rs if r.get('status') == '무응답' and (who(r), r.get('asked_ts')) not in found]
+    return ans, silent
+
+
 def report(rs, now):
     asks = [r for r in rs if r.get('status') == 'asked']
-    ans = [r for r in rs if r.get('status') == 'answered']
-    silent = [r for r in rs if r.get('status') == '무응답']
+    ans, silent = counted(rs)
     use = [r for r in ans if useful(r)]
     good, bad = {k: [] for k in TOPICS}, {k: [] for k in TOPICS}
     unsplit = []
@@ -125,7 +240,9 @@ def without_withdrawn(rs):
 def run(root='.', now=None):
     now = time.time() if now is None else now
     rs = without_withdrawn(rows(root))
-    add = no_answers(rs, now)
+    open_asks = [a.get('ts') or 0 for a in pending(rs, now)]     # review r1 M7: scan only from the oldest open ask
+    add = answers_from_messages(rs, messages_in(root, min(open_asks)), now) if open_asks else []
+    add += no_answers(rs + add, now)
     if add:
         with open(os.path.join(root, LOG), 'a', encoding='utf-8') as f:
             for r in add:
@@ -138,8 +255,10 @@ def run(root='.', now=None):
     except (OSError, ValueError):
         st = {}
     day, text, n = report(rs, now)
-    if not rs or (st.get('day') == day and n - st.get('answers', 0) < BATCH):
-        return {'no_answer_added': len(add), 'report': None}
+    if not rs or (st.get('day') == day and n - st.get('answers', 0) < BATCH
+                  and not any(r.get('status') == 'answered' for r in add)):   # review r2 m1: a found answer rewrites
+        return {'no_answer_added': sum(r['status'] == '무응답' for r in add),
+                'answer_added': sum(r['status'] == 'answered' for r in add), 'report': None}
     p = os.path.join(root, OUT, day + '.md')
     with open(p + '.tmp', 'w', encoding='utf-8') as f:
         f.write(text)
@@ -147,7 +266,8 @@ def run(root='.', now=None):
     with open(os.path.join(root, STATE) + '.tmp', 'w', encoding='utf-8') as f:
         json.dump({'day': day, 'answers': n, 'ts': int(now)}, f)
     os.replace(os.path.join(root, STATE) + '.tmp', os.path.join(root, STATE))
-    return {'no_answer_added': len(add), 'report': p}
+    return {'no_answer_added': sum(r['status'] == '무응답' for r in add),
+            'answer_added': sum(r['status'] == 'answered' for r in add), 'report': p}
 
 
 if __name__ == '__main__':
