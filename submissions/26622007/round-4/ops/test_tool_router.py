@@ -1,0 +1,168 @@
+"""ops/tool_router.py and its hook in agent_kit_records (owner 12/01 #14808): a hint, never a gate."""
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tool_router as R                                     # noqa: E402
+
+
+class Resp:
+    def __init__(self, code, body):
+        self.status_code, self.body = code, body
+
+    def json(self):
+        return self.body
+
+
+def jev(choice, conf=0.95, code=200, calls=None):
+    def post(url, json=None, headers=None, timeout=None):
+        if calls is not None:
+            calls.append({'url': url, 'body': json, 'auth': (headers or {}).get('Authorization'), 'timeout': timeout})
+        if isinstance(choice, Exception):
+            raise choice
+        return Resp(code, {'answers': {'intent': {'choice': choice, 'confidence': conf}}})
+    return post
+
+
+class Ev:
+    def __init__(self, i, text, kind='human', history=None, task=None):
+        self.id, self.text, self.kind, self.history, self.task = i, text, kind, history or [], task
+        self.done = threading.Event()
+
+    def view(self):
+        return {'id': self.id, 'text': self.text}
+
+
+class Unit(unittest.TestCase):
+    def test_classify_reads_the_answer_and_sends_the_intents(self):
+        calls = []
+        self.assertEqual(R.classify('국간장 있어요?', [{'role': 'customer', 'text': 'x'}], post=jev('soldout', 0.8, calls=calls),
+                                    key='k')[:2], ('soldout', 0.8))
+        b = calls[0]['body']
+        self.assertEqual(b['model'], 'typesafe/jev-1.14')
+        self.assertEqual(set(b['questions']['intent']['criteria']), set(R.INTENTS))
+        self.assertIn('earlier_in_this_conversation', b['state'])
+        self.assertEqual(calls[0]['auth'], 'Bearer k')
+        self.assertLessEqual(calls[0]['timeout'], 5)
+
+    def test_classify_fails_quiet(self):
+        for post in (jev(RuntimeError('down')), jev('soldout', code=500), jev('nonsense'), jev('order', conf=float('nan')),
+                     jev('order', conf=True)):
+            self.assertEqual(R.classify('x', post=post, key='k')[:2], (None, None))
+        saved = {k: os.environ.pop(k, None) for k in ('AGENT_LLM_KEY', 'OPENROUTER_API_KEY')}
+        try:
+            calls = []
+            self.assertEqual(R.classify('x', post=jev('order', calls=calls))[:2], (None, None))   # no key: no call
+            self.assertEqual(calls, [])
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_hint_lines(self):
+        self.assertIn('대체품', R.hint('soldout', 0.9, '국간장 있어요?'))
+        self.assertIn('restock_shoutout {op: want}', R.hint('soldout', 0.9, '국간장 있어요?'))
+        self.assertIn('never 원', R.hint('haggle', 0.9, '1,500에 안 될까요?'))
+        self.assertIn('earlier_in_this_conversation', R.hint('order', 0.9, '그럼 그거 2개 주세요.'))
+        self.assertIn('restock_shoutout {op: declined', R.hint('refusal', 0.9, '안 살래요'))
+        self.assertEqual(R.hint('soldout', 0.3, '국간장'), '')                       # low confidence: nothing
+        self.assertEqual(R.hint(None, None, '국간장'), '')
+        self.assertIn('another language', R.hint(None, None, 'Hi, do you have milk?'))
+        self.assertTrue(R.hint('stock', 0.9, 'Hi, do you have milk?').startswith('Tool route hint (advice only'))
+        self.assertNotIn('another language', R.hint('stock', 0.9, '우유 있어요? milk'))
+
+    def test_route_once_per_message_and_off_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            seen, rows, calls = set(), [], []
+            evs = [Ev('m1', '국간장 있어요?'), Ev('m2', '안녕', kind='timer'), Ev('m3', 'Hi milk?', kind='a2a')]
+            out = R.route(evs, seen, write=rows.append, root=d, post=jev('soldout', calls=calls), key='k')
+            self.assertIn('[m1]', out)
+            self.assertIn('[m3]', out)
+            self.assertNotIn('m2', out)                                               # not a customer message
+            self.assertEqual(len(calls), 2)
+            self.assertEqual([r['id'] for r in rows], ['m1', 'm3'])
+            self.assertNotIn('text', rows[0])                                         # no customer text in the log
+            self.assertEqual(R.route(evs, seen, root=d, post=jev('soldout', calls=calls), key='k'), '')
+            self.assertEqual(len(calls), 2)                                           # once a message
+            os.makedirs(os.path.join(d, 'ops'))
+            Path(d, R.OFF).write_text('')
+            self.assertEqual(R.route([Ev('m9', '두부 있어요?')], set(), root=d, post=jev('soldout', calls=calls), key='k'), '')
+            self.assertEqual(len(calls), 2)                                           # off: no call at all
+
+    def test_route_limit_marks_the_rest_seen(self):
+        seen, calls = set(), []
+        evs = [Ev(f'm{i}', '두부 있어요?') for i in range(5)]
+        R.route(evs, seen, root=tempfile.gettempdir(), post=jev('stock', calls=calls), key='k', limit=2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(seen, {f'm{i}' for i in range(5)})
+
+
+class Hook(unittest.TestCase):
+    """agent_kit_records adds the hint to the model's last message; a broken router changes nothing else."""
+
+    def run_kit(self, post, off=False):
+        import test_agent_kit_records as T
+        import agent_kit_records as rec
+        ak = T.fake_kit()
+        got = []
+
+        class Model:
+            def complete(self, messages, max_tokens=4000):
+                got.append(messages[-1]['content'])
+                return 'raw'
+
+        def fresh(self):
+            out, self.inbox = self.inbox, []
+            return out
+
+        def run_once(self, events):
+            self.model.complete([{'role': 'user', 'content': 'context'}])
+            self.model.complete([{'role': 'user', 'content': 'context'}, {'role': 'user', 'content': 'Observation: ok'}])
+
+        ak.Mind.fresh, ak.Mind.run_once, ak.Model = fresh, run_once, Model
+        saved = R.classify
+        R.classify = lambda text, history=None, post=None, key=None, timeout=None: saved(text, history, post=post_, key='k')
+        post_ = post
+        cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                os.chdir(d)
+                if off:
+                    os.makedirs('ops')
+                    Path(R.OFF).write_text('')
+                logs = Path(d) / 'logs'
+                rec.install(ak, logs)
+                m = ak.Mind()
+                m.model, m.inbox = Model(), []
+                ak.Mind.run_once(m, [Ev('mA', '그럼 그거 2개 주세요.', history=[{'text': '두부과자 있어요?'}])])
+                log = (logs / 'tool-router.jsonl').read_text(encoding='utf-8') if (logs / 'tool-router.jsonl').exists() else ''
+        finally:
+            os.chdir(cwd)
+            R.classify = saved
+        return got, log
+
+    def test_hint_added_once(self):
+        got, log = self.run_kit(jev('order'))
+        self.assertIn('Tool route hint', got[0])
+        self.assertIn('[mA] Tool route hint', got[0])
+        self.assertNotIn('Tool route hint', got[1])                                  # the same message: once
+        row = json.loads(log.splitlines()[0])
+        self.assertEqual((row['id'], row['intent'], row['hinted']), ('mA', 'order', True))
+
+    def test_broken_or_off_router_leaves_the_prompt(self):
+        got, _ = self.run_kit(jev(RuntimeError('down')))           # the kit's own re-add of the message stays as before
+        self.assertFalse(any('Tool route hint' in g for g in got), got)
+        self.assertEqual(len(got), 2)
+        self.assertTrue(got[0].startswith('context') and got[1] == 'Observation: ok', got)
+        got, log = self.run_kit(jev('order'), off=True)
+        self.assertFalse(any('Tool route hint' in g for g in got), got)
+        self.assertEqual(log, '')
+
+
+if __name__ == '__main__':
+    unittest.main()

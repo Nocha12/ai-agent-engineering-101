@@ -32,6 +32,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+try:                                            # owner 12/01 #14808: Jev tool route hint (ops/tool_router.py)
+    import tool_router
+except Exception:                               # missing or broken: no hint, the kit runs as before
+    tool_router = None
 
 DECISION_TOOLS = ('best_sellers', 'price_ceiling', 'buy_food_lot', 'food_candidates', 'stock_research')
 TEXT_MAX = 8000
@@ -1144,6 +1148,7 @@ def install(ak, logs, checkout=False):
     # kit's busy answer went out (11/26 10:01 bread 11ae3b1e, 11:24 rice ea45d5f0). Before each model call, any message
     # taken this run whose id is not in what the model reads is added back to the last observation, once.
     seen = threading.local()
+    ROUTED = set()                              # customer message ids already given a route hint
     par = threading.local()                     # set in the threads that serve one A2A conversation each
     model = getattr(ak, 'Model', None)
     patch_seen = all(callable(getattr(c, n, None)) for c, n in ((ak.Mind, 'fresh'), (ak.Mind, 'run_once'), (model, 'complete')))
@@ -1197,6 +1202,16 @@ def install(ak, logs, checkout=False):
                                         + "\n\nNew messages waiting for you (answer with reply):\n" + json.dumps(views, ensure_ascii=False))
                     write('missed-messages.jsonl', {'kind': 'readded_after_cut', 'ids': [e.id for e in lost],
                                                     'tasks': [e.task for e in lost]})
+        except Exception:
+            pass
+        try:                                    # tool route hint for new customer messages (advice only)
+            if tool_router is not None and messages and messages[-1].get('role') == 'user':
+                if len(ROUTED) > 2000:
+                    ROUTED.clear()
+                add = tool_router.route(list(getattr(par, 'events', None) or []), ROUTED,
+                                        write=lambda r: write('tool-router.jsonl', r))
+                if add:
+                    messages[-1] = dict(messages[-1], content=messages[-1]['content'] + '\n\n' + add)
         except Exception:
             pass
         try:
