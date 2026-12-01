@@ -56,9 +56,9 @@ def no_answers(rs, now):
         if a.get('status') != 'asked' or now - (a.get('ts') or 0) < NO_ANSWER_AFTER:
             continue
         k, t = who(a), a.get('ts') or 0
-        if any(who(b) == k and (b.get('ts') or 0) >= t and b.get('status') in ('answered', '무응답')
-               and (b.get('status') == 'answered' or b.get('asked_ts') == t) for b in rs):
-            continue
+        if any(who(b) == k and (b.get('ts') or 0) >= t and b.get('status') in ('answered', '무응답', 'opt_out')
+               and (b.get('status') in ('answered', 'opt_out') or b.get('asked_ts') == t) for b in rs):
+            continue                                # an answer, its 무응답 row, or a stop (review M3) ends the ask
         out.append({'ts': int(now), 'status': '무응답', 'asked_ts': t, 'customer': a.get('customer'),
                     'conversation': a.get('conversation'), 'kind': a.get('kind'), 'sku': a.get('sku'),
                     'item': a.get('item'), 'good': None, 'bad': None, 'answer': None, 'by': 'survey_harness'})

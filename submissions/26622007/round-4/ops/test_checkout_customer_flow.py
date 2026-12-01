@@ -489,7 +489,7 @@ class CustomerFlow(unittest.TestCase):
                 return await Customer(c).talk('nocha12', '사이트 오류인가요? 뭐 파세요?', new_conversation=True)
         self.assertNotIn(rec.PAY_LINE, run(go())['agent_says'])
 
-    def test_owed_survey_goes_at_the_end_of_the_next_plain_reply_never_with_a_checkout(self):   # 12/01 survey trigger
+    def test_owed_survey_never_before_the_conversations_checkout_then_after_it(self):   # 12/01 survey trigger, review I2
         import survey_trigger as st
         pend, log = ROOT / 'logs' / 'survey-pending.json', ROOT / 'logs' / 'survey.jsonl'
         pend.write_text(json.dumps({'pending': [{'ref': 'sale:o-flow', 'kind': '산', 'customer': 'buyer',
@@ -498,22 +498,27 @@ class CustomerFlow(unittest.TestCase):
         async def go():
             async with self.client() as c:
                 cu = Customer(c)
+                first = await cu.talk('nocha12', '배추김치 첫답 있나요?', new_conversation=True)   # stock answer, no checkout
+                plain = await cu.talk('nocha12', '안녕하세요, 뭐 파세요?', new_conversation=True)
                 co = await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
-                plain = await cu.talk('nocha12', '고마워요, 잠깐 생각해 볼게요')
-                again = await cu.talk('nocha12', '안녕하세요, 뭐 파세요?', new_conversation=True)
-                return co, plain, again
+                r = cu.buy({'agent': 'nocha12'})
+                again = await cu.talk('nocha12', '고마워요, 잠깐 생각해 볼게요')
+                return first, plain, co, r, again
         try:
-            co, plain, again = run(go())
-            self.assertNotIn(st.SURVEY_Q, co['agent_says'])                 # the checkout reply: nothing added
+            first, plain, co, r, again = run(go())
+            self.assertNotIn(st.SURVEY_Q, first['agent_says'])               # before this conversation's checkout: no
+            self.assertNotIn(st.SURVEY_Q, plain['agent_says'])
+            said = co['agent_says']
+            self.assertEqual(1, said.count(st.SURVEY_Q), said)                # with the checkout, after it
+            self.assertLess(said.index('배추김치 2kg B 결제서예요.'), said.index(st.SURVEY_Q))
+            for mark in (cd.CERT_GRADE_LINE, cd.FOLLOWUP):
+                if mark in said:
+                    self.assertLess(said.index(mark), said.index(st.SURVEY_Q))
             self.assertTrue(co.get('data') and any('checkout_jwt' in x for x in co['data']))
-            self.assertTrue(plain['agent_says'].rstrip().endswith(st.SURVEY_Q), plain['agent_says'])
-            self.assertEqual(1, plain['agent_says'].count(st.SURVEY_Q))
-            self.assertNotIn(st.SURVEY_Q, again['agent_says'])              # once a day
+            self.assertEqual(r, 'paid')                                        # the checkout still pays
+            self.assertNotIn(st.SURVEY_Q, again['agent_says'])                # once a day
             rows = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines()]
-            self.assertEqual([(r['status'], r['channel'], r['ref']) for r in rows], [('asked', 'next_reply', 'sale:o-flow')])
-            out = [json.loads(l) for l in (ROOT / 'logs' / 'messages.jsonl').read_text(encoding='utf-8').splitlines()
-                   if '"dir": "out"' in l]
-            self.assertTrue(any(st.SURVEY_Q in (m.get('text') or '') for m in out))   # the record shows what went
+            self.assertEqual([(x['status'], x['channel'], x['ref']) for x in rows], [('asked', 'next_reply', 'sale:o-flow')])
         finally:
             for f in (pend, log):
                 if f.exists():

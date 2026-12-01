@@ -30,7 +30,8 @@ import time
 
 SURVEY_Q = '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?'   # the same words everywhere
 SURVEY_GAP = 86400               # one ask a customer a day, every path together
-PENDING_TTL = 24 * 3600          # a survey owed is dropped after this long
+PENDING_TTL = 24 * 3600          # a survey owed is dropped after this long (A2A to a card holder)
+NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (review I1: a day-old sale is not 'at payment')
 LEFT_AFTER = 20 * 60             # a first no, then nothing for this long: the customer left
 EARLY = 600                      # an ask up to this long before the event (op bought in the same turn) covers it
 SALES_TAIL = 4 << 20
@@ -46,13 +47,16 @@ APP = 'a person in your app'
 REISSUE = re.compile(r'-\d{1,2}$')       # a reissue in the same conversation is <task>-2 (lost_deal_auto)
 # review N1 (1726538f): only a stop, not '그만큼'·'사양 설명'·'기다리는 게 싫어요'. The bare refusals count only when they
 # are the whole reply.
-STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할게요|둘게요)'
+STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할게요|둘게요|물어|묻|해도)'
                   r'|(?:^|[\s,.!])그만(?:요|이요|해요|하세요|할게요)?[\s.!~]*$'
                   r'|^\s*그만(?![큼하한두둔])'
                   r'|보내지\s*(?:마|말)|원치\s*않|받지\s*않(?:을게|겠|고\s*싶)|수신\s*거부'
-                  r'|연락\s*(?:하지|주지)\s*(?:마|말)|(?<![\w-])stop(?![\w-])|unsubscribe', re.I)
+                  r'|연락\s*(?:하지|주지)\s*(?:마|말)|(?:안|못)\s*받(?:을게|겠)'
+                  r'|(?:질문|설문|안내|앙케이트)\s*(?:은|는)?\s*(?:사양|됐|괜찮|그만)'
+                  r'|(?<![\w-])stop(?![\w-])|unsubscribe|\bno\s+thanks?\b', re.I)
 SHORT_NO = re.compile(r'^\s*(?:싫어요?|싫습니다|사양(?:할게요|합니다|하겠습니다)?|거절(?:할게요|합니다)?'
                       r'|필요\s*없(?:어요|습니다|음)|됐어요|됐습니다)[\s.!~]*$')
+TEXT_ROOM = 3200                 # a longer reply gets no line (the kit keeps 4000 characters of an answer)
 LOCK = threading.Lock()          # the kit's reply threads and contact_book's thread: check and append together
 
 
@@ -116,7 +120,7 @@ def consumed(p, survey):
             continue
         if p.get('ref') and r.get('ref') == p['ref']:
             return True
-        if _who_match(p, r) and _num(r.get('ts')) >= _num(p.get('ts')) - EARLY:
+        if _who_match(p, r) and _num(r.get('ts')) >= _num(p.get('from_ts'), _num(p.get('ts'))) - EARLY:
             return True
     return False
 
@@ -150,7 +154,7 @@ def asked_today(name, conv, survey, shout, now):
     return False
 
 
-def build_pending(sales, issued, msgs, lost, persuade, survey, now):
+def build_pending(sales, issued, msgs, lost, persuade, survey, now, since=0.0):
     """[pending survey] owed now. Pure. sales/issued/msgs/lost/persuade/survey: rows of the logs of the same names
     (issued: checkouts.jsonl rows with event issued; msgs: messages.jsonl rows)."""
     buyer = {}
@@ -172,8 +176,8 @@ def build_pending(sales, issued, msgs, lost, persuade, survey, now):
     out = []
 
     def add(p):
-        if now - _num(p['ts']) >= PENDING_TTL or now < _num(p['ts']):
-            return
+        if now - _num(p['ts']) >= PENDING_TTL or now < _num(p['ts']) or _num(p['ts']) < since:
+            return                                      # review I1: nothing from before the trigger started
         if p['customer'] is None and not p['conversation']:
             return
         if not consumed(p, survey):
@@ -201,7 +205,8 @@ def build_pending(sales, issued, msgs, lost, persuade, survey, now):
         if not name and said.get(conv, (None, False))[1]:
             continue
         add({'ref': 'lost:' + str(r['order']), 'kind': '안 산', 'customer': name, 'conversation': conv,
-             'sku': r.get('sku'), 'item': None, 'ts': int(_num(r.get('ts'))), 'lost_order': r['order']})
+             'sku': r.get('sku'), 'item': None, 'ts': int(_num(r.get('ts'))), 'lost_order': r['order'],
+             'from_ts': int(_num(r.get('issued_at'), _num(r.get('ts'))))})   # review M1: an ask about this deal covers it
     for i, r in enumerate(persuade):
         if r.get('step') != 'reoffer':
             continue
@@ -255,20 +260,25 @@ def scan(root, now=None):
     root = str(root)
     j = lambda rel: os.path.join(root, rel)    # noqa: E731
     issued = [r for r in _tail_rows(j('logs/checkouts.jsonl'), CHECKOUTS_TAIL) if r.get('event') == 'issued']
-    pend = build_pending(_tail_rows(j('logs/sales.jsonl'), SALES_TAIL), issued, _tail_rows(j('logs/messages.jsonl'), MSGS_TAIL),
-                         _tail_rows(j('logs/lost_deals.jsonl'), 2 << 20), _tail_rows(j('logs/persuade.jsonl'), 2 << 20),
-                         _tail_rows(j(LOG), SURVEY_TAIL), now)
-    old = {p['ref'] for p in read_pending(root)}
     try:
         with open(j(PENDING), encoding='utf-8') as f:
-            known = (json.load(f) or {}).get('known') or {}
-    except (OSError, ValueError, AttributeError):
-        known = {}
+            prev = json.load(f)
+        prev = prev if isinstance(prev, dict) else {}
+    except FileNotFoundError:
+        prev = {'since': int(now)}                      # the first scan: the trigger starts now (review I1)
+    except (OSError, ValueError):
+        prev = {}
+    since = _num(prev.get('since'), now)                # an unreadable file restarts from now, never backfills
+    old = {p['ref'] for p in prev.get('pending') or [] if isinstance(p, dict)}
+    known = prev.get('known') or {}
     known = {k: v for k, v in known.items() if now - _num(v) < 2 * PENDING_TTL} if isinstance(known, dict) else {}
+    pend = build_pending(_tail_rows(j('logs/sales.jsonl'), SALES_TAIL), issued, _tail_rows(j('logs/messages.jsonl'), MSGS_TAIL),
+                         _tail_rows(j('logs/lost_deals.jsonl'), 2 << 20), _tail_rows(j('logs/persuade.jsonl'), 2 << 20),
+                         _tail_rows(j(LOG), SURVEY_TAIL), now, since)
     new = [p for p in pend if p['ref'] not in old and p['ref'] not in known]
     for p in pend:
         known.setdefault(p['ref'], int(now))
-    _write_json(j(PENDING), {'ts': int(now), 'pending': pend, 'known': known})
+    _write_json(j(PENDING), {'ts': int(now), 'since': int(since), 'pending': pend, 'known': known})
     if new:
         with open(j(TRACE), 'a', encoding='utf-8') as f:
             for p in new:
@@ -288,19 +298,30 @@ def _shoutout(root):
         return None
 
 
-def take_for_reply(root, frm, task, text, said='', now=None):
+def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False, had_checkout=None):
     """(line to add at the end of the reply, ask row) when a pending survey is owed to this customer and may be asked
-    now; else None. The ask row is written first (under LOCK): a reply that then fails is withdrawn()."""
+    now; else None. The ask row is written first (under LOCK): a reply that then fails is withdrawn().
+    The checkout always comes first (review I2): only in a reply that carries a checkout (the line goes after it), in a
+    conversation that already had one (had_checkout(): the kit reads logs/checkouts.jsonl), or in the very conversation
+    the survey is about. Never in a stock or price answer before that conversation's checkout."""
     now = time.time() if now is None else now
     if SURVEY_Q in str(text or '') or APP in str(frm or '') or is_stop(said):
         return None
+    if len(str(text or '')) > TEXT_ROOM:
+        return None                                     # review M6: the kit cuts a reply at 4000 characters
     name, conv = customer_key(frm), conversation(task)
     if not name and not conv:
         return None
-    pend = [p for p in read_pending(root) if now - _num(p.get('ts')) < PENDING_TTL
+    pend = [p for p in read_pending(root) if now - _num(p.get('ts')) < NEXT_REPLY_TTL
             and ((name and p.get('customer') == name) or (not p.get('customer') and conv and p.get('conversation') == conv))]
     if not pend:
         return None
+    if not checkout_now and not any(p.get('conversation') == conv for p in pend):
+        try:
+            if not (had_checkout is not None and had_checkout()):
+                return None                             # this conversation's checkout has not come yet
+        except Exception:
+            return None
     shout = _shoutout(root)
     if shout is None:
         return None                                     # opt_out unreadable: ask nothing

@@ -1233,11 +1233,13 @@ def survey_line(kit, s, key, kind, sku, name, now, conv=None):
 
 # review N1 (1726538f): a stop, not '그만큼'·'사양 설명'·'기다리는 게 싫어요'. The same pattern as ops/survey_trigger.py
 # (a forged tool cannot import it; test_survey_trigger checks they are the same).
-SURVEY_STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할게요|둘게요)'
+SURVEY_STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할게요|둘게요|물어|묻|해도)'
                          r'|(?:^|[\s,.!])그만(?:요|이요|해요|하세요|할게요)?[\s.!~]*$'
                          r'|^\s*그만(?![큼하한두둔])'
                          r'|보내지\s*(?:마|말)|원치\s*않|받지\s*않(?:을게|겠|고\s*싶)|수신\s*거부'
-                         r'|연락\s*(?:하지|주지)\s*(?:마|말)|(?<![\w-])stop(?![\w-])|unsubscribe', re.I)
+                         r'|연락\s*(?:하지|주지)\s*(?:마|말)|(?:안|못)\s*받(?:을게|겠)'
+                         r'|(?:질문|설문|안내|앙케이트)\s*(?:은|는)?\s*(?:사양|됐|괜찮|그만)'
+                         r'|(?<![\w-])stop(?![\w-])|unsubscribe|\bno\s+thanks?\b', re.I)
 SURVEY_SHORT_NO = re.compile(r'^\s*(?:싫어요?|싫습니다|사양(?:할게요|합니다|하겠습니다)?|거절(?:할게요|합니다)?'
                              r'|필요\s*없(?:어요|습니다|음)|됐어요|됐습니다)[\s.!~]*$')
 
