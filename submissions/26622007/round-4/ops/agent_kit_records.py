@@ -251,18 +251,34 @@ PAY_LINE = '이미 보낸 결제가 체인에 있으면 다시 결제하지 마�
 # r2 M3 / r3 M2: 결제가 안 돼요, 막혔어요, 반영이 안 됐어요; not 오류 없이 / 에러 없이
 PAY_ERR = re.compile(r'(오류|에러|error)(?! ?없)|실패|failed|결제.{0,10}(안 ?(돼|되|됩|넘어|먹)|막혔|끊겼)|반영이? ?안', re.I)
 PAY_ORDER = re.compile(r'[A-Za-z0-9-]{1,80}')
-# r1 I1: the customer's kit refused the checkout (12/1: 28 of 52 same-terms reissues followed one): a fresh checkout
-# r2 I1/M2: a refusal word next to 서명/결제서/checkout/signature (not 가격이 예산에 맞지 않네요, 검증된 상품인가요)
-_RF_WHO = r'(서명|결제서|checkout|signature|jwt)'
-# r4 I1: strong refusal words with any of them; the generic ones (실패, fail: also a failed payment) only with 서명
-_RF_WHAT = (r'(거절|거부|불일치|안 ?맞|맞지 ?않|유효하지 ?않|아니래|아니랍|위조|검증[^.,?!]{0,4}(실패|안)|'
-            r'invalid|mismatch|reject|verification failed|not (valid|signed))')
-_RF_SIG = r'(서명|signature|jwt)'
-_RF_WEAK = r'(검증|확인이? ?안|실패|틀리|틀렸|달라|다르|잘못|verif|\bfail|\bbad\b|\bwrong\b)'
-REFUSED = re.compile(_RF_WHO + r'[^.,?!]{0,12}' + _RF_WHAT + '|' + _RF_WHAT + r'[^.,?!]{0,12}' + _RF_WHO
-                     + '|' + _RF_SIG + r'[^.,?!]{0,12}' + _RF_WEAK + '|' + _RF_WEAK + r'[^.,?!]{0,12}' + _RF_SIG
-                     + r'|(서명|signature).{0,12}(오류|에러|error)', re.I)
+PAY_HEX = re.compile(r'[0-9a-f]{64}')
+PAY_TX = re.compile(r'0x[0-9a-fA-F]{64}')
 CLAIMED = re.compile(r"says it is '([^'\"]{1,60})'")
+
+
+def pay_info(v):
+    """W-20261201-1250 (대표님 12:54: the model decides): private_checkout's payment_info with checked fields only."""
+    if not isinstance(v, dict):
+        return None
+
+    def num(x):
+        return x if type(x) is int and 0 <= x < 10 ** 10 else None
+
+    def ok(rx, x):
+        return x if isinstance(x, str) and rx.fullmatch(x) else None
+    cks = [{'order': ok(PAY_ORDER, c.get('order')), 'unit': ok(HELD_UNIT, c.get('unit')), 'price': num(c.get('price')),
+            'age_s': num(c.get('age_s')), 'digest_hex': ok(PAY_HEX, c.get('digest_hex')), 'paid': c.get('paid') is True,
+            'tx_hash': ok(PAY_TX, c.get('tx_hash')), 'settle_pending': c.get('settle_pending') is True,
+            'resendable': c.get('resendable') is True}
+           for c in (v.get('checkouts') if isinstance(v.get('checkouts'), list) else [])[-6:] if isinstance(c, dict)]
+    oo = [{'market_order': ok(PAY_ORDER, x.get('market_order')), 'age_s': num(x.get('age_s')),
+           'until_kst': held_kst(x.get('until'))}
+          for x in (v.get('open_market_orders') if isinstance(v.get('open_market_orders'), list) else [])[-3:]
+          if isinstance(x, dict)]
+    rd = ('ok', 'unavailable', 'no_buyer')
+    return {'earlier_checkouts': cks, 'open_market_orders': oo,
+            'chain_read': v.get('chain_read') if v.get('chain_read') in rd else None,
+            'market_read': v.get('market_read') if v.get('market_read') in rd else None}
 
 
 def pay_error_line(said, reply):
@@ -289,19 +305,18 @@ def held_result(r, now=None, wanted=None):
     if isinstance(r, dict) and r.get('code') == 'no_quote':
         return {'ok': False, 'code': 'no_quote',
                 'error': '이 품목·등급 안내가가 아직 없습니다. 가격을 정해 price로 넘기거나 check_item_inventory {sku, quote}로 먼저 정합니다'}
-    if isinstance(r, dict) and r.get('code') in ('payment_pending', 'payment_check_unavailable'):
+    if isinstance(r, dict) and r.get('code') in ('already_paid', 'resend_unavailable'):
         o = r.get('order')
         o = o if isinstance(o, str) and PAY_ORDER.fullmatch(o) else None
-        why = r.get('reason') if r.get('reason') in ('paid', 'order_open') else None
-        what = ('낸 결제가 이미 체인에 들어왔습니다' if why == 'paid' else '연 시장 주문이 아직 열려 있습니다(결제 진행 중)'
-                if why == 'order_open' else '결제가 들어왔는지 지금 확인할 수 없습니다')
-        until = r.get('until')
-        return {'ok': False, 'code': r['code'], 'order': o, 'reason': why,
-                'until_kst': held_kst(until) if why == 'order_open' else None,
-                'market_order': r.get('market_order') if why == 'order_open' and isinstance(r.get('market_order'), str)
-                and PAY_ORDER.fullmatch(r['market_order']) else None,
-                'error': f'이 문의에 앞서 낸 결제서({o or "?"})로 {what}. 새 결제서를 내지 않았습니다. 손님께 결제를 확인하고 '
-                         f'있다고 답하고, 이 문장을 그대로 넣습니다: {PAY_LINE} 결제서를 다시 내지 않습니다.'}
+        if r['code'] == 'already_paid':           # the one hard rule (W-20261201-1250)
+            err = (f'이 단위는 이 문의에 앞서 낸 결제서({o or "?"})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 낼 수 '
+                   f'없습니다. 손님께 결제를 확인하고 있다고 답하고, 이 문장을 그대로 넣습니다: {PAY_LINE}')
+        else:
+            err = ('앞 결제서를 그대로 다시 보낼 수 없습니다(없거나, 다른 단위·가격·조건이거나, 낸 지 2분이 지났습니다). '
+                   'payment_info를 보고 정하고, 새로 내려면 resend 없이 다시 호출합니다')
+        return {'ok': False, 'code': r['code'], 'order': o, 'tx_hash': PAY_TX.fullmatch(r['tx_hash']) and r['tx_hash']
+                if isinstance(r.get('tx_hash'), str) else None, 'payment_info': pay_info(r.get('payment_info')),
+                'error': err}
     if isinstance(r, dict) and r.get('code') == 'reissue_wait':
         until = r.get('held_until')
         return {'ok': False, 'code': 'reissue_wait', 'held_until': until if type(until) is int else None,
@@ -645,6 +660,16 @@ def install(ak, logs, checkout=False):
             "When private_checkout answers grade_evidence: attached, the reply normally also carries a fixed grade-evidence "
             "line (food grade is the shelf life left, and the market-signed certificate states the supply and expiry time; a very "
             "long reply drops the line). Point to that line when asked; do not claim the market verified the grade. A food checkout (its certificate has no grade) opens with the item, the grade the shop signed ('B등급(가게 서명)', when the claim is A, B or C), the signed price, the expiry when the certificate gives it, and then a line saying the market certificate leaves the food grade empty by design; the issue result's reply_note says which of these this checkout has."
+            "\nA further checkout in the same inquiry (operator 12/1, W-20261201-1250): before you issue another checkout "
+            "to a customer who already got one (they say it failed, 오류, or ask again), call private_checkout {op: status, "
+            "reply_to} and decide from its payment_info: earlier_checkouts (order, unit, price, age_s, paid = money with "
+            "that checkout came in, settle_pending, resendable) and the customer's open_market_orders (a payment usually "
+            "follows its order within seconds; an order names no shop). When one is paid or an order of theirs is open, "
+            "say the payment is being confirmed and issue nothing. When the customer only says it failed and the last one "
+            "is resendable, create with resend: true to send that same checkout again. When they say their kit refused the "
+            "checkout's signature, or want other terms, issue a new one. chain_read or market_read unavailable means that "
+            "fact is unknown, not absent. The shop itself refuses only a new checkout for a unit already paid "
+            "(already_paid); every create answer in such an inquiry carries payment_info too."
             "\nCustomer replies (operator 11/27): say what you can do first. Leave out disclaimer lines nobody asked about "
             "(결제서는 발급하지 않겠습니다, 검증한다는 뜻은 아닙니다, 취소되지 않았으니 유의). When you must say no (a price below what you "
             "can take, the refund rules, a fact no tool gives you), say it in one sentence and add what you can offer instead; "
@@ -1253,6 +1278,26 @@ def install(ak, logs, checkout=False):
 
     def call_one(self, name, args):
         ev = None
+        if checkout and name == 'private_checkout' and isinstance(args, dict) and args.get('op') == 'status':
+            # W-20261201-1250: the facts on this inquiry's checkouts before the model decides; nothing is signed
+            mind = getattr(active_mind, 'current', None)
+            ev = mind.pending.get(str(args.get('reply_to'))) if mind is not None else None
+            if not_mine(ev):
+                return {'ok': False, 'error': (mine_only() if getattr(par, 'worker', False) else elsewhere())[7:]}
+            if ev is None or ev.kind != 'a2a' or not ev.task:
+                return {'ok': False, 'error': 'private_checkout status needs reply_to of a live A2A message'}
+            said = CLAIMED.search(str(getattr(ev, 'frm', '') or ''))
+            unit = args.get('unit')
+            sargs = dict({'op': 'status', 'inquiry_task': ev.task}, **({'buyer': said.group(1)} if said else {}),
+                         **({'unit': unit} if isinstance(unit, str) and HELD_UNIT.fullmatch(unit) else {}))
+            try:
+                out = call(self, name, sargs)
+            except Exception:
+                out = None
+            r = out.get('result') if isinstance(out, dict) and out.get('ok') is True else None
+            if not isinstance(r, dict) or r.get('ok') is not True:
+                return {'ok': False, 'error': 'payment status could not be read'}
+            return {'ok': True, 'payment_info': pay_info(r.get('payment_info'))}
         if checkout and name == 'private_checkout' and isinstance(args, dict) and args.get('op') == 'create':
             mind = getattr(active_mind, 'current', None)
             ev = mind.pending.get(str(args.get('reply_to'))) if mind is not None else None
@@ -1272,12 +1317,11 @@ def install(ak, logs, checkout=False):
             # W-20261201-1250: the name the message claims (unverified) only looks for that buyer's open market
             # order before a reissue; a wrong one at most holds back that one inquiry's new checkout
             said = CLAIMED.search(str(getattr(ev, 'frm', '') or ''))
-            # r2 M2: fresh comes from the customer's words only, never from the model (said_error: an r2 arg, unused)
             args = dict({k: v for k, v in args.items()
-                         if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer', 'fresh', 'said_error')},
+                         if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer', 'resend')},
                         inquiry_task=ev.task, task=str(ev.task), **({'order': order} if order else {}),
                         **({'buyer': said.group(1)} if said else {}),
-                        **({'fresh': True} if REFUSED.search(str(getattr(ev, 'text', '') or '')) else {}))
+                        **({'resend': True} if args.get('resend') is True else {}))
         if ev is not None:
             try:
                 out = call(self, name, args)
@@ -1331,12 +1375,14 @@ def install(ak, logs, checkout=False):
             kept = next((old for old in ev.checkout_issued if old.digest == c.digest), c)   # a reissue keeps the first
             no_grade = _ungraded_food(payload)
             res = {'ok': True, 'order': order}
+            pi = pay_info(r.get('payment_info'))
+            if pi is not None:                  # W-20261201-1250: the earlier checkouts of this inquiry, for the model
+                res['payment_info'] = pi
             if r.get('reused') is True:
                 # W-20261201-1250 r1 I1: the model hears it is the same checkout, not a new signature
                 res['reused'] = True
                 res['reused_note'] = ('앞서 보낸 결제서와 같은 결제서입니다(새로 서명한 것이 아님). 손님께 같은 결제서를 다시 보낸다고 '
-                                      '안내합니다. 손님이 결제서 서명이 맞지 않는다·거절됐다고 말한 메시지에서는 가게가 자동으로 새로 '
-                                      '서명합니다. 같은 메시지에서 다시 호출해도 같은 결제서가 나옵니다')
+                                      '안내합니다. 손님 쪽에서 이 결제서 서명이 거절됐다면 resend 없이 다시 호출해 새로 냅니다')
             if kept.note and no_grade is None:
                 res['grade_evidence'] = 'attached'
             dup = r.get('duplicate_of')

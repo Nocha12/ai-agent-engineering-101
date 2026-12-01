@@ -1,11 +1,15 @@
 """private_checkout - a sealed (private) checkout for one unit we really hold, and the settle that follows it.
 
-op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?, fresh?}
-  W-20261201-1250: an inquiry with a checkout for the same SKU from the last 15 min gets no new one while money with
-  that checkout's digest came in or the buyer (the name the A2A message claims, set by the wrapper) has an open market
-  order since it (code payment_pending; payment_check_unavailable when that cannot be read); else the same checkout
-  again (reused) while it holds the unit with the same terms, unless fresh (the wrapper sets it when the customer
-  says their kit refused the checkout).
+op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?, resend?}
+  W-20261201-1250 (대표님 12/1 12:54: the model decides, the shop gives it the facts): for an inquiry with checkouts of
+  the same SKU from the last 15 min the answer carries payment_info: each one's order, unit, price, age_s, digest_hex,
+  paid (money with that digest came in: chain, unsettled row, or the ledger's paid_unsettled line) with its tx_hash,
+  settle_pending, resendable; the buyer's (the name the A2A message claims, set by the wrapper) open market orders since
+  the first one; chain_read / market_read. The one hard rule: no new checkout for a unit whose earlier checkout's digest
+  already has money in (code already_paid, the facts with it). resend: true hands back the last checkout (the same
+  bytes: its iat is kept) while it can be (same unit and terms, RESEND_SPAN), else code resend_unavailable.
+op status {unit?, inquiry_task, buyer?}
+  W-20261201-1250: payment_info of the inquiry's checkouts (of the unit's SKU, or of every SKU), nothing signed.
   Before signing: the unit is in our inventory now (GET /api/inventory), not promised to another inquiry's open checkout
   (an open checkout issued for the same inquiry - the same customer - does not block that customer's reissue; the
   inquiry is inquiry_task, set only by the A2A wrapper from the live message's task; without it nothing is spared),
@@ -57,22 +61,19 @@ MAX_WARRANTY = 72
 LOG = 'logs/checkouts.jsonl'
 # W-20261201-1250 (12/1 12:18:50 김경열-9143 62e52c37, 2,159): the customer paid the checkout (tx mined 12:19:13, its
 # market order o-b62d9cd8a3b3 open since 12:19:12), said "Maroo에서 오류" at 12:19:21, and a -2 checkout for the same unit
-# went out at 12:19:34; the customer paid that too and the first payment had to be refunded. Before a new checkout for
-# an inquiry that has one for the same SKU from the last REISSUE_SPAN, create looks for money in with that checkout's
-# digest (the chain, PAY_SCAN_MAX blocks back at most) and for an open market order of the buyer the A2A message
-# names since it: either one -> no new checkout (payment_pending); not readable -> none either
-# (payment_check_unavailable). Neither, and the last one still has RESEND_SPAN of its hold, the same unit and terms:
-# that same checkout again (reused), never a second one the customer could also pay.
+# went out at 12:19:34; the customer paid that too and the first payment had to be refunded. 대표님 12:54: the model
+# decides with the facts (payment_info, op status); the shop refuses only a new checkout for a unit already paid with an
+# earlier checkout's digest (already_paid). An unreadable chain or market is told, not a refusal.
 PAY_SCAN_MAX = 600           # blocks (about one a second) read back from the head
 LEDGER_BUDGET = 10           # s: the market ledger read before a reissue (r2 M4)
 PAY_SCAN_BUDGET = 15         # s for the whole chain read (live 12/1: 60 s back 2.0 s, 300 s 5.9 s, 600 s 13 s)
 PAY_SCAN_WINDOW = 420        # s: the chain is read back this far at most (a payment comes seconds after its market
                              # order and an order lives 600 s: older ones are the open-order check's)
 RESEND_SPAN = 120            # s: an earlier checkout handed back again only with 3 of its 5 min of hold left (r1 M5)
-ORDER_FRESH = 120            # s: an open market order counts only this young (r1 M1: orders name no shop; a payment
-                             # comes seconds after its order, and the chain read covers one already paid)
-PAY_TEXT = ('이 문의에 앞서 낸 결제서({order})로 {what}. 새 결제서를 내지 않습니다. 손님께 결제를 확인하고 있다고 답하고, '
-            '이미 보낸 결제가 체인에 있으면 다시 결제하지 마시라고 안내합니다')
+PAID_TEXT = ('이 단위는 이 문의에 앞서 낸 결제서({order})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 내지 않습니다. '
+             '손님께 결제를 확인하고 있다고 답하고, 이미 보낸 결제가 체인에 있으면 다시 결제하지 마시라고 안내합니다')
+RESEND_TEXT = ('앞 결제서를 그대로 다시 보낼 수 없습니다(없거나, 다른 단위·가격·조건이거나, 낸 지 2분이 지났습니다). '
+               'payment_info를 보고 정하고, 새로 내려면 resend 없이 다시 호출합니다')
 
 
 # --- shared quote block (same text in check_item_inventory, restock_shoutout, private_checkout, write_shop_card,
@@ -488,8 +489,8 @@ def _prior_checkouts(rows, holder, sku, now, inv=None):
 
 
 def _open_orders(ledger, buyer, t0, now):
-    """The buyer's market orders made since t0 (5 s slack) and in the last ORDER_FRESH seconds that are not expired and
-    not settled."""
+    """The buyer's market orders made since t0 (5 s slack) that are not expired and not settled (facts for the model:
+    orders name no shop, so one may be another shop's)."""
     done = {str((r.get('data') or {}).get('order')) for r in ledger if isinstance(r, dict) and r.get('kind') == 'settle'}
     out = []
     for r in ledger:
@@ -497,9 +498,9 @@ def _open_orders(ledger, buyer, t0, now):
         if r.get('kind') != 'order' or not isinstance(dt, dict) or dt.get('buyer') != buyer:
             continue
         ts, exp = r.get('ts'), dt.get('expires')
-        if type(ts) in (int, float) and type(exp) in (int, float) and ts >= t0 - 5 and now - ts <= ORDER_FRESH \
-                and exp > now and str(dt.get('order')) not in done:
-            out.append({'order': str(dt.get('order')), 'expires': int(exp)})
+        if type(ts) in (int, float) and type(exp) in (int, float) and ts >= t0 - 5 and exp > now \
+                and str(dt.get('order')) not in done:
+            out.append({'order': str(dt.get('order')), 'expires': int(exp), 'ts': ts})
     return out
 
 
@@ -583,37 +584,72 @@ def market_tail(kit, args, t0, now):
     return [rows[k] for k in sorted(rows, key=lambda x: (x is None, x or 0))]
 
 
-def payment_pending(kit, args, rows, prior, now):
-    """An answer for create when the inquiry's earlier checkout is paid or being paid (or that cannot be read)."""
-    t0, digests = min(r['ts'] for r in prior), {str(r['digest_hex']) for r in prior}
-    last = str(prior[-1].get('order'))
-    by_digest = {str(r['digest_hex']): str(r.get('order')) for r in prior}
-    unsettled = [r for r in rows if r.get('event') == 'unsettled' and r.get('digest_hex') in digests]
-    orders = set(by_digest.values())
+def payment_info(kit, args, rows, prior, now):
+    """The facts on the inquiry's earlier checkouts (prior, oldest first) for the model (see op create). Never raises:
+    a read that fails is told (chain_read / market_read 'unavailable')."""
+    t0 = min(r['ts'] for r in prior)
+    digests = {str(r['digest_hex']) for r in prior}
+    by_order = {str(r.get('order')): str(r['digest_hex']) for r in prior}
+    paid = {}
+    for r in rows:                                   # paid on chain, the market refused the settle
+        if r.get('event') == 'unsettled' and str(r.get('digest_hex')) in digests:
+            paid.setdefault(str(r['digest_hex']), r.get('tx_hash'))
     pay_rows = args.get('_payments', []) if kit.testing else _lines('logs/payments.jsonl')
-    owed = [e for e in pay_rows                      # r1 M2: written by the ledger's inflow scan (payment_ledger cron)
-            if isinstance(e, dict) and e.get('kind') == 'paid_unsettled' and str(e.get('checkout_order')) in orders]
-    if unsettled or owed:                            # paid on chain, never settled: money is in
-        o = by_digest.get(str(unsettled[-1].get('digest_hex')), last) if unsettled else str(owed[-1]['checkout_order'])
-        return {'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': o,
-                'error': PAY_TEXT.format(order=o, what='낸 결제가 이미 체인에 들어왔습니다')}
-    buyer = args.get('buyer')
+    for e in pay_rows:                               # the ledger's inflow scan (payment_ledger cron)
+        if isinstance(e, dict) and e.get('kind') == 'paid_unsettled' and str(e.get('checkout_order')) in by_order:
+            paid.setdefault(by_order[str(e['checkout_order'])], e.get('tx_hash'))
     try:
-        paid = chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW))
-        opened = _open_orders(market_tail(kit, args, t0, now), buyer, t0, now) \
-            if isinstance(buyer, str) and buyer else []
+        for x in chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW)):
+            paid.setdefault(str(x['input']), x['tx'])
+        chain = 'ok'
     except Exception:
-        return {'ok': False, 'code': 'payment_check_unavailable', 'order': last,
-                'error': PAY_TEXT.format(order=last, what='결제가 들어왔는지 지금 확인할 수 없습니다')}
-    if paid:
-        o = by_digest.get(paid[-1]['input'], last)
-        return {'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': o, 'tx_hash': paid[-1]['tx'],
-                'error': PAY_TEXT.format(order=o, what='낸 결제가 이미 체인에 들어왔습니다')}
-    if opened:
-        return {'ok': False, 'code': 'payment_pending', 'reason': 'order_open', 'order': last,
-                'market_order': opened[-1]['order'], 'until': opened[-1]['expires'],
-                'error': PAY_TEXT.format(order=last, what='연 시장 주문이 아직 열려 있습니다(결제 진행 중)')}
-    return None
+        chain = 'unavailable'
+    buyer, opened, market = args.get('buyer'), [], 'no_buyer'
+    if isinstance(buyer, str) and buyer:
+        try:
+            opened = _open_orders(market_tail(kit, args, t0, now), buyer, t0, now)
+            market = 'ok'
+        except Exception:
+            market = 'unavailable'
+    sent = {}
+    for r in rows:                                   # a settle POST with no market answer yet
+        o = str(r.get('order'))
+        if o in by_order:
+            if r.get('event') == 'settle_sent':
+                sent[o] = True
+            elif closes(r):
+                sent[o] = False
+    cks = []
+    for i, r in enumerate(prior):
+        d, o, age = str(r['digest_hex']), str(r.get('order')), int(now - r['ts'])
+        tx = paid.get(d)
+        cks.append({'order': o, 'unit': r.get('unit'), 'price': r.get('price'), 'age_s': age, 'digest_hex': d,
+                    'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None,
+                    'settle_pending': sent.get(o) is True or d in paid,
+                    'resendable': i == len(prior) - 1 and d not in paid and age < RESEND_SPAN})
+    return {'checkouts': cks, 'chain_read': chain, 'market_read': market,
+            'open_market_orders': [{'market_order': x['order'], 'age_s': int(now - x['ts']), 'until': x['expires']}
+                                   for x in opened]}
+
+
+def status(args, kit):
+    """op status: payment_info of this inquiry's checkouts from the last REISSUE_SPAN (the unit's SKU, or all)."""
+    holder = args.get('inquiry_task')
+    if not holder:
+        return {'ok': False, 'error': 'status needs the inquiry (set by the wrapper)'}
+    holder, now = str(holder), time.time()
+    rows = _lines(_p(kit, LOG))
+    mine = [r for r in rows if r.get('event') == 'issued' and r.get('holder') == holder]
+    unit = args.get('unit')
+    skus = [r.get('sku') for r in mine if not unit or r.get('unit') == unit]
+    prior = []
+    for s in dict.fromkeys(skus):
+        prior += _prior_checkouts(rows, holder, s, now)
+    prior.sort(key=lambda r: r['ts'])
+    if not prior:
+        return {'ok': True, 'payment_info': {'checkouts': [], 'open_market_orders': [], 'chain_read': None,
+                                             'market_read': None}}
+    return {'ok': True, 'payment_info': payment_info(kit, args, rows, prior, now)}
 
 
 def digest(jwt):
@@ -724,6 +760,15 @@ def unit_now(inv, unit_id):
 
 
 def create(args, kit):
+    """op create; payment_info (when the inquiry has earlier checkouts of the SKU) rides on every answer."""
+    box = {}
+    out = _create(args, kit, box)
+    if box.get('info') is not None and isinstance(out, dict) and 'payment_info' not in out:
+        out = dict(out, payment_info=box['info'])
+    return out
+
+
+def _create(args, kit, box):
     unit_id, claim = str(args.get('unit') or ''), args.get('claim', args.get('grade'))   # v1 callers said grade
     price, warranty, task = args.get('price'), args.get('warranty_hours', 0), args.get('task')
     holder = args.get('inquiry_task')                # set only by the A2A wrapper (live task); see open_hold
@@ -752,13 +797,18 @@ def create(args, kit):
     holder0 = str(holder) if holder else None
     rows0 = _lines(_p(kit, LOG)) if holder0 else []
     prior = _prior_checkouts(rows0, holder0, sku, now, inv) if holder0 else []
-    if prior:                                        # W-20261201-1250: see PAY_TEXT
-        pend = payment_pending(kit, args, rows0, prior, now)
-        if pend is not None:
-            return pend
-        again = resend(kit, args, rows0, prior, u, unit_id, grade, price, warranty, task, now)
-        if again is not None:
-            return again
+    if prior:                                        # W-20261201-1250: the facts for the model (op create)
+        info = payment_info(kit, args, rows0, prior, now)
+        box['info'] = info
+        hit = [c for c in info['checkouts'] if c['paid'] and c['unit'] == unit_id]
+        if hit:                                      # the one hard rule: this unit is paid already
+            return {'ok': False, 'code': 'already_paid', 'order': hit[-1]['order'], 'tx_hash': hit[-1]['tx_hash'],
+                    'error': PAID_TEXT.format(order=hit[-1]['order'])}
+    if args.get('resend') is True:
+        again = resend(kit, args, rows0, prior, u, unit_id, grade, price, warranty, task, now) if prior else None
+        if again is None:
+            return {'ok': False, 'code': 'resend_unavailable', 'error': RESEND_TEXT}
+        return again
     gfloors = {}                                     # every grade of this SKU, as check_item_inventory (review r1 I4)
     for x in inv.get('units') or []:
         if isinstance(x, dict) and x.get('sku') == sku and x.get('grade') and unit_now(inv, x.get('unit')):
@@ -953,8 +1003,6 @@ def resend(kit, args, rows, prior, u, unit_id, grade, price, warranty, task, now
     hold, is for this unit, grade and warranty at the price asked (or none asked), its chain of reissues is under
     REISSUE_SPAN (else reissue_wait as before) and the signature comes out the same; None otherwise."""
     last = prior[-1]
-    if args.get('fresh') is True:                    # r1 I1: the customer's kit refused that very checkout
-        return None
     if not (last.get('unit') == unit_id and last.get('grade') == grade and last.get('warranty_hours') == warranty
             and (price is None or price == last.get('price')) and type(last.get('price')) is int
             and type(last.get('ts')) is int and 0 <= now - last['ts'] < RESEND_SPAN
@@ -1122,4 +1170,6 @@ def run(args, kit):
         return create(args, kit)
     if op == 'settle':
         return settle(args, kit)
-    return {'ok': False, 'error': 'op must be create or settle'}
+    if op == 'status':
+        return status(args, kit)
+    return {'ok': False, 'error': 'op must be create, settle or status'}

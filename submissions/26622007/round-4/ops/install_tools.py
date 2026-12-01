@@ -38,8 +38,11 @@ TOOLS = {
          'pay_limit': 200000, 'timeout': 180}),
     'private_checkout': (
         '비공개 결제서 발급(create)과 정산(settle). 발급 전에 실재고·다른 결제서 예약·등급(상품명·인증서)·서명 지갑=가게 지갑·하한가를 확인합니다. '
-        'args create {op, unit, price?, task, warranty_hours, claim, order?, endgame?}, '
-        'settle {op, order, checkout_jwt, checkout_mandate, payment_mandate}. 결과에 refund:true가 있으면 환불 3단계로 갑니다. '
+        'args create {op, unit, price?, task, warranty_hours, claim, order?, endgame?, resend?}, '
+        'settle {op, order, checkout_jwt, checkout_mandate, payment_mandate}, status {op, unit?}. 결과에 refund:true가 있으면 환불 3단계로 갑니다. '
+        '같은 문의에 앞서 낸 결제서가 있으면 결과에 payment_info(앞 결제서별 결제 여부·정산 대기·다시 보낼 수 있는지, 손님의 열린 시장 주문)가 '
+        '붙습니다. status는 서명 없이 그것만 봅니다. resend:true는 앞 결제서를 그대로 다시 보냅니다. 이미 결제된 단위의 새 결제서만 '
+        '거절됩니다(already_paid). '
         'price를 빼면 그 품목·등급 안내가(check_item_inventory의 price)로 냅니다. 처음 낸 가격이 안내가가 되고, 결과 quote가 안내가입니다. '
         '떨이(기한 임박) unit은 price를 빼면 떨이가로 내고, 하한도 남은 시간만큼 낮아 원가 아래로 낼 수 있습니다(결과 clearance).',
         {'network': [MARKET, RPC], 'write': w('logs/checkouts.jsonl', 'logs/sales.jsonl') + ['logs/refunds.test.jsonl'] + ['logs/quotes.json', 'logs/quotes.json.tmp', 'logs/quotes.test.json', 'logs/quotes.test.json.tmp'],

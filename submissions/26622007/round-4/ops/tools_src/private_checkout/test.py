@@ -472,9 +472,7 @@ def test(run, kit):
         assert late.get('refund') is True, late
         # W-20261201-1250 (12/1 12:19 김경열-9143 2,159): the customer paid checkout 62e52c37 (tx mined 12:19:13, market
         # order open), said "오류" at 12:19:21, and the agent issued -2 for the same unit at 12:19:34; both were paid.
-        # Before a new checkout for an inquiry that has one for the same SKU within REISSUE_SPAN: money in with that
-        # digest, or an open market order of the buyer since it -> no new checkout (payment_pending). Neither, and the
-        # last one still valid with the same terms -> that checkout again (reused), not a new -2.
+        # 대표님 12:54: the model decides with payment_info; the shop refuses only a new checkout for a paid unit.
         up = dict(unit, unit='u-pp', sku='GPP', cert={'unit': 'u-pp', 'grade': 'B'})
         up2 = dict(up, unit='u-pp2', cert={'unit': 'u-pp2', 'grade': 'B'})
         pinv = dict(inv, units=[up, up2])
@@ -483,37 +481,58 @@ def test(run, kit):
         p1 = run(pa, kit)
         assert p1['ok'] and p1['order'] == 't-pp', p1
         dg1 = logic_digest(p1['checkout_jwt'])
+        assert 'payment_info' not in p1, p1                                       # a first checkout: no facts to give
         n_issued = sum(1 for l in open(FILES[0]) if '"issued"' in l)
+        PAYTX = '0x' + '5' * 64
+        # the one hard rule: money in with the earlier checkout's digest and the same unit -> no new checkout, the facts
+        paid = run(dict(pa, order='t-pp-2', _chain_paid=[{'input': dg1, 'ok': True, 'tx': PAYTX}]), kit)
+        assert not paid['ok'] and paid.get('code') == 'already_paid' and paid['order'] == 't-pp', paid
+        assert paid['tx_hash'] == PAYTX and '다시 결제하지' in paid['error'], paid
+        c0 = paid['payment_info']['checkouts'][-1]
+        assert c0['paid'] is True and c0['digest_hex'] == dg1 and c0['tx_hash'] == PAYTX and c0['settle_pending'], c0
+        assert c0['resendable'] is False and paid['payment_info']['chain_read'] == 'ok', paid
+        ow = run(dict(pa, order='t-pp-2', _payments=[{'kind': 'paid_unsettled', 'checkout_order': 't-pp',
+                                                      'tx_hash': '0x' + '8' * 64}]), kit)
+        assert ow.get('code') == 'already_paid' and ow['tx_hash'] == '0x' + '8' * 64, ow     # the ledger's line
+        with open(FILES[0], 'a') as f:
+            f.write(json.dumps({'event': 'unsettled', 'digest_hex': dg1, 'order': 't-pp', 'ts': 1}) + '\n')
+        uns = run(dict(pa, order='t-pp-2'), kit)
+        assert uns.get('code') == 'already_paid', uns                                          # an unsettled row
+        lines_ = open(FILES[0]).read().splitlines(True)
+        open(FILES[0], 'w').writelines(lines_[:-1])
+        # facts only (no refusal): a failed tx, another checkout's payment, an open order, unreadable chain/market
         tnow = time.time()
-        paid = run(dict(pa, order='t-pp-2', _chain_paid=[{'input': dg1, 'ok': True, 'tx': '0x' + '5' * 64}]), kit)
-        assert not paid['ok'] and paid.get('code') == 'payment_pending' and paid.get('reason') == 'paid', paid
-        assert paid['order'] == 't-pp' and '다시 결제하지' in paid['error'], paid
-        failed = run(dict(pa, order='t-pp-2', _chain_paid=[{'input': dg1, 'ok': False, 'tx': '0x' + '6' * 64}]), kit)
-        assert failed.get('code') != 'payment_pending', failed                   # a failed tx moved no money
-        other = run(dict(pa, order='t-pp-2', _chain_paid=[{'input': 'ab' * 32, 'ok': True, 'tx': '0x' + '7' * 64}]), kit)
-        assert other.get('code') != 'payment_pending', other                     # another checkout's payment
         o_open = {'kind': 'order', 'ts': tnow - 5, 'data': {'order': 'o-kk', 'buyer': '김경열-9143', 'expires': tnow + 590}}
-        opened = run(dict(pa, order='t-pp-2', _ledger=[o_open]), kit)
-        assert opened.get('code') == 'payment_pending' and opened.get('reason') == 'order_open', opened
-        assert opened.get('market_order') == 'o-kk', opened
+        for extra, check in (
+                (dict(_chain_paid=[{'input': dg1, 'ok': False, 'tx': '0x' + '6' * 64}]), lambda i: not i['checkouts'][-1]['paid']),
+                (dict(_chain_paid=[{'input': 'ab' * 32, 'ok': True, 'tx': '0x' + '7' * 64}]), lambda i: not i['checkouts'][-1]['paid']),
+                (dict(_ledger=[o_open]), lambda i: [x['market_order'] for x in i['open_market_orders']] == ['o-kk']
+                 and i['open_market_orders'][0]['age_s'] >= 4 and i['market_read'] == 'ok'),
+                (dict(buyer=None, _ledger=[o_open]), lambda i: i['open_market_orders'] == [] and i['market_read'] == 'no_buyer'),
+                (dict(_chain_paid=None), lambda i: i['chain_read'] == 'unavailable'),
+                (dict(_ledger=None), lambda i: i['market_read'] == 'unavailable')):
+            r_ = run(dict(pa, order='t-pp-2', resend=True, **extra), kit)
+            assert r_['ok'] and r_.get('reused') and r_['order'] == 't-pp', (extra, r_)
+            assert check(r_['payment_info']), (extra, r_['payment_info'])
+            assert r_['payment_info']['checkouts'][-1]['resendable'] is True, r_
         s_kk = {'kind': 'settle', 'ts': tnow - 1, 'data': {'order': 'o-kk', 'shop': 'x', 'sealed': 'y'}}
         for led in ([dict(o_open, data=dict(o_open['data'], buyer='남-1'))],          # another buyer
                     [dict(o_open, data=dict(o_open['data'], expires=tnow - 1))],      # expired
                     [o_open, s_kk],                                                   # settled
                     [dict(o_open, ts=tnow - 3600)]):                                  # before the checkout
-            r_ = run(dict(pa, order='t-pp-2', _ledger=led), kit)
-            assert r_.get('code') != 'payment_pending', (led, r_)
-        no_buyer = run(dict(pa, order='t-pp-2', buyer=None, _ledger=[o_open]), kit)
-        assert no_buyer.get('code') != 'payment_pending', no_buyer               # no claimed name: chain only
-        down = run(dict(pa, order='t-pp-2', _chain_paid=None), kit)
-        assert not down['ok'] and down.get('code') == 'payment_check_unavailable', down   # unknown: no new checkout
-        ldown = run(dict(pa, order='t-pp-2', _ledger=None), kit)
-        assert not ldown['ok'] and ldown.get('code') == 'payment_check_unavailable', ldown
+            r_ = run(dict(pa, order='t-pp-2', resend=True, _ledger=led), kit)
+            assert r_['payment_info']['open_market_orders'] == [], (led, r_)
+        st = run({'op': 'status', 'unit': 'u-pp', 'inquiry_task': 't-pp', 'buyer': '김경열-9143', '_ledger': [o_open],
+                  '_chain_paid': [{'input': dg1, 'ok': True, 'tx': PAYTX}]}, kit)
+        assert st['ok'] and st['payment_info']['checkouts'][-1]['paid'] and st['payment_info']['open_market_orders'], st
+        assert 'checkout_jwt' not in json.dumps(st), st                                        # status signs nothing
+        assert run({'op': 'status', 'inquiry_task': 't-none'}, kit)['payment_info']['checkouts'] == []
+        assert not run({'op': 'status'}, kit)['ok']
         assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # none of these issued anything
         g_ = run.__globals__
         clock0 = g_['time']
 
-        class Clock:                                                          # r1 M4: the resend 30 s later
+        class Clock:                                                          # the resend 30 s later
             def __init__(self, t):
                 self.t = t
 
@@ -525,46 +544,31 @@ def test(run, kit):
         iat1 = p1['payload']['iat']
         g_['time'] = Clock(iat1 + 30)
         try:
-            again = run(dict(pa, order='t-pp-2', price=None), kit)               # nothing paid: the same checkout again
+            again = run(dict(pa, order='t-pp-2', price=None, resend=True), kit)  # the model asks for the same one
             assert again['ok'] and again.get('reused') and again['order'] == 't-pp', again
             assert again['checkout_jwt'] == p1['checkout_jwt'] and again['payload']['iat'] == iat1, again
             assert '새 서명이 아님' in again['reissue']['note'], again
-            same_p = run(dict(pa, order='t-pp-2'), kit)                           # the same price named: the same too
-            assert same_p['ok'] and same_p.get('reused') and same_p['order'] == 't-pp', same_p
             assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued  # no -2 row
-            fr = run(dict(pa, order='t-pp-2', fresh=True), kit)                   # r1 I1: their kit refused it
-            assert fr['ok'] and not fr.get('reused') and fr['order'] == 't-pp-2' and fr['payload']['iat'] == iat1 + 30, fr
-            g_['time'] = Clock(iat1 + 30 + 125)                                   # r1 M5: past RESEND_SPAN of the last
-            late = run(dict(pa, order='t-pp-3', price=None), kit)
-            assert late['ok'] and not late.get('reused') and late['order'] == 't-pp-3', late
+            other = run(dict(pa, order='t-pp-3', resend=True, price=80000), kit)  # other terms: not the same one
+            assert other.get('code') == 'resend_unavailable' and other['payment_info'], other
+            new = run(dict(pa, order='t-pp-2'), kit)                              # no resend asked: the model decided
+            assert new['ok'] and not new.get('reused') and new['order'] == 't-pp-2' and new['payload']['iat'] == iat1 + 30, new
+            assert [c['order'] for c in new['payment_info']['checkouts']] == ['t-pp'], new
+            g_['time'] = Clock(iat1 + 30 + 125)                                   # past RESEND_SPAN of the last
+            late = run(dict(pa, order='t-pp-3', price=None, resend=True), kit)
+            assert late.get('code') == 'resend_unavailable', late
+            assert [c['resendable'] for c in late['payment_info']['checkouts']] == [False, False], late
         finally:
             g_['time'] = clock0
-        newp = run(dict(pa, order='t-pp-4', price=80000), kit)                    # other terms: a new checkout, as before
-        assert newp['ok'] and not newp.get('reused') and newp['order'] == 't-pp-4', newp
-        # r1 I2: a sold unit (gone from the inventory) never blocks the next unit of the SKU for the inquiry
+        assert run(dict(pa, unit='u-pp2', order='t-r0', inquiry_task='t-r0', task='t-r0', resend=True), kit).get('code') \
+            == 'resend_unavailable'                                                # nothing earlier to resend
+        # I2: a sold unit (gone from the inventory) never blocks the next unit of the SKU for the inquiry
         sold = run(dict(pa, unit='u-pp2', order='t-pp-5', price=80000, _inventory=dict(pinv, units=[up2]),
-                        _chain_paid=[{'input': dg1, 'ok': True, 'tx': '0x' + '5' * 64}]), kit)
+                        _chain_paid=[{'input': dg1, 'ok': True, 'tx': PAYTX}]), kit)
         assert sold['ok'] and sold['order'] == 't-pp-5', sold
-        # review-r3 I1: the live t-pp-5 of the same inquiry is resent, never hidden behind the sold t-pp (u-pp gone)
-        sib = run(dict(pa, unit='u-pp2', order='t-pp-7', price=80000, _inventory=dict(pinv, units=[up2])), kit)
+        # another unit while the first is paid: issued, the facts with it (the model decides)
+        sib = run(dict(pa, unit='u-pp2', order='t-pp-7', price=80000, resend=True), kit)
         assert sib['ok'] and sib.get('reused') and sib['order'] == 't-pp-5', sib
-        # r1 M2: the ledger's paid_unsettled line names the checkout: paid, whatever the chain read says
-        ow = run(dict(pa, order='t-pp-6', _payments=[{'kind': 'paid_unsettled', 'checkout_order': 't-pp',
-                                                      'tx_hash': '0x' + '8' * 64}]), kit)
-        assert ow.get('code') == 'payment_pending' and ow['order'] == 't-pp' and ow['reason'] == 'paid', ow
-        ow2 = run(dict(pa, order='t-pp-6', _payments=[{'kind': 'transfer_in', 'checkout_order': 't-pp'},
-                                                       {'kind': 'paid_unsettled', 'checkout_order': 'o-else'}]), kit)
-        assert ow2.get('code') != 'payment_pending', ow2
-        # r1 M1: an open order older than ORDER_FRESH no longer blocks (it may be another shop's or dropped)
-        g_['time'] = Clock(iat1 + 130)
-        try:
-            oo_ = dict(o_open, data=dict(o_open['data'], expires=iat1 + 600))
-            young = run(dict(pa, order='t-pp-6', _ledger=[dict(oo_, ts=iat1 + 20)]), kit)
-            assert young.get('code') == 'payment_pending' and young.get('reason') == 'order_open', young
-            aged = run(dict(pa, order='t-pp-6', _ledger=[dict(oo_, ts=iat1 + 5)]), kit)
-            assert aged.get('code') != 'payment_pending', aged
-        finally:
-            g_['time'] = clock0
         up3 = dict(up, unit='u-pp3', cert={'unit': 'u-pp3', 'grade': 'B'})       # u-pp2 is held by t-pp-5 now
         first_only = run(dict(pa, unit='u-pp3', order='t-q1', inquiry_task='t-q', task='t-q', _chain_paid=None,
                               _ledger=None, _inventory=dict(pinv, units=[up, up2, up3])), kit)

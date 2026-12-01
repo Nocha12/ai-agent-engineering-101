@@ -187,8 +187,7 @@ class Tools(ak.Toolbox):
                                            'quote': 8534, 'reused': True,
                                            'checkout_hash': b64url(hashlib.sha256(tok.encode()).digest())}}
         if RESEND['pending']:
-            return {'ok': True, 'result': {'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': 'o-x',
-                                           'error': 'RAW'}}
+            return {'ok': True, 'result': {'ok': False, 'code': 'already_paid', 'order': 'o-x', 'error': 'RAW'}}
         pl = {'id': 'checkout', 'item': 'G1', 'price': 8534, 'claim': 'B', 'unit': args['unit'], 'order': args.get('order'),
               'task': args.get('inquiry_task'), 'iat': int(time.time()), 'n': len(ISSUED), 'cert': {'pad': 'x' * 450}}
         if args['unit'] == 'u-abcdefabcdef':
@@ -466,18 +465,8 @@ class CustomerFlow(unittest.TestCase):
         self.assertEqual(again['agent_says'].count(rec.PAY_LINE), 1, again['agent_says'][-300:])
         self.assertLess(again['agent_says'].index(rec.PAY_LINE), cd.VISIBLE, again['agent_says'])
         self.assertNotIn(rec.PAY_LINE, first['agent_says'])
-        self.assertIs(SEEN['args'].get('fresh'), None, SEEN)            # 오류 is not a refusal: no fresh flag
 
-    def test_refused_checkout_asks_the_tool_for_a_fresh_one(self):
-        async def go():
-            async with self.client() as c:
-                cu = Customer(c)
-                await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
-                return await cu.talk('nocha12', '결제서 서명이 가게 지갑과 맞지 않아 거절됐어요. 결제서 다시 주세요')
-        run(go())
-        self.assertIs(SEEN['args'].get('fresh'), True, SEEN)
-
-    def test_error_with_payment_pending_issues_nothing_and_says_the_pay_line(self):
+    def test_error_with_the_unit_already_paid_issues_nothing_and_says_the_pay_line(self):
         async def go():
             async with self.client() as c:
                 cu = Customer(c)
