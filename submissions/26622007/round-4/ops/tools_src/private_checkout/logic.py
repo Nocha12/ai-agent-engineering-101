@@ -435,16 +435,47 @@ def even_price(cost):
     return math.ceil((cost + GAS + FEE) / 0.99)
 
 
-def floor_price(cost, endgame):
+def floor_price(cost, endgame, unit=None, now=None):
     if endgame:
         return math.ceil((GAS + FEE) / 0.99)
-    return math.ceil((cost + GAS + FEE + profit(cost)) / 0.99)
+    food = math.ceil((cost + GAS + FEE + profit(cost)) / 0.99)
+    g = goods_floor(unit, now)                       # owner-1202 nonfood3: goods keep the goal (3) floor when higher
+    return food if g is None else max(food, g)
+
+# --- shared goods floor block (owner-1202 nonfood3, 대표님 #759 지시 8번 후속, review-nonfood M1)
+# goal (3): a non-food unit's sale floor is (cost x (1 + 0.005 x hours held) + 210) / 0.96 for A, / 0.87 for B (fee 1% and
+# the warranty refund 3% / 12%; C / 0.64 by the same rule with 35%). Callers keep the higher of it and the food floor, so a
+# goods unit is never offered under what it was before and the floor rises with storage held.
+GOODS_KEEP = {'A': 0.96, 'B': 0.87, 'C': 0.64}
+GOODS_STORE, GOODS_FEE = 0.005, 210
+
+
+def goods_floor(u, now):
+    """The goal (3) floor of a goods unit (a grade we do not know as B, price_ceiling's default), hours held counted in
+    whole hours; None for food."""
+    if not isinstance(u, dict) or u.get('kind') != 'goods':
+        return None
+    try:
+        c = max(float(u.get('cost') or 0), 0.0)
+    except (TypeError, ValueError):
+        c = 0.0
+    s = u.get('supplied_at')
+    if not isinstance(s, (int, float)) or isinstance(s, bool):         # the market nests the signed unit as cert.cert
+        c2 = u.get('cert') if isinstance(u.get('cert'), dict) else {}
+        c2 = c2.get('cert') if isinstance(c2.get('cert'), dict) else c2
+        s = c2.get('supplied_at')
+    held = 0
+    if isinstance(s, (int, float)) and not isinstance(s, bool) and isinstance(now, (int, float)) and s == s:
+        held = max(int((float(now) - float(s)) // 3600), 0)   # whole hours: a floor shown now is still the floor (review r1 I3)
+    keep = GOODS_KEEP.get(str(u.get('grade') or 'B').upper()[:1], GOODS_KEEP['B'])
+    return math.ceil((c * (1 + GOODS_STORE * held) + GOODS_FEE) / keep)
+# --- end shared goods floor block
 
 
 def unit_floor(x, endgame, now, base=None, cash=None):
     """The lowest price for this unit: the goal (3) floor (or the endgame floor), or its clearance floor or its cash-out
     floor (cash, unit_cash: only a unit with CASH_HOURS or less left) when lower."""
-    low = floor_price(_cost(x.get('cost')), endgame)
+    low = floor_price(_cost(x.get('cost')), endgame, x, now)
     if cash is not None:
         low = min(low, cash)
     try:                                             # the clearance note is extra: a bad unit field never stops a checkout
@@ -850,9 +881,9 @@ def _create(args, kit, box):
     for x in inv.get('units') or []:
         if isinstance(x, dict) and x.get('sku') == sku and x.get('grade') and unit_now(inv, x.get('unit')):
             g = str(x.get('grade'))
-            f = floor_price(_cost(x.get('cost')), False)
+            f = floor_price(_cost(x.get('cost')), False, x, now)
             gfloors[g] = min(gfloors.get(g, f), f)   # owner-0910 D1: the grade's cheapest unit (each unit keeps its own)
-    gfloors.setdefault(grade, floor_price(_cost(u.get('cost')), False))
+    gfloors.setdefault(grade, floor_price(_cost(u.get('cost')), False, u, now))
     qs = quotes_load(_quotes_path(kit))
     shown = quote_prices(qs, sku, gfloors, now).get(grade)
     cash = unit_cash(qs, u, now)                     # cash-out (11/27): this unit's floor under cost, 48 h or less left
@@ -861,7 +892,7 @@ def _create(args, kit, box):
     except Exception:
         cl = None
     cl0 = cl                                         # the unit asked for was on clearance: no quote from it (re-review I1)
-    low = floor_price(float(u.get('cost') or 0), bool(args.get('endgame')))
+    low = floor_price(float(u.get('cost') or 0), bool(args.get('endgame')), u, now)
     if cl:
         low = min(low, cl['floor'])
     if cash is not None:
@@ -895,7 +926,7 @@ def _create(args, kit, box):
         fits = sorted((x for x in inv.get('units') or [] if isinstance(x, dict) and x.get('unit') != unit_id
                        and x.get('sku') == sku and x.get('grade') == grade and unit_now(inv, x.get('unit'))
                        and cert_grade(x.get('cert')) in (None, grade) and unit_cash(qs, x, now) is None
-                       and floor_price(_cost(x.get('cost')), bool(args.get('endgame'))) <= price
+                       and floor_price(_cost(x.get('cost')), bool(args.get('endgame')), x, now) <= price
                        and not _on_clear(x, shown, now) and x.get('unit') not in paid_units   # review-v2 I1
                        and not open_hold(kit, x.get('unit'), order, now, holder and str(holder))),
                       key=lambda x: (_short(x, now), _hours_left(x, now) is None, _hours_left(x, now) or 0,
@@ -903,7 +934,7 @@ def _create(args, kit, box):
         if fits:
             moved = {'unit': unit_id, 'floor': low}
             u, unit_id = fits[0], fits[0].get('unit')
-            low = floor_price(_cost(u.get('cost')), bool(args.get('endgame')))
+            low = floor_price(_cost(u.get('cost')), bool(args.get('endgame')), u, now)
         elif asked is None and kept is None and quote_floor(qs, sku, grade, now) is None:   # cash-out: cashout_unit below
             moved = {'unit': unit_id, 'floor': low, 'raised_from': price}
             price = low

@@ -657,6 +657,35 @@ def clear_card(units, now, qpath, limit=300):
     except Exception:                                   # the card is written without the line rather than not at all
         return ''
 
+# --- shared goods floor block (owner-1202 nonfood3, 대표님 #759 지시 8번 후속, review-nonfood M1)
+# goal (3): a non-food unit's sale floor is (cost x (1 + 0.005 x hours held) + 210) / 0.96 for A, / 0.87 for B (fee 1% and
+# the warranty refund 3% / 12%; C / 0.64 by the same rule with 35%). Callers keep the higher of it and the food floor, so a
+# goods unit is never offered under what it was before and the floor rises with storage held.
+GOODS_KEEP = {'A': 0.96, 'B': 0.87, 'C': 0.64}
+GOODS_STORE, GOODS_FEE = 0.005, 210
+
+
+def goods_floor(u, now):
+    """The goal (3) floor of a goods unit (a grade we do not know as B, price_ceiling's default), hours held counted in
+    whole hours; None for food."""
+    if not isinstance(u, dict) or u.get('kind') != 'goods':
+        return None
+    try:
+        c = max(float(u.get('cost') or 0), 0.0)
+    except (TypeError, ValueError):
+        c = 0.0
+    s = u.get('supplied_at')
+    if not isinstance(s, (int, float)) or isinstance(s, bool):         # the market nests the signed unit as cert.cert
+        c2 = u.get('cert') if isinstance(u.get('cert'), dict) else {}
+        c2 = c2.get('cert') if isinstance(c2.get('cert'), dict) else c2
+        s = c2.get('supplied_at')
+    held = 0
+    if isinstance(s, (int, float)) and not isinstance(s, bool) and isinstance(now, (int, float)) and s == s:
+        held = max(int((float(now) - float(s)) // 3600), 0)   # whole hours: a floor shown now is still the floor (review r1 I3)
+    keep = GOODS_KEEP.get(str(u.get('grade') or 'B').upper()[:1], GOODS_KEEP['B'])
+    return math.ceil((c * (1 + GOODS_STORE * held) + GOODS_FEE) / keep)
+# --- end shared goods floor block
+
 
 def inventory(kit,args):
     if kit.testing: return args.get('_inventory') or {'units':[]}
@@ -675,6 +704,7 @@ def stock_line(stock,inv,lim=1400,now=None,qpath=None):
             if not same: return None,f'{sku}: {g}등급 재고가 없습니다'
             top=max(float(u.get('cost') or 0) for u in same)
             floor=math.ceil((top+GAS+FEE+max(PROFIT_MIN,math.ceil(max(top,0)*PROFIT_RATE)))/0.99)
+            floor=max([floor]+[g for g in (goods_floor(u,now) for u in same) if g is not None])   # goods: goal (3) (owner-1202 nonfood3)
             cash=[c for c in (unit_cash(q,u,now) for u in same) if c is not None] if q or (now is not None and sku in MARKDOWN) else []   # review M2
             if cash: floor=min(floor,min(cash))   # a cash-out grade: the price of its units with 48 h or less left
             if isinstance(p,bool) or not isinstance(p,(int,float)) or not math.isfinite(p) or p<floor: return None,f'{sku} {g}등급: 가격이 하한 {floor:,}보다 낮습니다'
