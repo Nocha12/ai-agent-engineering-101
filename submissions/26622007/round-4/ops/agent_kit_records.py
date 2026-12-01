@@ -254,9 +254,13 @@ PAY_ORDER = re.compile(r'[A-Za-z0-9-]{1,80}')
 # r1 I1: the customer's kit refused the checkout (12/1: 28 of 52 same-terms reissues followed one): a fresh checkout
 # r2 I1/M2: a refusal word next to 서명/결제서/checkout/signature (not 가격이 예산에 맞지 않네요, 검증된 상품인가요)
 _RF_WHO = r'(서명|결제서|checkout|signature|jwt)'
-_RF_WHAT = (r'(거절|거부|불일치|안 ?맞|맞지 ?않|유효하지 ?않|아니래|아니랍|위조|검증|확인이? ?안|실패|틀리|틀렸|달라|다르|잘못|'
-            r'invalid|mismatch|reject|verif|fail|bad|wrong|not (valid|signed))')
+# r4 I1: strong refusal words with any of them; the generic ones (실패, fail: also a failed payment) only with 서명
+_RF_WHAT = (r'(거절|거부|불일치|안 ?맞|맞지 ?않|유효하지 ?않|아니래|아니랍|위조|검증[^.,?!]{0,4}(실패|안)|'
+            r'invalid|mismatch|reject|verification failed|not (valid|signed))')
+_RF_SIG = r'(서명|signature|jwt)'
+_RF_WEAK = r'(검증|확인이? ?안|실패|틀리|틀렸|달라|다르|잘못|verif|\bfail|\bbad\b|\bwrong\b)'
 REFUSED = re.compile(_RF_WHO + r'[^.,?!]{0,12}' + _RF_WHAT + '|' + _RF_WHAT + r'[^.,?!]{0,12}' + _RF_WHO
+                     + '|' + _RF_SIG + r'[^.,?!]{0,12}' + _RF_WEAK + '|' + _RF_WEAK + r'[^.,?!]{0,12}' + _RF_SIG
                      + r'|(서명|signature).{0,12}(오류|에러|error)', re.I)
 CLAIMED = re.compile(r"says it is '([^'\"]{1,60})'")
 
@@ -1268,7 +1272,7 @@ def install(ak, logs, checkout=False):
             # W-20261201-1250: the name the message claims (unverified) only looks for that buyer's open market
             # order before a reissue; a wrong one at most holds back that one inquiry's new checkout
             said = CLAIMED.search(str(getattr(ev, 'frm', '') or ''))
-            # r2 M2: fresh and said_error come from the customer's words only, never from the model
+            # r2 M2: fresh comes from the customer's words only, never from the model (said_error: an r2 arg, unused)
             args = dict({k: v for k, v in args.items()
                          if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer', 'fresh', 'said_error')},
                         inquiry_task=ev.task, task=str(ev.task), **({'order': order} if order else {}),
