@@ -35,7 +35,7 @@ class Auto(unittest.TestCase):
 
     def lost(self):
         p = self.d / 'logs' / 'lost_deals.jsonl'
-        return [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines()] if p.exists() else []
+        return [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines() if l.startswith('{')] if p.exists() else []
 
     def test_rows_and_dedup(self):
         H = 3600
@@ -65,6 +65,35 @@ class Auto(unittest.TestCase):
             self.assertNotIn(w, r['reason'])
         self.assertEqual(L.record(self.d, NOW + 120), 0)                       # the next cron run writes nothing again
         self.assertEqual(len(self.lost()), 2)
+
+    def test_reissue_in_the_same_conversation_and_no_buyer(self):     # review r1 I: live shape
+        H = 3600
+        t = 'd9a1159d-0000-4000-8000-a64b0b3dcff3'
+        self.write('checkouts.jsonl', [
+            issued(t, None, 'S1', NOW - 2 * H, 'a1'),                         # buyer None, unpaid
+            issued(t + '-2', None, 'S1', NOW - 2 * H + 93, 'a2'),             # its reissue was paid
+            issued('u1', None, 'S2', NOW - 2 * H, 'b1'),
+            issued('u1-2', None, 'S2', NOW - 2 * H + 60, 'b2'),              # both unpaid: one row
+            issued('v1', None, 'S3', NOW - 2 * H, 'c1'),                     # the same unit sold elsewhere
+            issued('w1', '갑-0001', 'S4', NOW - 2 * H, 'e1'),                # the customer's no is already a row
+        ])
+        self.write('sales.jsonl', [{'ts': NOW - H, 'checkout_digest_hex': 'a2', 'checkout_order': t + '-2', 'sku': 'S1'},
+                                   {'ts': NOW - H, 'checkout_digest_hex': 'zz', 'checkout_order': 'x', 'sku': 'S3',
+                                    'unit': 'u-c1'}])
+        self.write('lost_deals.jsonl', [{'ts': NOW - 2 * H + 30, 'customer': '갑-0001', 'sku': 'S4',
+                                         'reason': '손님 거절: 가격', 'by': 'restock_shoutout'}])
+        self.assertEqual(L.record(self.d, NOW), 1)
+        rows = [r for r in self.lost() if r.get('by') == L.BY]
+        self.assertEqual([(r['order'], r['customer']) for r in rows], [('u1-2', '(익명)')])
+        self.assertEqual(L.record(self.d, NOW + 120), 0)
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools', 'food_candidates'))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('fc', os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                          'tools_src', 'food_candidates', 'logic.py'))
+        fc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fc)
+        for r in self.lost():                                              # never a reason to buy
+            self.assertFalse(fc.out_of_stock(r), r)
 
     def test_no_files(self):
         self.assertEqual(L.record(self.d, NOW), 0)
