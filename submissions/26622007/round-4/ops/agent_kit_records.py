@@ -669,7 +669,8 @@ def install(ak, logs, checkout=False):
             "reply_to} and decide from its payment_info: earlier_checkouts (order, unit, price, age_s, paid = money with "
             "that checkout came in, settle_pending, refund_owed, resendable) and the customer's open_market_orders (a "
             "payment usually follows its order within seconds; an order names no shop). When the checkout they mean is "
-            "paid, tell them the payment is in and being confirmed and do not issue that unit again; when an order of "
+            "paid, tell them the payment is in and being confirmed and issue nothing more for that purchase (no other "
+            "unit either); when an order of "
             "theirs is open and young, say the payment is probably on its way and wait for it. A further unit they clearly "
             "ask for is a new sale. When the customer only says it failed and the last one is resendable, create with "
             "resend: true to send that same checkout again. When they say their kit refused the checkout's signature, or "
@@ -1325,7 +1326,7 @@ def install(ak, logs, checkout=False):
             # W-20261201-1250: the name the message claims (unverified) only looks for that buyer's open market
             # order before a reissue; a wrong one at most holds back that one inquiry's new checkout
             said = CLAIMED.search(str(getattr(ev, 'frm', '') or ''))
-            if 'resend' in args and args.get('resend') is not True:     # review-v2 M4: never a new one instead
+            if args.get('resend') is not None and type(args.get('resend')) is not bool:   # review-v2 M4, r2 M3: not 1/"true"
                 return {'ok': False, 'error': 'resend must be true or left out'}
             args = dict({k: v for k, v in args.items()
                          if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer', 'resend')},
