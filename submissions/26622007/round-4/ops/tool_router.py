@@ -24,9 +24,10 @@ INTENTS = {
               'check_item_inventory {sku} -> answer item, grade, expiry date and time, price in 크레딧.' + ' {SUB}'),
     'order': ('The customer wants to buy or asks for a checkout, possibly pointing to an item said earlier '
               '("그거", "그걸로", "that one", "2개 주세요").',
-              'resolve the item from earlier_in_this_conversation when they say 그거/that one -> check_item_inventory '
-              '{sku} -> private_checkout create in this reply only when they asked to buy or for a checkout (one '
-              'checkout per reply).' + ' {SUB}'),
+              'check_item_inventory {sku} first (when they say 그거/that one, take the item from '
+              'earlier_in_this_conversation) -> tell the unit it found: item, grade, expiry, price in 크레딧 -> '
+              'private_checkout create in this reply only for a unit that check confirmed, and only when they asked '
+              'to buy or for a checkout (one checkout per reply).' + ' {SUB}'),
     'soldout': ('The customer asks for an item we may not have, or asks what to buy instead / something similar.',
                 'check_item_inventory (live list) -> if the exact item is missing, name ONE closest unit we hold '
                 '(same food first) as a question: "대체품 ○○(등급·가격·기한)은 어떠세요?" (no checkout for the substitute '
@@ -53,6 +54,13 @@ SUB = ('If the exact item (or size) is not held, name ONE closest unit we hold (
        'and restock_shoutout {op: want} for the missing item.')
 for _k, (_c, _h) in list(INTENTS.items()):
     INTENTS[_k] = (_c, _h.replace(' {SUB}', ' ' + SUB))
+# an order that waits on stock or conditions ("재고 있으면 결제서", "조건 확인 뒤 결제서"): Jev often calls it order
+# (12/01 replay: 4 of 48 at 0.63-0.82); the stock check is the first step there (owner #14815 follow-up)
+STOCK_FIRST = re.compile(r'재고|있으면|있나요|있나유|있어요\s*\?|있습니까|있을까요|있는지|있으신|들어왔|확인(?:되면|된|이\s*되면|한\s*뒤|한\s*후|\s*뒤|\s*후)|'
+                         r'조건|in stock|if you have|do you have', re.I)
+STOCK_FIRST_HINT = ('they buy only if it is in stock and fits their conditions, so check_item_inventory comes first; '
+                    'answer what is really held (size, grade, expiry, price) and say plainly what is not held; issue '
+                    'private_checkout only for a unit that check confirmed and that meets the conditions they named.')
 FOREIGN = re.compile(r'[A-Za-z]{3,}')
 HANGUL = re.compile(r'[가-힣]')
 
@@ -105,6 +113,8 @@ def hint(intent, conf, text):
     parts = []
     if intent in INTENTS and conf is not None and conf >= MIN_CONF:
         parts.append(f'{intent}: {INTENTS[intent][1]}')
+        if intent == 'order' and STOCK_FIRST.search(str(text or '')):
+            parts.append('Stock first: ' + STOCK_FIRST_HINT)
     if foreign(text):
         parts.append('the customer wrote in another language: reply in that language.')
     if not parts:

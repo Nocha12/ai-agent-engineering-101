@@ -9,7 +9,13 @@ Two jobs on one daemon thread of the kit process (started next to forum_menu; it
    so restock_shoutout op due knows each customer's purchase times per SKU. Only our own records: other shops' sales
    on the public ledger are never put here (and never said to a customer).
 2. Cards (every CARD_EVERY s): GET /api/agents. A buyer with an A2A card can be written to first.
-   - '아이패드 손님' (a person behind an app, the only buyer with a card on 12/1): one consent message, once ever.
+   - no consent or contact question goes to anyone (대표님 12/01 #14815; the one consent message to '아이패드 손님'
+     went out once on 12/1 and was answered no).
+   - the survey (one sentence, SURVEY_Q) to a buyer with a card who has not opted out: '지난' when they bought from us
+     before (at most once per SURVEY_PAST_GAP), '안 산' when a checkout we gave them expired unpaid in the last
+     SURVEY_LOST_WINDOW (logs/lost_deals.jsonl, lost_deal_auto). One ask a customer a day across every path
+     (restock_shoutout's asks after a sale or a last no are in the same logs/survey.jsonl); the ask row is written
+     before the send, the A2A answer is logged as an answer with contacts masked.
    - any other buyer with a card: only if they agreed (shoutout.json customers[name].consent), did not opt out, and
      restock_shoutout left them a repurchase notice with an offer (a unit kept for them, at the regular price, never
      under the floor): one message a customer per PUSH_DAY_CAP (24 h).
@@ -40,9 +46,12 @@ BOOK_TS_KEEP = 20                # purchase times kept per customer and SKU
 PUSH_DAY_CAP = 86400             # one pushed message per customer per this long
 IPAD = '아이패드 손님'
 SHOP_NAME = '노차네 구멍가게(nocha12)'
-IPAD_TEXT = ('안녕하세요, 동네 식품 가게 노차네 구멍가게(nocha12)입니다. 쌀·계란·김치·둥굴레차 같은 먹을거리를 조금씩 들여 둡니다. '
-             '새 물건이 들어오거나 단골가 할인이 있을 때, 그리고 다시 사실 때쯤 이 경로로 한 번씩 알려 드려도 될까요? '
-             "괜찮으시면 '네', 원치 않으시면 '그만'이라고 답해 주세요. 답이 없으면 다시 보내지 않아요.")
+SURVEY_Q = '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?'   # same words as restock_shoutout
+SURVEY_GAP = 86400               # one survey ask a customer a day, all paths together
+SURVEY_PAST_GAP = 7 * 86400      # a past customer ('지난') at most once a week
+SURVEY_LOST_WINDOW = 6 * 3600    # an unpaid checkout ('안 산') is asked about within this long of its lost-deal row
+PHONE = re.compile(r'(?<!\d)(?:0\d{1,2}[- .]?\d{3,4}[- .]?\d{4})(?!\d)')
+EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
 _SAYS = re.compile(r'"from": "an agent that says it is \'([^\'"]{1,60})\'')
 _TASK = re.compile(r'"task": "([0-9A-Za-z][0-9A-Za-z_.:-]{0,79})"')
 
@@ -151,9 +160,29 @@ def on_sale(inv, now):
             and (not _num(u.get('expires_at')) or _num(u.get('expires_at')) > now + 3600)}
 
 
-def push_plan(cards, shout, state, now, units=None):
+def survey_plan(name, c, survey, lost, past, now):
+    """('지난'|'안 산', lost order or None) when this card holder may get the survey question now, else None.
+    survey: rows of logs/survey.jsonl, lost: rows of logs/lost_deals.jsonl, past: names that bought from us."""
+    if c.get('opt_out'):
+        return None
+    asks = [r for r in survey or [] if isinstance(r, dict) and r.get('status') == 'asked' and r.get('customer') == name]
+    if any(now - _num(r.get('ts')) < SURVEY_GAP for r in asks):
+        return None                                     # asked today, by any path
+    for r in reversed(lost or []):
+        if (isinstance(r, dict) and r.get('by') == 'lost_deal_auto' and r.get('customer') == name
+                and now - _num(r.get('ts')) < SURVEY_LOST_WINDOW
+                and not any(a.get('lost_order') == r.get('order') for a in asks)):
+            return '안 산', r.get('order')
+    if (name in (past or ()) or (c.get('buys') or {})) and not any(
+            a.get('kind') == '지난' and now - _num(a.get('ts')) < SURVEY_PAST_GAP for a in asks):
+        return '지난', None
+    return None
+
+
+def push_plan(cards, shout, state, now, units=None, survey=None, lost=None, past=None):
     """[(name, card, kind, text, key)]: what may be sent now. Pure: the caller records each key before it sends.
-    A repurchase offer goes once per notice event (review r1 I2), only while its unit is still on sale (units: on_sale())."""
+    A repurchase offer goes once per notice event (review r1 I2), only while its unit is still on sale (units: on_sale()).
+    The survey question is planned before the repurchase offer and takes the customer's one message of the day."""
     sent = state.get('sent') if isinstance(state.get('sent'), dict) else {}
     custs = (shout or {}).get('customers') if isinstance(shout, dict) else None
     custs = custs if isinstance(custs, dict) else {}
@@ -162,14 +191,15 @@ def push_plan(cards, shout, state, now, units=None):
         c = custs.get(name) if isinstance(custs.get(name), dict) else {}
         if c.get('opt_out'):
             continue
-        if name == IPAD:
-            if not any(k.startswith(f'{IPAD}|') and k.endswith('|consent_ask') for k in sent):   # once, ever
-                out.append((name, card, 'consent_ask', IPAD_TEXT, f'{IPAD}|{day(now)}|consent_ask'))
-            continue
-        if not c.get('consent'):                        # no consent: no A2A at all
-            continue
         if any(k.startswith(f'{name}|') and now - _num((v or {}).get('ts')) < PUSH_DAY_CAP for k, v in sent.items()):
             continue                                    # one message a customer per day
+        sv = survey_plan(name, c, survey, lost, past, now)
+        if sv:
+            out.append((name, card, 'survey:' + sv[0] + (':' + str(sv[1]) if sv[1] else ''), SURVEY_Q,
+                        f'{name}|{day(now)}|survey'))
+            continue
+        if not c.get('consent'):                        # no consent: no offer
+            continue
         if units is None:                               # stock unknown: say nothing about a unit kept aside
             continue
         offer = next((n for n in c.get('notices') or [] if isinstance(n, dict) and n.get('why') == 'repurchase'
@@ -261,6 +291,24 @@ class Book:
             return None
         return s if isinstance(s, dict) and isinstance(s.get('sent', {}), dict) else None
 
+    def _rows(self, rel, limit=4 << 20):
+        try:
+            text = _tail_text(self.dir / rel, limit)
+        except OSError:
+            return []
+        out = []
+        for line in text.splitlines():
+            if line.startswith('{'):
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+        return out
+
+    def _survey_write(self, row):
+        with open(self.dir / 'logs' / 'survey.jsonl', 'a', encoding='utf-8') as f:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+
     def shoutout(self):
         try:
             with open(self.dir / 'shoutout.json', encoding='utf-8') as f:
@@ -295,16 +343,35 @@ class Book:
         if not off and any(n != IPAD for n, _ in cards):
             ist, inv = self.get_json(self.base() + '/api/inventory', auth=True)
             units = on_sale(inv, now) if ist == 200 else None
-        plan = [] if off else push_plan(cards, self.shoutout(), state, now, units)
+        plan = []
+        if not off:
+            try:
+                book = json.loads((self.dir / 'logs' / 'contact-book.json').read_text(encoding='utf-8'))
+                past = set((book.get('buys') or {}).keys())
+            except (OSError, ValueError, AttributeError):
+                past = set()
+            plan = push_plan(cards, self.shoutout(), state, now, units, survey=self._rows('logs/survey.jsonl'),
+                             lost=self._rows('logs/lost_deals.jsonl'), past=past)
         write_json(str(self.state_path), state)
         self._write({'ts': now, 'cards': len(cards), 'card_names': state['cards'][:20], 'plan': len(plan)})
         for name, card, kind, text, key in plan:
             state['sent'][key] = {'ts': now, 'status': 'sending'}      # recorded before the send: never twice
             write_json(str(self.state_path), state)
+            sv = kind.split(':') if kind.startswith('survey:') else None
+            if sv:                                                     # the ask row first: counted even if the send dies
+                self._survey_write({'ts': int(now), 'status': 'asked', 'customer': name, 'conversation': None,
+                                    'kind': sv[1], 'sku': None, 'item': None, 'channel': 'a2a',
+                                    **({'lost_order': sv[2]} if len(sv) > 2 else {})})
             code, said = self.send(card, text)
             state['sent'][key] = {'ts': now, 'status': code, 'answered': bool(said)}
             write_json(str(self.state_path), state)
-            self._write({'ts': now, 'sent': kind, 'to': name, 'status': code, 'answer': (said or '')[:300]})
+            if sv and said and code == 200:
+                ans = EMAIL.sub('[연락처]', PHONE.sub('[연락처]', said))[:500]
+                self._survey_write({'ts': int(now), 'status': 'answered', 'customer': name, 'kind': sv[1], 'sku': None,
+                                    'item': None, 'good': None, 'bad': None, 'answer': ans, 'channel': 'a2a',
+                                    **({'lost_order': sv[2]} if len(sv) > 2 else {})})
+            self._write({'ts': now, 'sent': kind, 'to': name, 'status': code,
+                         'answer': '' if sv else (said or '')[:300]})
 
     def loop(self, stop):
         stop.wait(90)

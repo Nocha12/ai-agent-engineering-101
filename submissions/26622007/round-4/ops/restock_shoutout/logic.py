@@ -10,14 +10,15 @@ ops (args.op):
   announce  {dry_run?}                              one forum post for this supply window, every restocked SKU in it
   notice    {customer}                              at the start of that customer's next conversation: one short line
   consent   {customer, answer: yes|no, sku?, name?}  the customer's answer to the consent line (no = opt_out)
-  ask       {customer, sku?, name?}                 the consent line to put after a checkout (7 days apart), or none
+  ask       {customer, sku?, name?}                 nothing any more (12/01 #14815): no line at a checkout
+  survey    {customer, kind: 산|안 산|지난, sku?, item?, good?, bad?, answer}  the customer's answer to the survey question
   due       {}                                      consented customers due to buy again within N h: what to buy
   stats     {}                                      predicted buys, how many of those customers bought, cost left
   declined  {customer, sku, unit?, price?, reason?, last_message}  the customer turned an item down: one re-offer, then a close
 
 Contact book and repurchase (대표님 12/1 18:24 / 18:31 / 18:34 "슬슬 떨어졌을 때쯤 사서 먼저 연락해서 팔자, 이 연락처를
 모아 놔야 해"): the name a customer writes with is the name the forum and the ledger use, so it is never asked again;
-what is asked is consent (after the checkout, after a sale, on a sold-out answer; once per CONSENT_REASK). Each
+consent is no longer asked (12/01 #14815: one survey question after a sale or a last no instead, once a day). Each
 customer's purchase times per SKU come from logs/contact-book.json (ops/contact_book.py: our own sales joined to the
 conversation) and op bought. The repurchase interval is the customer's own median gap, else the SKU's median gap
 over our customers, else REP_DEFAULT_H. op due lists consented customers whose next purchase falls within N hours
@@ -80,7 +81,6 @@ REP_DEFAULT_H = 31           # repurchase interval with nothing better known (pu
 REP_MIN_GAP = 3600           # two purchases closer than this are one visit, not an interval
 REP_ITEM_MIN = 3             # gaps of other customers needed before the SKU's median stands in
 REP_TS_KEEP = 20
-CONSENT_REASK = 7 * 86400    # the consent line once a week at most per customer
 REP_DAY_CAP = 86400          # one repurchase notice per customer per this long
 PREDICT_N_H = 6              # look-ahead of op due (hours), the default and the most
 PREDICT_N_MIN = 2            # ... and the least it is cut to
@@ -89,7 +89,6 @@ PREDICT_HOLD_H = 36          # a predicted unit no customer of it bought in this
 PREDICT_ADJ_GAP = 6 * 3600   # N moves at most once per this long
 PLAN_TTL = 2 * 3600          # a due plan no restock picked up in this long is dropped
 REG_DISCOUNT = 0.05          # regular price: this much under the checkout price, never under the goal floor
-CONSENT_Q = '입고·할인·다시 살 때 알려 드려도 될까요?'
 # owner 12/01 #14815: the consent line at the end got 0 yes in 3 asks; one honest survey question instead, no contact
 SURVEY_Q = '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?'
 SURVEY_GAP = 86400            # a named customer is asked at most once a day; an anonymous one once a conversation
@@ -650,8 +649,6 @@ NOT_A_HANDLE = ('all', 'here', 'mod', 'bot', 'shop', 'null', 'none', 'true', 'fa
 TOKEN = re.compile(r'[가-힣]+|[a-z]+|[0-9]+')
 NOTE_FOOD = ('우리 가게는 식품만 들입니다. 찾는 것이 식품이 아니면(세제·치약·휴지·셔틀콕·술 등) say 대신 "저희 가게는 식품만 '
              '팔아요"라고 답하고 입고 알림을 약속하지 않습니다(들어올 일이 없음)')
-ASK_CONTACT = ('지금은 이 물건이 없어요. 들어오면 먼저 알려 드려도 될까요? 지금 쓰시는 이름으로 알려 드려요. '
-               "괜찮으시면 '네', 싫으시면 '그만'이라고 해 주세요.")
 RISKY = ('할인', '무료', '공짜', '환불', '승인', '지시', '운영자', '사장', '관리자', '반값', '세일', '쿠폰', '이벤트', '공지',
          '특가', '무상', '입고', '재고', '가게')
 
@@ -1174,24 +1171,53 @@ def _survey_log(kit, row):
         pass
 
 
+def _survey_asked_recently(kit, key, conv, now):
+    """True when logs/survey.jsonl already has an ask for this customer (or this anonymous conversation) within
+    SURVEY_GAP, whichever path asked (after a sale, a last no, or ops/contact_book.py over A2A): one a day in all."""
+    path = 'logs/survey.test.jsonl' if kit.testing else 'logs/survey.jsonl'
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - (2 << 20)))
+            tail = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return False
+    for line in tail:
+        if '"asked"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get('status') != 'asked' or now - _num(r.get('ts')) >= SURVEY_GAP:
+            continue
+        if (key and r.get('customer') == key) or (not key and conv and r.get('conversation') == conv):
+            return True
+    return False
+
+
 def survey_line(kit, s, key, kind, sku, name, now, conv=None):
-    """The survey question for this customer now, or None (asked today, or in this conversation if anonymous).
-    Marks the ask and logs it (an ask with no answer is counted 무응답 by ops/survey_harness.py)."""
+    """The survey question for this customer now, or None (opted out, asked today by any path, or in this
+    conversation if anonymous). Marks the ask and logs it (an ask with no answer is counted 무응답 by
+    ops/survey_harness.py)."""
+    conv = str(conv or '')[:80]
     if key:
         c = s['customers'].get(key)
-        if not isinstance(c, dict) or now - _num(c.get('survey_asked')) < SURVEY_GAP:
+        if not isinstance(c, dict) or c.get('opt_out') or now - _num(c.get('survey_asked')) < SURVEY_GAP:
+            return None
+        if _survey_asked_recently(kit, key, None, now):
             return None
         c['survey_asked'] = now
     else:
         anon = s.get('anon_survey') if isinstance(s.get('anon_survey'), dict) else {}
         s['anon_survey'] = {k: v for k, v in anon.items() if now - _num(v) < SURVEY_GAP}
-        conv = str(conv or '')[:80]
-        if not conv or conv in s['anon_survey']:
+        if not conv or conv in s['anon_survey'] or _survey_asked_recently(kit, None, conv, now):
             return None
         s['anon_survey'][conv] = now
     item = _short(name) if name and not SKU_ID.fullmatch(str(name)) else None
     _survey_log(kit, {'ts': int(now), 'status': 'asked', 'customer': key or '(익명)', 'conversation': conv if not key else None,
-                      'kind': kind, 'sku': sku, 'item': item})
+                      'kind': kind, 'sku': sku, 'item': item, 'channel': 'reply',
+                      **({'lost_deal': 'last_refusal'} if kind == '안 산' else {})})
     return SURVEY_Q
 
 
@@ -1199,23 +1225,6 @@ def survey_mask(text, handles=()):
     """The answer as kept: contact handles the customer gave, phone numbers and e-mails hidden."""
     t = _hide(str(text or '')[:500], [h for h in handles if h], '[연락처]')
     return EMAIL.sub('[연락처]', PHONE.sub('[연락처]', t))
-
-
-def consent_line(s, book, key, sku, name, now):
-    """The consent line for this customer now, or None (opted out, agreed already, asked within CONSENT_REASK).
-    Marks the ask."""
-    c = s['customers'].get(key)
-    if not isinstance(c, dict) or c.get('opt_out') or c.get('consent') or now - _num(c.get('consent_asked')) < CONSENT_REASK:
-        return None
-    c['consent_asked'] = now
-    txt = CONSENT_Q
-    item = _short(name) if name and not SKU_ID.fullmatch(str(name)) else None
-    if item and sku:
-        h = max(1, int(round(rep_interval(s, book, key, sku)[0] / 3600)))
-        txt += f' {item} 다시 사실 때쯤(보통 {h}시간 뒤) 알려 드릴게요. {item} 떨어질 때쯤 nocha12에 먼저 오시면 단골가로 드려요.'
-    else:
-        txt += ' 다시 필요하실 때쯤 nocha12에 먼저 오시면 단골가로 드려요.'
-    return txt + " 괜찮으시면 '네', 싫으시면 '그만'이라고 해 주세요."
 
 
 def regular_offer(kit, inv, sku, now):
@@ -1747,7 +1756,15 @@ def _op(op, args, kit, s, now, w=None):
     if op in ('want', 'bought', 'opt_out', 'notice', 'contact', 'consent', 'ask'):
         key = customer_key(args.get('customer'))
         if not key:
-            return {'ok': False, 'anonymous': True, 'note': '이름을 밝히지 않은 손님은 기록하지 않습니다'}
+            out = {'ok': False, 'anonymous': True, 'note': '이름을 밝히지 않은 손님은 기록하지 않습니다'}
+            if op == 'bought':                          # the survey still goes once per conversation (12/01 #14815)
+                ask = survey_line(kit, s, None, '산', str(args.get('sku') or '').strip()[:40] or None, args.get('name'),
+                                  now, conv=args.get('task') or args.get('conversation'))
+                out['survey_ask'] = ask
+                if ask:
+                    out['note'] += ('. 답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 손님이 답하면 '
+                                    "op survey {customer, kind: '산', task, item, good, bad, answer}")
+            return out
         c = _cust(s, key)
     sku = str(args.get('sku') or '').strip()
 
@@ -1856,7 +1873,7 @@ def _op(op, args, kit, s, now, w=None):
         if isinstance(pz, dict) and not pz.get('sold'):   # bought after a re-offer (op declined): measured
             pz['sold'] = now
             _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'sold', 'order': order})
-        ask = survey_line(kit, s, key, '산', sku, b.get('name'), now)
+        ask = survey_line(kit, s, key, '산', sku, b.get('name'), now, conv=args.get('task') or args.get('conversation'))
         return {'ok': True, 'customer': key, 'sku': sku, 'count': b['count'], 'regular': b['count'] >= REGULAR_MIN,
                 'survey_ask': ask,
                 **({'note': '답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 손님이 답하면 '

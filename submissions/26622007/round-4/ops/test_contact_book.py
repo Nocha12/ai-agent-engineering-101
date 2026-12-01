@@ -33,16 +33,47 @@ class Plan(unittest.TestCase):
     def test_card_buyers_only_buyers_with_a_card(self):
         self.assertEqual(cb.card_buyers(agents()), [('아이패드 손님', IPAD_CARD)])
 
-    def test_ipad_gets_one_consent_message_ever(self):
-        st = {'sent': {}}
-        p = cb.push_plan(cb.card_buyers(agents()), {'customers': {}}, st, T0)
-        self.assertEqual([(n, k) for n, _, k, _, _ in p], [('아이패드 손님', 'consent_ask')])
-        self.assertIn("'그만'", p[0][3])
-        st['sent'][p[0][4]] = {'ts': T0, 'status': 200}
-        for t in (T0 + 60, T0 + 2 * 86400, T0 + 30 * 86400):          # never again, whatever the day
-            self.assertEqual(cb.push_plan(cb.card_buyers(agents()), {'customers': {}}, st, t), [])
-        st2 = {'sent': {'아이패드 손님|2027-01-15|consent_ask': {'ts': T0, 'status': 'sending'}}}   # a send cut short
-        self.assertEqual(cb.push_plan(cb.card_buyers(agents()), {'customers': {}}, st2, T0 + 99), [])
+    def test_no_consent_question_to_anyone(self):                  # 대표님 12/01 #14815
+        for t in (T0, T0 + 2 * 86400):
+            self.assertEqual(cb.push_plan(cb.card_buyers(agents()), {'customers': {}}, {'sent': {}}, t), [])
+        self.assertFalse(hasattr(cb, 'IPAD_TEXT'))
+        src = (Path(cb.__file__)).read_text(encoding='utf-8')
+        self.assertNotIn('알려 드려도 될까요', src)
+
+    def test_survey_one_sentence_to_card_holders_who_bought_or_lost_a_checkout(self):
+        self.assertEqual(cb.SURVEY_Q, '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?')
+        card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/.well-known/agent-card.json'}
+        cards = cb.card_buyers(agents(card))
+        # a past customer (bought from us), no consent needed for one question
+        p = cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=[], past={'박진호-0753'})
+        self.assertEqual([(n, k, t) for n, _, k, t, _ in p], [('박진호-0753', 'survey:지난', cb.SURVEY_Q)])
+        # never bought, no lost deal: nothing (the iPad neither)
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=[], past=set()), [])
+        # an unpaid checkout that expired (lost_deal_auto row) in the window: '안 산', linked to the order
+        lost = [{'ts': T0 - 600, 'customer': '박진호-0753', 'by': 'lost_deal_auto', 'order': 'o-9', 'reason': '결제서 미결제 만료'}]
+        p = cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=lost, past=set())
+        self.assertEqual([k for _, _, k, _, _ in p], ['survey:안 산:o-9'])
+        old = [dict(lost[0], ts=T0 - cb.SURVEY_LOST_WINDOW - 1)]
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=old, past=set()), [])
+        # opt_out (the iPad's '그만' included): never
+        shout = {'customers': {'박진호-0753': {'opt_out': T0}}}
+        self.assertEqual(cb.push_plan(cards, shout, {'sent': {}}, T0, None, survey=[], lost=lost, past={'박진호-0753'}), [])
+        # asked today by any path (a reply after a sale here): not again until a day has passed
+        asked = [{'ts': T0 - 3600, 'status': 'asked', 'customer': '박진호-0753', 'kind': '산', 'channel': 'reply'}]
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=asked, lost=lost,
+                                      past={'박진호-0753'}), [])
+        self.assertEqual(len(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0 + 86400, None, survey=asked,
+                                          lost=[], past={'박진호-0753'})), 1)
+        # a past customer: once a week; an A2A message today (any kind) also blocks it
+        past_ask = [{'ts': T0 - 2 * 86400, 'status': 'asked', 'customer': '박진호-0753', 'kind': '지난'}]
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=past_ask, lost=[],
+                                      past={'박진호-0753'}), [])
+        st = {'sent': {'박진호-0753|x|repurchase': {'ts': T0 - 60}}}
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, st, T0, None, survey=[], lost=lost, past=set()), [])
+        # the same lost order is asked about once
+        once = [{'ts': T0 - 2 * 86400, 'status': 'asked', 'customer': '박진호-0753', 'kind': '안 산', 'lost_order': 'o-9'}]
+        lost2 = [dict(lost[0], ts=T0 - 60)]
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=once, lost=lost2, past=set()), [])
 
     def test_opt_out_wins_even_for_the_ipad(self):
         shout = {'customers': {'아이패드 손님': {'opt_out': T0}}}
@@ -51,7 +82,7 @@ class Plan(unittest.TestCase):
     def test_no_consent_or_no_card_means_no_a2a(self):
         card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/.well-known/agent-card.json'}
         cards = cb.card_buyers(agents(card))
-        st = {'sent': {'아이패드 손님|x|consent_ask': {'ts': T0}}}
+        st = {'sent': {}}
         no_consent = {'customers': {'박진호-0753': {'notices': [offer_notice()]}}}
         self.assertEqual(cb.push_plan(cards, no_consent, st, T0, U), [])
         consent_no_offer = {'customers': {'박진호-0753': {'consent': {'ts': T0}, 'notices': []}}}
@@ -83,11 +114,10 @@ class Plan(unittest.TestCase):
         card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/c.json'}
         ok = {'customers': {'박진호-0753': {'consent': {'ts': T0}, 'notices': [offer_notice()]}}}
         plan = cb.push_plan(cb.card_buyers(agents(card)), ok, {'sent': {}}, T0, U)
-        self.assertEqual(len(plan), 2)
+        self.assertEqual([k for _, _, k, _, _ in plan], ['repurchase'])
         for _, _, _, text, _ in plan:
             for shop in ('SUNGJINHO', 'jiseokkk', '아마-ZONE', 'lee-sungsoo'):
                 self.assertNotIn(shop, text)
-        self.assertIn('nocha12', cb.IPAD_TEXT)
 
 
 class Book(unittest.TestCase):
@@ -137,17 +167,21 @@ class Book(unittest.TestCase):
         return bk, clock, seen
 
     def test_once_records_the_key_before_it_sends_and_never_twice(self):
-        bk, clock, seen = self.run_once({'customers': {}}, agents())
+        bk, clock, seen = self.run_once({'customers': {'아이패드 손님': {'buys': {'RICE': {'count': 1}}}}}, agents())
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][0], IPAD_CARD)
+        self.assertEqual(seen[0][1], cb.SURVEY_Q)                           # the survey question, nothing else
         self.assertEqual(seen[0][2], ['sending'])                          # recorded first
         st = json.loads((self.d / 'logs' / 'contact-push.json').read_text(encoding='utf-8'))
         self.assertEqual([v['status'] for v in st['sent'].values()], [200])
+        sv = [json.loads(l) for l in (self.d / 'logs' / 'survey.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([(r['status'], r['kind'], r['channel']) for r in sv], [('asked', '지난', 'a2a'), ('answered', '지난', 'a2a')])
+        self.assertEqual(sv[1]['answer'], '네 좋아요')
         clock[0] = T0 + cb.CARD_EVERY + 1
         bk.once()
-        self.assertEqual(len(seen), 1)                                     # the iPad: once ever
+        self.assertEqual(len(seen), 1)                                     # once a day
         log = [json.loads(l) for l in (self.d / 'logs' / 'contact-push.jsonl').read_text(encoding='utf-8').splitlines()]
-        self.assertTrue(any(r.get('sent') == 'consent_ask' and r.get('to') == '아이패드 손님' for r in log))
+        self.assertTrue(any(r.get('sent') == 'survey:지난' and r.get('to') == '아이패드 손님' for r in log))
         self.assertEqual(sum(1 for r in log if 'cards' in r), 2)            # every card check is logged
         self.assertTrue((self.d / 'logs' / 'contact-book.json').exists())
 

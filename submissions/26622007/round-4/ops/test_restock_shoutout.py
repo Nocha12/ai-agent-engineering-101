@@ -241,7 +241,34 @@ class Live(unittest.TestCase):
         self.assertFalse(self.call(op='survey', customer='김씨', kind='모름', answer='x')['ok'])
         self.call(op='opt_out', customer='최씨')
         self.assertIsNone(self.call(op='ask', customer='최씨')['say'])                   # stopped: never asked
+        self.sale('o4')
+        self.assertIsNone(self.call(op='bought', customer='최씨', sku='MILK', order='o4')['survey_ask'])   # opt_out: no survey
         self.assertEqual(len(self.shout()['customers']['김씨']['buys']['MILK']['ts']), 3)
+
+    def test_survey_one_a_day_across_paths_and_after_the_checkout(self):
+        # an ask over A2A (ops/contact_book.py) today blocks the ask after a sale; the anonymous get one per conversation
+        with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': T0 - 60, 'status': 'asked', 'customer': '이씨', 'kind': '지난', 'channel': 'a2a'},
+                               ensure_ascii=False) + '\n')
+        self.sale('o1')
+        self.assertIsNone(self.call(op='bought', customer='이씨', sku='MILK', order='o1')['survey_ask'])
+        self.sale('o2')
+        r = self.call(op='bought', customer='a person in your app', sku='MILK', order='o2', task='t-anon')
+        self.assertIn('좋은 점', r['survey_ask'])
+        self.sale('o3')
+        self.assertIsNone(self.call(op='bought', customer='a person in your app', sku='MILK', order='o3', task='t-anon')['survey_ask'])
+        # order: a checkout reply carries nothing; the survey comes only from bought (after the payment) or a last no
+        a = self.call(op='ask', customer='박씨', sku='MILK')
+        self.assertIsNone(a['say'])
+        self.assertIn('결제서 답에는 아무 줄도 붙이지 않는다', a['note'])
+        self.sale('o5')
+        b = self.call(op='bought', customer='정씨', sku='MILK', order='o5')
+        self.assertIn('결제서·정산 안내 뒤', b['note'])
+        import re as _re
+        goal = json.loads((Path(__file__).resolve().parent.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
+        self.assertIn('결제서를 낸 답에는 설문·연락 동의를 붙이지 않는다', goal)
+        self.assertIn('결제서 발급이 먼저', goal)
+        self.assertIsNone(_re.search(r'알려 드려도 될까요|연락 동의 한 줄', goal))
 
     def quote(self, sku, grade, price):
         p = Path('logs/quotes.json')
@@ -1048,6 +1075,7 @@ class Live(unittest.TestCase):
         c3 = self.decline('f92a445a', 'APPLE', 'a1', 23381)
         self.assertTrue(c3['close'])
         self.assertNotIn('survey_ask', c3)                                 # asked once
+        self.assertNotIn('checkout', json.dumps(c2, ensure_ascii=False).replace('private_checkout', ''))   # no checkout with it
         self.assertNotIn('offer', c3)
         self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['persuade'])   # another item: its own once
         self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['close'])
