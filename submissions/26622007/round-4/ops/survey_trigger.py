@@ -70,11 +70,17 @@ STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할
                   r'|^\s*그만(?![큼하한두둔])'
                   r'|보내지\s*(?:마|말)|원치\s*않|받지\s*않(?:을게|겠|고\s*싶)|수신\s*거부'
                   r'|연락\s*(?:하지|주지)\s*(?:마|말)'
-                  r'|(?<![\w-])stop(?![\w-])|unsubscribe|\bno\s+thanks?\b', re.I)
+                  r'|(?<![\w-])stop(?![\w-])|unsubscribe|^\s*no\s+thanks?[\s.!~]*$', re.I)
+# review 1201 r3 m1: '(안|못) 받' only after 알림·연락·안내·질문·설문·이런 거·이제·앞으로 (never 결제서를 못 받겠어요), and
+# 설문 안 할게요 / 안내는 사양할게요 / 설문 같은 건 사양 as a whole short reply.
 SHORT_NO = re.compile(r'^\s*(?:싫어요?|싫습니다|사양(?:할게요|합니다|하겠습니다)?|거절(?:할게요|합니다)?'
                       r'|필요\s*없(?:어요|습니다|음)|됐어요|됐습니다)[\s.!~]*$'
-                      r'|^\s*(?:[가-힣]+\s+){0,2}(?:안|못)\s*받(?:을게요?|겠습니다|겠어요)[\s.!~]*$'
-                      r'|^\s*(?:[가-힣]+\s+)?(?:질문|설문|앙케이트)\s*(?:은|는)?\s*(?:사양|됐|괜찮|그만)[가-힣]{0,5}[\s.!~]*$')
+                      r'|^\s*(?:(?:알림|연락|안내|질문|설문|앙케이트|이런\s*(?:거|것|연락|안내|질문|설문)|이제|앞으로)'
+                      r'(?:은|는|도)?\s*){0,3}(?:안|못)\s*받(?:을게요?|겠습니다|겠어요|을래요)[\s.!~]*$'
+                      r'|^\s*(?:[가-힣]+\s+){0,2}(?:질문|설문|앙케이트|답)(?:은|는)?\s*안\s*할(?:게요|래요)[\s.!~]*$'
+                      r'|^\s*(?:[가-힣]+\s+)?안내\s*(?:은|는)?\s*사양(?:할게요|합니다|하겠습니다)[\s.!~]*$'
+                      r'|^\s*(?:[가-힣]+\s+)?(?:질문|설문|앙케이트)\s*(?:은|는)?(?:\s*같은\s*(?:건|거|것은?))?\s*'
+                      r'(?:사양|됐|괜찮|그만)[가-힣]{0,5}[\s.!~]*$')
 TEXT_ROOM = 1200                 # a longer reply gets no line (checkout terms go before it; customers read 2000)
 LOCK = threading.Lock()          # the kit's reply threads and contact_book's thread: check and append together
 _HELD = {}                       # customer ('n:'+name) or anonymous conversation ('c:'+conv) -> reserved at (in flight)
