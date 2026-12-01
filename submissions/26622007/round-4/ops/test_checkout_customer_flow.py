@@ -150,9 +150,14 @@ def complete(self, messages, max_tokens=4000, timeout=180):
         else:
             step = ('sleep', {'seconds': 30})
         return json.dumps({'thought': step[0], 'action': step[0], 'args': step[1]})
-    elif '품절시험' in text:                                 # 12/02 (4): looks the asked item up, none left, no checkout
+    elif '품절시험' in text:                                 # 12/02 (4): looks it up, none left, records it, no checkout
         plan = [('check_item_inventory', {'sku': 'G9'}),
+                ('restock_shoutout', {'op': 'want', 'customer': 'buyer', 'sku': 'G9', 'name': '강아지 간식'}),
                 ('reply', {'to': mid, 'text': '찾으시는 강아지 간식은 지금 없어요.', 'state': 'input_required'})]
+    elif '재검색시험' in text:                               # review r1 C1: a zero search, then found: in stock, no survey
+        plan = [('check_item_inventory', {'sku': 'G9'}), ('check_item_inventory', {'sku': 'G1'}),
+                ('reply', {'to': mid, 'text': '배추김치 2kg B등급 8,534크레딧 있어요. 결제서 드릴까요?',
+                           'state': 'input_required'})]
     elif '결제서' in text:
         unit = (re.findall(r'u-[0-9a-f]{12}', text) or ['u-c654df1133b3'])[0]
         plan = [('private_checkout', {'op': 'create', 'unit': unit, 'reply_to': mid}),
@@ -170,7 +175,8 @@ class Tools(ak.Toolbox):
     def __init__(self, root):
         self.root, self.dir, self.stats = root, root / 'tools', {}
         self.dir.mkdir()
-        self.tools = {'private_checkout': {'perm': {'wallet': ['sign_jwt']}}, 'check_item_inventory': {'perm': {}}}
+        self.tools = {'private_checkout': {'perm': {'wallet': ['sign_jwt']}}, 'check_item_inventory': {'perm': {}},
+                      'restock_shoutout': {'perm': {}}}
         self.ctx = {'tokens': {}, 'addresses': {'shop': SHOP}, 'name': 'nocha12'}
         self.lock = threading.Lock()
 
@@ -183,6 +189,9 @@ class Tools(ak.Toolbox):
         if name == 'check_item_inventory':
             return {'ok': True, 'result': {'ok': True, 'units': 1, 'skus': [{'sku': 'G1', 'name': '배추김치2kg', 'count': 1,
                                                                              'grades': {'B': {'n': 1, 'floor': 8000, 'price': 8534}}}]}}
+        if name == 'restock_shoutout' and (args or {}).get('op') == 'want':   # 12/02 (4): the tool's sold-out answer
+            return {'ok': True, 'result': {'ok': True, 'customer': args.get('customer'), 'want': args.get('sku'),
+                                           'lost_deal_recorded': True}}
         if name != 'private_checkout':
             return {'ok': True, 'result': {'ok': True}}
         SEEN['args'] = dict(args)
@@ -573,6 +582,15 @@ class CustomerFlow(unittest.TestCase):
             self.assertTrue(so['agent_says'].rstrip().endswith(st.SURVEY_Q), so['agent_says'])
             self.assertEqual([(r['status'], r['path'], r['sku'], r['kind']) for r in rows()],
                              [('asked', 'sold_out', 'G9', '안 산')])
+            log.unlink()
+
+            async def research():
+                async with self.client() as c:
+                    return await Customer(c).talk('nocha12', '김치 재검색시험 있어요?', new_conversation=True)
+            rs = run(research())
+            self.assertIn('8,534', rs['agent_says'])
+            self.assertNotIn(st.SURVEY_Q, rs['agent_says'])                 # review r1 C1: in stock, no checkout yet
+            self.assertEqual(rows(), [])
         finally:
             if log.exists():
                 log.unlink()

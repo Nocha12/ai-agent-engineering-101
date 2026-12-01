@@ -21,8 +21,8 @@ customer who says no once gets one re-offer and usually leaves, so the second no
    - after_checkout: the reply right after the one that carried a checkout in the same conversation
      (checkout_reply_before(): its delivery_bound row in logs/checkouts.jsonl, that reply out in logs/messages.jsonl,
      and no other reply of the conversation since);
-   - sold_out: a reply in which the item the customer asked for showed no stock (sold_out(): restock_shoutout op
-     want recorded a lost deal, or check_item_inventory {sku} answered count 0) and no checkout goes.
+   - sold_out: a reply to a named customer for whom this run recorded the item asked for as sold out (sold_out():
+     restock_shoutout op want, lost_deal_recorded) and no checkout goes. Anonymous customers get no sold-out row.
    Neither ever goes in a reply that carries a checkout.
 3. Limits, all paths together: one ask a customer a day (an anonymous conversation once), never after a stop
    (shoutout.json opt_out, or a survey.jsonl opt_out row), never in the same reply as the customer's own stop.
@@ -389,9 +389,10 @@ def checkout_reply_before(root, task, ev_id, now=None):
 
 
 def sold_out(name, args, out):
-    """(customer or None, sku) when this tool answer says the item asked for has no stock, else None.
-    restock_shoutout op want answers lost_deal_recorded only when the shop has none (a named customer);
-    check_item_inventory {sku} answers count 0 with no unit (anyone)."""
+    """(customer, sku) when this tool answer says the item the customer asked for has no stock, else None: only
+    restock_shoutout op want with lost_deal_recorded (it checks the live stock itself, answers in_stock instead when
+    any is there, and writes the lost_deals.jsonl 재고없음 row). Review r1 C1: a check_item_inventory {sku} count 0 is
+    not a sold-out (sku is a free search there; 76% of zeros were found by one of the next three look-ups)."""
     if not isinstance(args, dict) or not isinstance(out, dict) or not out.get('ok'):
         return None
     res = out.get('result')
@@ -402,9 +403,7 @@ def sold_out(name, args, out):
         return None
     if name == 'restock_shoutout' and args.get('op') == 'want' and res.get('lost_deal_recorded') is True:
         who = res.get('customer') if isinstance(res.get('customer'), str) else customer_key(args.get('customer'))
-        return (who or None, sku.strip()[:40])
-    if name == 'check_item_inventory' and type(res.get('count')) is int and res['count'] == 0 and not res.get('items'):
-        return (None, sku.strip()[:40])
+        return (who, sku.strip()[:40]) if who else None
     return None
 
 
@@ -413,12 +412,13 @@ def _paid(root, conv):
                for r in _tail_rows(os.path.join(str(root), 'logs/sales.jsonl'), SALES_TAIL))
 
 
-def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sku=None):
-    """(line, ask row) for the two moments of 12/02 (path: after_checkout or sold_out) under the same limits as
+def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sku=None, ev_id=None):
+    """(line, ask row) for the two moments of 12/02 (path: after_checkout, sold_out, or auto: after_checkout when
+    checkout_reply_before(task, ev_id), else sold_out when sku, decided after the cheap checks) under the same limits as
     take_for_reply(); else None. Never in a reply that carries a checkout (checkout_now). The ask row is written first
     (under LOCK): a reply that then fails is withdrawn()."""
     now = time.time() if now is None else now
-    if path not in NOW_PATHS or checkout_now:
+    if (path not in NOW_PATHS and path != 'auto') or checkout_now:
         return None
     if SURVEY_Q in str(text or '') or APP in str(frm or '') or is_stop(said):
         return None
@@ -430,6 +430,16 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
     shout = _shoutout(root)
     if shout is None:
         return None                                     # opt_out unreadable: ask nothing
+    survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
+    if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
+        return None                                     # the cheap checks before the log reads below (review r1 M1)
+    if path == 'auto':                                  # (1) first, then (4)
+        path = ('after_checkout' if checkout_reply_before(root, task, ev_id, now)
+                else 'sold_out' if sku and name else None)
+        if path is None:
+            return None
+    if path == 'sold_out' and not name:
+        return None
     with LOCK:
         survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
         if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):

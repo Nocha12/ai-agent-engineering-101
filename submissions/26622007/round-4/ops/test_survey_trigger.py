@@ -313,12 +313,23 @@ class NowPaths(unittest.TestCase):
         self.assertIsNone(st.take_now(self.d, FROM % '정씨-0005', 't5', '네', '', 'sold_out', T0))   # opt_out unreadable
         self.assertEqual(self.log()[1:], [])
 
-    def test_sold_out_anonymous_once_per_conversation(self):
-        got = st.take_now(self.d, ANON, 't-a', '지금은 없어요.', '두부 있어요?', 'sold_out', T0, sku='두부')
-        self.assertEqual((got[1]['customer'], got[1]['conversation'], got[1]['kind'], got[1]['path'], got[1]['sku']),
-                         ('(익명)', 't-a', '안 산', 'sold_out', '두부'))
-        self.assertIsNone(st.take_now(self.d, ANON, 't-a-2', '네', '', 'sold_out', T0 + 10))
-        self.assertTrue(st.take_now(self.d, ANON, 't-b', '네', '', 'sold_out', T0 + 10))   # another anonymous conversation
+    def test_sold_out_named_only_and_auto_order(self):
+        self.assertIsNone(st.take_now(self.d, ANON, 't-a', '지금은 없어요.', '두부 있어요?', 'sold_out', T0, sku='두부'))
+        self.assertIsNone(st.take_now(self.d, ANON, 't-a', '없어요.', '', 'auto', T0, sku='두부'))
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't1', '네', '', 'auto', T0))          # nothing due
+        self.assertEqual(self.log(), [])
+        got = st.take_now(self.d, FROM % '김씨-0001', 't1', '지금은 없어요.', '두부 있어요?', 'auto', T0, sku='두부')
+        self.assertEqual((got[1]['path'], got[1]['sku'], got[1]['kind']), ('sold_out', '두부', '안 산'))
+        self.checkout_reply('t2', 'm1')
+        got = st.take_now(self.d, FROM % '이씨-0002', 't2', '네', '', 'auto', T0, sku='두부', ev_id='m2')
+        self.assertEqual(got[1]['path'], 'after_checkout')                       # (1) before (4)
+
+    def test_after_checkout_follows_the_newest_checkout_reply(self):              # review r1 I1
+        self.checkout_reply('t1', 'm1', ts=T0 - 600)
+        self.put('messages.jsonl', {'dir': 'out', 'id': 'm2', 'kind': 'a2a', 'task': 't1', 'text': '네', 'ts': T0 - 500})
+        self.assertFalse(st.checkout_reply_before(self.d, 't1', 'm3', T0))
+        self.checkout_reply('t1', 'm3', ts=T0 - 60)                              # a new checkout in a later reply
+        self.assertTrue(st.checkout_reply_before(self.d, 't1', 'm4', T0))
 
     def test_sold_out_read_from_the_tool_answers(self):
         want = {'ok': True, 'result': {'ok': True, 'customer': '김씨-0001', 'want': '두부', 'lost_deal_recorded': True}}
@@ -326,13 +337,11 @@ class NowPaths(unittest.TestCase):
                          ('김씨-0001', '두부'))
         self.assertIsNone(st.sold_out('restock_shoutout', {'op': 'want', 'customer': '김씨-0001', 'sku': '두부'},
                                       {'ok': True, 'result': {'ok': False, 'in_stock': 2}}))   # it is in stock
+        self.assertIsNone(st.sold_out('restock_shoutout', {'op': 'want', 'sku': '두부'},
+                                      {'ok': True, 'result': {'ok': False, 'anonymous': True}}))
         self.assertIsNone(st.sold_out('restock_shoutout', {'op': 'bought', 'sku': '두부'}, want))
         zero = {'ok': True, 'result': {'ok': True, 'sku': 'G9', 'count': 0, 'items': []}}
-        self.assertEqual(st.sold_out('check_item_inventory', {'sku': 'G9'}, zero), (None, 'G9'))
-        self.assertIsNone(st.sold_out('check_item_inventory', {'sku': 'G9'},
-                                      {'ok': True, 'result': {'ok': True, 'sku': 'G9', 'count': 2, 'items': [{'sku': 'G9'}]}}))
-        self.assertIsNone(st.sold_out('check_item_inventory', {}, {'ok': True, 'result': {'ok': True, 'skus': []}}))
-        self.assertIsNone(st.sold_out('check_item_inventory', {'sku': 'G9'}, {'ok': False, 'error': 'x'}))
+        self.assertIsNone(st.sold_out('check_item_inventory', {'sku': 'G9'}, zero))   # review r1 C1: a search, not a sold-out
         self.assertIsNone(st.sold_out('private_checkout', {'sku': 'G9'}, zero))
 
 
@@ -350,6 +359,8 @@ class Wiring(unittest.TestCase):
         self.assertIn('not live', kit[i:j])
         self.assertIn('survey_trigger.sold_out(name, args, out)', kit)
         self.assertIn('par.sold_out = []', kit)
+        self.assertIn("'auto'", kit[j:j + 400])
+        self.assertIn('finally:', kit[j:j + 1200])
         self.assertLess(i, kit.index('out = reply(self, effective)'))
         goal = json.loads((HERE.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
         self.assertIn('그 대화의 결제서보다 먼저 붙지는 않는다', goal)
