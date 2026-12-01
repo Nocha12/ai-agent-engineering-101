@@ -1175,7 +1175,8 @@ def install(ak, logs, checkout=False):
                 # one line at the very end (review survey3 M1: say and survey_ask both pasted), or none
                 effective = dict(effective, text=survey_trigger.strip_q(text0)
                                  + ('\n\n' + survey_trigger.SURVEY_Q if asked is not None else ''))
-            elif (survey_trigger is not None and ev is not None and getattr(ev, 'kind', None) == 'a2a'
+            # review survey3 r2 I-A: a model line taken out does not cost the kit its own moments below
+            if (asked is None and survey_trigger is not None and ev is not None and getattr(ev, 'kind', None) == 'a2a'
                     and not ev.done.is_set() and (args or {}).get('state') != 'failed'):
                 # the checkout always first (review I2): after a checkout in this reply (compose puts its terms before
                 # the text), after one earlier in this conversation, or in the conversation the survey is about

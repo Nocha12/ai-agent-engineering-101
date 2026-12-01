@@ -193,8 +193,8 @@ def commit(root, row, sent, now=None):
         except OSError:                                 # review survey3 M3: it went but could not be counted: say so
             try:
                 with open(os.path.join(str(root), TRACE), 'a', encoding='utf-8') as f:
-                    f.write(json.dumps({'ts': t, 'event': 'sent_unlogged', 'ref': out.get('ref'),
-                                        'named': out.get('customer') != '(익명)'}, ensure_ascii=False) + '\n')
+                    f.write(json.dumps({'ts': t, 'event': 'sent_unlogged', 'row': out},   # the row, to add later
+                                       ensure_ascii=False) + '\n')
             except OSError:
                 pass
             return False

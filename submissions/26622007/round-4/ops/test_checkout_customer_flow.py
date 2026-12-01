@@ -164,6 +164,9 @@ def complete(self, messages, max_tokens=4000, timeout=180):
                 ('reply', {'to': mid, 'text': '알겠습니다. 무리해서 권하지 않을게요. ' + st.SURVEY_Q})]
         if done == 3:
             SEEN['after_refused'] = messages[-1]['content']
+    elif '결제후혼자시험' in text:                          # review survey3 r2 I-A: the model adds a line itself on
+        import survey_trigger as st                         # the reply right after a checkout: the kit's own (1) still goes
+        plan = [('reply', {'to': mid, 'text': '네, 천천히 보세요. ' + st.SURVEY_Q})]
     elif '혼자설문시험' in text:                            # review survey3 I1: no tool line, the model adds one itself
         import survey_trigger as st
         plan = [('reply', {'to': mid, 'text': '안녕하세요, 두부 있어요. ' + st.SURVEY_Q})]
@@ -659,6 +662,15 @@ class CustomerFlow(unittest.TestCase):
             self.assertTrue(r['agent_says'].strip().endswith('권하지 않을게요.'), r['agent_says'])
             self.assertEqual(len(rows()), 1)
             log.unlink()
+            async def after():
+                async with self.client() as c:
+                    cu = Customer(c)
+                    await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
+                    return await cu.talk('nocha12', '결제후혼자시험 고민해 볼게요')
+            r = run(after())
+            self.assertEqual(1, r['agent_says'].count(st.SURVEY_Q), r['agent_says'])
+            self.assertEqual([x['path'] for x in rows()], ['after_checkout'])
+            log.unlink()
             r = talk('두부 혼자설문시험 있어요?')                             # review I1: a line no tool gave comes out
             self.assertNotIn(st.SURVEY_Q, r['agent_says'])
             self.assertEqual(rows(), [])
@@ -672,7 +684,7 @@ class CustomerFlow(unittest.TestCase):
             self.assertTrue(r['agent_says'].rstrip().endswith(st.SURVEY_Q), r['agent_says'])
             self.assertEqual([(x['status'], x['path'], x['sku'], x['kind']) for x in rows()],
                              [('asked', 'first_no', 'G1', '안 산')])
-            self.assertEqual(len(sent_with_q()), n0 + 3)                     # with the doubled close
+            self.assertEqual(len(sent_with_q()), n0 + 4)                     # with the doubled close, after_checkout
         finally:
             if log.exists():
                 log.unlink()
