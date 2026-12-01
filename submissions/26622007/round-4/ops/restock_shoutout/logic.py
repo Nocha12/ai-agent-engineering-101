@@ -1176,9 +1176,9 @@ def _survey_log(kit, row):
         return False
 
 
-def _survey_asked_recently(kit, key, conv, now):
-    """True when logs/survey.jsonl already has an ask for this customer (or this anonymous conversation) within
-    SURVEY_GAP, whichever path asked (after a sale, a last no, or ops/contact_book.py over A2A): one a day in all."""
+def _survey_rows(kit, statuses=('"asked"', '"opt_out"', '"withdrawn"')):
+    """The tail of logs/survey.jsonl without the asks a withdrawn not_sent row corrects (12/02: an ask that never went
+    to the customer counts for nothing; the same rule as ops/survey_trigger.py live_asks)."""
     path = 'logs/survey.test.jsonl' if kit.testing else 'logs/survey.jsonl'
     try:
         with open(path, 'rb') as f:
@@ -1186,14 +1186,31 @@ def _survey_asked_recently(kit, key, conv, now):
             f.seek(max(0, f.tell() - (2 << 20)))
             tail = f.read().decode('utf-8', 'replace').splitlines()
     except OSError:
-        return False
+        return []
+    rows = []
     for line in tail:
-        if '"asked"' not in line and '"opt_out"' not in line:
+        if not any(x in line for x in statuses):
             continue
         try:
             r = json.loads(line)
         except ValueError:
             continue
+        if isinstance(r, dict):
+            rows.append(r)
+
+    def ts(v):
+        return int(_num(v, -1.0))
+    gone = {(r.get('customer'), ts(r.get('asked_ts')), r.get('ref')) for r in rows
+            if r.get('status') == 'withdrawn' and r.get('reason') == 'not_sent'}
+    return [r for r in rows if r.get('status') != 'withdrawn'
+            and not (r.get('status') == 'asked' and (r.get('customer'), ts(r.get('ts')), r.get('ref')) in gone)]
+
+
+def _survey_asked_recently(kit, key, conv, now):
+    """True when logs/survey.jsonl already has an ask for this customer (or this anonymous conversation) within
+    SURVEY_GAP, whichever path asked (after a sale, a last no, or ops/contact_book.py over A2A): one a day in all.
+    Only asks that went count (_survey_rows)."""
+    for r in _survey_rows(kit):
         if key and r.get('status') == 'opt_out' and r.get('customer') == key:
             return True                                 # said stop over A2A: never asked again
         if r.get('status') != 'asked' or now - _num(r.get('ts')) >= SURVEY_GAP:
@@ -1204,31 +1221,24 @@ def _survey_asked_recently(kit, key, conv, now):
 
 
 def survey_line(kit, s, key, kind, sku, name, now, conv=None):
-    """The survey question for this customer now, or None (opted out, asked today by any path, or in this
-    conversation if anonymous). Marks the ask and logs it (an ask with no answer is counted 무응답 by
-    ops/survey_harness.py)."""
+    """(the survey question, its meta) for this customer now, or (None, None) (opted out, asked today by any path, or
+    in this conversation if anonymous). Writes nothing (12/02 owner 1202, 01:06 강순옥: the row was written here and
+    the reply carrying it was refused, so the day's one ask was spent on nothing): the kit writes the asked row of
+    logs/survey.jsonl only once the reply with the line went (ops/survey_trigger.py take_model, commit), with this
+    meta. shoutout.json survey_asked / anon_survey are no longer written or read."""
     conv = str(conv or '')[:80]
     if key:
         c = s['customers'].get(key)
-        if not isinstance(c, dict) or c.get('opt_out') or now - _num(c.get('survey_asked')) < SURVEY_GAP:
-            return None
+        if not isinstance(c, dict) or c.get('opt_out'):
+            return None, None
         if _survey_asked_recently(kit, key, None, now):
-            return None
+            return None, None
     else:
-        anon = s.get('anon_survey') if isinstance(s.get('anon_survey'), dict) else {}
-        s['anon_survey'] = {k: v for k, v in anon.items() if now - _num(v) < SURVEY_GAP}
-        if not conv or conv in s['anon_survey'] or _survey_asked_recently(kit, None, conv, now):
-            return None
+        if not conv or _survey_asked_recently(kit, None, conv, now):
+            return None, None
     item = _short(name) if name and not SKU_ID.fullmatch(str(name)) else None
-    if not _survey_log(kit, {'ts': int(now), 'status': 'asked', 'customer': key or '(익명)',
-                             'conversation': conv if not key else None, 'kind': kind, 'sku': sku, 'item': item,
-                             'channel': 'reply', **({'lost_deal': 'last_refusal'} if kind == '안 산' else {})}):
-        return None                                     # not counted anywhere: not asked (review M4)
-    if key:
-        c['survey_asked'] = now
-    else:
-        s['anon_survey'][conv] = now
-    return SURVEY_Q
+    meta = {'kind': kind, 'sku': sku, 'item': item, **({'lost_deal': 'last_refusal'} if kind == '안 산' else {})}
+    return SURVEY_Q, {k: v for k, v in meta.items() if v}
 
 
 # review N1 (1726538f): a stop, not '그만큼'·'사양 설명'·'기다리는 게 싫어요'. The same pattern as ops/survey_trigger.py
@@ -1251,22 +1261,9 @@ def survey_stop(text):
 
 
 def _last_ask_kind(kit, key, conv):
-    """The kind of the last ask to this customer (or anonymous conversation) within 2 days, any path."""
-    path = 'logs/survey.test.jsonl' if kit.testing else 'logs/survey.jsonl'
-    try:
-        with open(path, 'rb') as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - (2 << 20)))
-            tail = f.read().decode('utf-8', 'replace').splitlines()
-    except OSError:
-        return None
-    for line in reversed(tail):
-        if '"asked"' not in line:
-            continue
-        try:
-            r = json.loads(line)
-        except ValueError:
-            continue
+    """The kind of the last ask to this customer (or anonymous conversation) within 2 days, any path (asks that went)."""
+    live = _survey_rows(kit, ('"asked"', '"withdrawn"'))
+    for r in reversed(live):
         if r.get('status') == 'asked' and ((key and r.get('customer') == key) or (not key and conv and r.get('conversation') == conv)):
             return r.get('kind') if time.time() - _num(r.get('ts')) < 2 * 86400 or kit.testing else None
     return None
@@ -1722,15 +1719,15 @@ def _declined(args, kit, s, now, key, c):
     if done:                                            # the second no on this item: close, ask consent once
         first_close = not done.get('closed')
         done['closed'] = now
-        ask = survey_line(kit, s, key, '안 산', sku, done.get('name'), now,
-                          conv=args.get('task') or args.get('conversation')) if first_close else None
+        ask, meta = survey_line(kit, s, key, '안 산', sku, done.get('name'), now,
+                                conv=args.get('task') or args.get('conversation')) if first_close else (None, None)
         _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'close', 'reasons': reasons},
                       args.get('task') or args.get('conversation'))
         if first_close and not done.get('lost'):
             _lost_on_close(kit, key, sku, done.get('name'), done.get('offer') or said, reasons,
                            args.get('last_message'), now)
         return {'ok': True, 'persuade': False, 'close': True, 'say': CLOSE_SAY + (' ' + ask if ask else ''),
-                **({'survey_ask': ask} if ask else {}),
+                **({'survey_ask': ask, 'survey_meta': meta} if ask else {}),
                 'note': '같은 물건은 더 권하지 않는다. 결제서는 새로 내지 않는다. 손님이 앙케이트에 답하면 '
                         "op survey {customer, kind: '안 산', sku, item, good, bad, answer}"}
     inv = inventory(kit, args)
@@ -1749,10 +1746,10 @@ def _declined(args, kit, s, now, key, c):
                        args.get('last_message'), now)
         mem[sku]['lost'] = now                          # the next no closes without a second row
         mem[sku]['closed'] = now                        # the last no: its survey is asked here, not again (12/01 trigger)
-        ask = survey_line(kit, s, key, '안 산', sku, (plan.get('item') or {}).get('name'), now,
-                          conv=args.get('task') or args.get('conversation'))
+        ask, meta = survey_line(kit, s, key, '안 산', sku, (plan.get('item') or {}).get('name'), now,
+                                conv=args.get('task') or args.get('conversation'))
         return {'ok': True, 'persuade': False, 'reasons': reasons, 'say': CLOSE_SAY + (' ' + ask if ask else ''),
-                **({'survey_ask': ask} if ask else {}),
+                **({'survey_ask': ask, 'survey_meta': meta} if ask else {}),
                 'note': '다시 권할 실제 근거(재고·가격·대안)가 없다: 정중히 끝낸다' + (
                     ". 손님이 앙케이트에 답하면 op survey {customer, task, answer, good, bad}" if ask else '')}
     return {'ok': True, 'persuade': True, 'reasons': reasons, 'say_hint': hint, **plan,
@@ -1834,10 +1831,11 @@ def _op(op, args, kit, s, now, w=None):
         if not key:
             out = {'ok': False, 'anonymous': True, 'note': '이름을 밝히지 않은 손님은 기록하지 않습니다'}
             if op == 'bought':                          # the survey still goes once per conversation (12/01 #14815)
-                ask = survey_line(kit, s, None, '산', str(args.get('sku') or '').strip()[:40] or None, args.get('name'),
-                                  now, conv=args.get('task') or args.get('conversation'))
+                ask, meta = survey_line(kit, s, None, '산', str(args.get('sku') or '').strip()[:40] or None,
+                                        args.get('name'), now, conv=args.get('task') or args.get('conversation'))
                 out['survey_ask'] = ask
                 if ask:
+                    out['survey_meta'] = meta
                     out['note'] += ('. 답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 손님이 답하면 '
                                     "op survey {customer, kind: '산', task, item, good, bad, answer}")
             return out
@@ -1949,9 +1947,10 @@ def _op(op, args, kit, s, now, w=None):
         if isinstance(pz, dict) and not pz.get('sold'):   # bought after a re-offer (op declined): measured
             pz['sold'] = now
             _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'sold', 'order': order})
-        ask = survey_line(kit, s, key, '산', sku, b.get('name'), now, conv=args.get('task') or args.get('conversation'))
+        ask, meta = survey_line(kit, s, key, '산', sku, b.get('name'), now,
+                                conv=args.get('task') or args.get('conversation'))
         return {'ok': True, 'customer': key, 'sku': sku, 'count': b['count'], 'regular': b['count'] >= REGULAR_MIN,
-                'survey_ask': ask,
+                'survey_ask': ask, **({'survey_meta': meta} if ask else {}),
                 **({'note': '답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 손님이 답하면 '
                             "op survey {customer, kind: '산', sku, item, good, bad, answer}"} if ask else {})}
 

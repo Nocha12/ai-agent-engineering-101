@@ -179,6 +179,8 @@ def survey_plan(name, c, survey, lost, past, now, pending=None):
         return None
     if _said_stop(name, survey):
         return None                                     # said stop to an A2A survey: never again
+    if _st is not None and hasattr(_st, 'live_asks'):   # 12/02: an ask a withdrawn not_sent row corrects never went
+        survey = _st.live_asks([r for r in survey or [] if isinstance(r, dict)])
     asks = [r for r in survey or [] if isinstance(r, dict) and r.get('status') == 'asked' and r.get('customer') == name]
     if any(now - _num(r.get('ts')) < SURVEY_GAP for r in asks):
         return None                                     # asked today, by any path

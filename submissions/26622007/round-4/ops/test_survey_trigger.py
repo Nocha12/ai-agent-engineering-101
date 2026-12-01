@@ -148,6 +148,7 @@ class Reply(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         os.mkdir(os.path.join(self.d, 'logs'))
+        st._HELD.clear()                                                  # in flight: per process, not per test dir
 
     def pend(self, *rows):
         with open(os.path.join(self.d, st.PENDING), 'w', encoding='utf-8') as f:
@@ -171,7 +172,10 @@ class Reply(unittest.TestCase):
         got = st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '두부 B 결제서예요.', '두부 주세요', T0, checkout_now=True)
         self.assertEqual(got[0], '\n\n' + st.SURVEY_Q)
         self.assertEqual((got[1]['kind'], got[1]['ref'], got[1]['channel']), ('산', 'sale:o1', 'next_reply'))  # '산' first
-        self.assertEqual(self.log()[-1]['status'], 'asked')
+        self.assertEqual(self.log(), [])                                  # 12/02: nothing until the reply went
+        self.assertTrue(st.commit(self.d, got[1], True, T0 + 2))
+        self.assertEqual([(r['status'], r['ts'], r['decided_ts']) for r in self.log()], [('asked', T0 + 2, T0)])
+        self.assertNotIn('_held', self.log()[0])
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '네', '', T0 + 60, checkout_now=True))   # once a day
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '네', '', T0 + 86400 + 1, checkout_now=True))
         self.assertIsNone(st.take_for_reply(self.d, FROM % '이씨-0002', 't-new', '네', '', T0, checkout_now=True))   # someone else
@@ -219,7 +223,12 @@ class Reply(unittest.TestCase):
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0))   # (its own conversation)
         os.rmdir(os.path.join(self.d, st.LOG))
         got = st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0)
-        st.withdraw(self.d, got[1])
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0 + 1))   # in flight
+        self.assertFalse(st.commit(self.d, got[1], False))                # 12/02: it did not go: no row, free again
+        self.assertEqual(self.log(), [])
+        got = st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0)
+        self.assertTrue(st.commit(self.d, got[1], True, T0))
+        st.withdraw(self.d, got[1])                                       # the old path's withdrawn (no reason)
         rs = sh.without_withdrawn(sh.rows(self.d))
         self.assertEqual([r['status'] for r in rs], [])
         self.assertEqual(sh.no_answers(rs, T0 + 3 * 3600), [])
@@ -235,6 +244,7 @@ class NowPaths(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         os.mkdir(os.path.join(self.d, 'logs'))
+        st._HELD.clear()                                                  # in flight: per process, not per test dir
 
     def put(self, name, *rows):
         with open(os.path.join(self.d, 'logs', name), 'a', encoding='utf-8') as f:
@@ -279,6 +289,8 @@ class NowPaths(unittest.TestCase):
         r = got[1]
         self.assertEqual((r['status'], r['channel'], r['path'], r['kind'], r['customer']),
                          ('asked', 'next_reply', 'after_checkout', '안 산', '김씨-0001'))
+        self.assertEqual(self.log(), [])
+        st.commit(self.d, r, True, T0)
         self.assertEqual([x['status'] for x in self.log()], ['asked'])
         # one a day, every path together
         self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't7', '네', '', 'sold_out', T0 + 60))
@@ -307,11 +319,12 @@ class NowPaths(unittest.TestCase):
             json.dump({'customers': {'한씨-0003': {'opt_out': T0 - 10}, '오씨-0004': {'survey_asked': T0 - 100}}}, f,
                       ensure_ascii=False)
         self.assertIsNone(st.take_now(self.d, FROM % '한씨-0003', 't3', '네', '', 'sold_out', T0))
+        self.put('survey.jsonl', {'ts': T0 - 100, 'status': 'asked', 'customer': '오씨-0004', 'kind': '지난', 'channel': 'a2a'})
         self.assertIsNone(st.take_now(self.d, FROM % '오씨-0004', 't4', '네', '', 'sold_out', T0))   # contact_book asked today
         with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
             f.write('{broken')
         self.assertIsNone(st.take_now(self.d, FROM % '정씨-0005', 't5', '네', '', 'sold_out', T0))   # opt_out unreadable
-        self.assertEqual(self.log()[1:], [])
+        self.assertEqual(self.log()[2:], [])
 
     def test_sold_out_named_only_and_auto_order(self):
         self.assertIsNone(st.take_now(self.d, ANON, 't-a', '지금은 없어요.', '두부 있어요?', 'sold_out', T0, sku='두부'))
@@ -345,6 +358,155 @@ class NowPaths(unittest.TestCase):
         self.assertIsNone(st.sold_out('private_checkout', {'sku': 'G9'}, zero))
 
 
+class SentOnly(unittest.TestCase):
+    """12/02 owner 1202 (#14834): an ask is recorded only once the reply carrying it went. 01:06:40 강순옥-a520: op
+    declined (close) wrote the asked row, the reply was refused ('reply only to this run's customer message'), 0 asks
+    went and the day's one was spent."""
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.d, 'logs'))
+        st._HELD.clear()                                                  # in flight: per process, not per test dir
+
+    def put(self, *rows):
+        with open(os.path.join(self.d, st.LOG), 'a', encoding='utf-8') as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+    def log(self):
+        p = os.path.join(self.d, st.LOG)
+        return [json.loads(x) for x in open(p, encoding='utf-8')] if os.path.exists(p) else []
+
+    def test_a_model_line_whose_reply_was_refused_records_nothing(self):
+        text = '알겠습니다. 무리해서 권하지 않을게요. ' + st.SURVEY_Q
+        meta = {'kind': '안 산', 'sku': 'Gd0204ca5', 'item': '연두부300g×5팩', 'lost_deal': 'last_refusal'}
+        row = st.take_model(self.d, FROM % '강순옥-a520', 't1', text, '오늘은 됐습니다.', meta, T0)
+        self.assertEqual(self.log(), [])                                  # nothing before it goes
+        st.commit(self.d, row, False)                                     # refused
+        self.assertEqual(self.log(), [])
+        self.assertFalse(st.asked_today('강순옥-a520', None, self.log(), {}, T0 + 60))   # the day is not spent
+        row = st.take_model(self.d, FROM % '강순옥-a520', 't1', text, '', meta, T0 + 1260)   # 01:27 she came back
+        st.commit(self.d, row, True, T0 + 1262)
+        r = self.log()
+        self.assertEqual([(x['status'], x['path'], x['kind'], x['sku'], x['lost_deal'], x['channel']) for x in r],
+                         [('asked', 'model', '안 산', 'Gd0204ca5', 'last_refusal', 'reply')])
+        # asked today now: the next model line comes out of the reply
+        self.assertIsNone(st.take_model(self.d, FROM % '강순옥-a520', 't2', text, '', meta, T0 + 1300))
+        self.assertEqual(st.strip_q(text), '알겠습니다. 무리해서 권하지 않을게요.')
+        self.assertEqual(st.strip_q('네.\n\n' + st.SURVEY_Q), '네.')
+        self.assertEqual(st.strip_q('네.'), '네.')
+
+    def test_model_line_limits(self):
+        q = '네. ' + st.SURVEY_Q
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't1', '네.', '', None, T0))         # no line
+        self.assertIsNone(st.take_model(self.d, 'a person in your app', 't1', q, '', None, T0))
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't1', q, '그만 보내세요', None, T0))
+        self.put({'ts': T0 - 9 * 86400, 'status': 'opt_out', 'customer': '최씨-0002'})
+        self.assertIsNone(st.take_model(self.d, FROM % '최씨-0002', 't1', q, '', None, T0))
+        a = st.take_model(self.d, FROM % '김씨-0001', 't1', q, '', None, T0)
+        self.assertEqual(a['kind'], '안 산')                              # no meta, not paid
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't9', q, '', None, T0 + 1))   # in flight
+        st.commit(self.d, a, True, T0)
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't9', q, '', None, T0 + 2))   # once a day
+        b = st.take_model(self.d, ANON, 't-a', q, '', {'kind': '산'}, T0)
+        self.assertEqual((b['customer'], b['conversation'], b['kind']), ('(익명)', 't-a', '산'))
+
+    def test_first_no_reply_gets_the_line_after_it_went_never_with_a_checkout(self):   # 대표님 ③
+        got = st.take_now(self.d, FROM % '강순옥-a520', 't1', '한 팩당 1,522크레딧꼴입니다.', '안 사겠심더', 'auto', T0,
+                          first_no='Gd0204ca5', ev_id='m2')
+        self.assertEqual(got[0], '\n\n' + st.SURVEY_Q)
+        self.assertEqual((got[1]['path'], got[1]['sku'], got[1]['kind'], got[1]['lost_deal']),
+                         ('first_no', 'Gd0204ca5', '안 산', 'first_no'))
+        self.assertEqual(self.log(), [])
+        st.commit(self.d, got[1], True, T0 + 3)
+        self.assertEqual([x['path'] for x in self.log()], ['first_no'])
+        self.assertIsNone(st.take_now(self.d, FROM % '강순옥-a520', 't1', '네', '', 'auto', T0 + 9, first_no='G2'))   # once
+        self.assertIsNone(st.take_now(self.d, FROM % '이씨-0002', 't2', '결제서예요', '', 'auto', T0, checkout_now=True,
+                                      first_no='G1'))                     # never with a checkout
+        got = st.take_now(self.d, ANON, 't3', '대신 두부도 있어요.', '', 'auto', T0, first_no='G1')   # anonymous: its conv
+        self.assertEqual((got[1]['customer'], got[1]['conversation']), ('(익명)', 't3'))
+
+    def test_first_no_and_meta_read_from_the_tool_answers(self):
+        args = {'op': 'declined', 'customer': FROM % '강순옥-a520', 'task': 't1-2', 'sku': 'Gd0204ca5'}
+        re_offer = {'ok': True, 'result': {'ok': True, 'persuade': True, 'say_hint': '한 팩당 1,522크레딧꼴이에요.'}}
+        self.assertEqual(st.first_no('restock_shoutout', args, re_offer), ('강순옥-a520', 't1', 'Gd0204ca5'))
+        close = {'ok': True, 'result': {'ok': True, 'persuade': False, 'close': True, 'survey_ask': st.SURVEY_Q,
+                                        'survey_meta': {'kind': '안 산', 'sku': 'Gd0204ca5', 'junk': 1}}}
+        self.assertIsNone(st.first_no('restock_shoutout', args, close))
+        self.assertIsNone(st.first_no('restock_shoutout', dict(args, op='want'), re_offer))
+        self.assertIsNone(st.first_no('check_item_inventory', args, re_offer))
+        self.assertEqual(st.survey_meta('restock_shoutout', args, close),
+                         ('강순옥-a520', 't1', {'kind': '안 산', 'sku': 'Gd0204ca5'}))
+        self.assertIsNone(st.survey_meta('restock_shoutout', args, re_offer))
+
+    def test_a_correction_row_frees_the_day_and_nothing_else(self):     # owner 1202 C
+        bogus = {'ts': 1796141200, 'status': 'asked', 'customer': '강순옥-a520', 'conversation': None, 'kind': '안 산',
+                 'sku': 'Gd0204ca5', 'item': '연두부300g×5팩', 'channel': 'reply', 'lost_deal': 'last_refusal'}
+        self.put(bogus)
+        now = 1796141200 + 1260
+        shout = {'customers': {'강순옥-a520': {'survey_asked': 1796141200.72}}}   # the old tool's mark, not read
+        self.assertTrue(st.asked_today('강순옥-a520', None, self.log(), shout, now))
+        self.put({'ts': now - 60, 'status': 'withdrawn', 'reason': 'not_sent', 'customer': '강순옥-a520',
+                  'conversation': None, 'asked_ts': 1796141200, 'ref': None, 'ref_row': 1})
+        self.assertFalse(st.asked_today('강순옥-a520', None, self.log(), shout, now))
+        self.assertFalse(st.consumed({'customer': '강순옥-a520', 'ts': 1796141200, 'ref': 'x'}, self.log()))
+        self.assertEqual(len(self.log()), 2)                              # nothing deleted
+        self.assertEqual([r['status'] for r in sh.without_withdrawn(self.log())], [])   # the harness counts no ask
+        other = dict(bogus, customer='김씨-0001')                          # another customer's ask stays
+        self.put(other, {'ts': now, 'status': 'withdrawn', 'reason': 'not_sent', 'customer': '김씨-0001',
+                         'asked_ts': 1796141201, 'ref': None})             # a different ask time: not this one
+        self.assertTrue(st.asked_today('김씨-0001', None, self.log(), {}, now))
+        self.assertTrue(self.log())
+        t = (HERE / 'restock_shoutout' / 'logic.py').read_text(encoding='utf-8')
+        self.assertIn("r.get('reason') == 'not_sent'", t)                 # the forged tool: the same rule
+        self.assertNotIn("c['survey_asked'] = now", t)
+        self.assertNotIn("c.get('survey_asked')", t)
+
+
+class Correct(unittest.TestCase):
+    """ops/survey_correct.py: the 01:06:40 강순옥-a520 ask (its reply refused) gets a not_sent row; a sent one does not."""
+    def test_unsent_asks_get_one_correction_row(self):
+        import subprocess
+        st._HELD.clear()
+        import survey_correct as sc
+        t = 1796141200
+        frm = FROM % '강순옥-a520'
+        msgs = [{'dir': 'in', 'id': 'm627a01', 'task': 'c1', 'from': frm, 'text': '오늘은 됐습니다.', 'ts': t - 20},
+                {'dir': 'out', 'id': 'm627a01', 'task': 'c1', 'text': '알겠습니다. 한 팩당 1,522크레딧꼴입니다.', 'ts': t - 7},
+                {'dir': 'in', 'id': 'm9', 'task': 'c2', 'from': FROM % '김씨-0001', 'text': '안 살게요', 'ts': t},
+                {'dir': 'out', 'id': 'm9', 'task': 'c2', 'text': '알겠습니다.\n\n' + st.SURVEY_Q, 'ts': t + 3},
+                {'dir': 'out', 'id': 'm10', 'task': 'c3', 'text': '네', 'ts': t + 3}]
+        survey = [{'ts': t, 'status': 'asked', 'customer': '강순옥-a520', 'conversation': None, 'kind': '안 산',
+                   'channel': 'reply', 'lost_deal': 'last_refusal'},
+                  {'ts': t + 1, 'status': 'asked', 'customer': '김씨-0001', 'conversation': None, 'kind': '안 산',
+                   'channel': 'reply'},
+                  {'ts': t + 2, 'status': 'asked', 'customer': '(익명)', 'conversation': 'c3', 'channel': 'next_reply',
+                   'ref': 'first_no:c3:1'},
+                  {'ts': t + 2, 'status': 'asked', 'customer': '박씨-0003', 'conversation': None, 'channel': 'a2a'},
+                  {'ts': t - 86400 * 3, 'status': 'asked', 'customer': '옛씨-0004', 'channel': 'reply'}]
+        rows = sc.judge(survey, msgs, t + 1800)
+        self.assertEqual([(r['customer'], r['asked_ts'], r['ref'], r['reason'], r['status']) for r in rows],
+                         [('강순옥-a520', t, None, 'not_sent', 'withdrawn'), ('(익명)', t + 2, 'first_no:c3:1', 'not_sent', 'withdrawn')])
+        self.assertIn('0 out replies', rows[0]['evidence'])          # its only reply went 7 s before the row
+        self.assertEqual(sc.judge(survey + rows, msgs, t + 1900), [])     # once
+        live = st.live_asks(survey + rows)
+        self.assertEqual([r['customer'] for r in live if r['status'] == 'asked'], ['김씨-0001', '박씨-0003', '옛씨-0004'])
+        d = tempfile.mkdtemp()                                            # the script: dry run writes nothing, --apply once
+        os.mkdir(os.path.join(d, 'logs'))
+        for name, rs in (('survey.jsonl', survey[:1]), ('messages.jsonl', msgs[:2])):
+            with open(os.path.join(d, 'logs', name), 'w', encoding='utf-8') as f:
+                f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rs)
+        cmd = [sys.executable, '-I', str(HERE / 'survey_correct.py')]
+        dry = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
+        self.assertIn('would append', dry.stdout)
+        self.assertEqual(len(open(os.path.join(d, st.LOG), encoding='utf-8').read().splitlines()), 1)
+        subprocess.run(cmd + ['--apply'], cwd=d, capture_output=True, text=True, check=True)
+        again = subprocess.run(cmd + ['--apply'], cwd=d, capture_output=True, text=True, check=True)
+        self.assertIn('corrected 0', again.stdout)
+        got = [json.loads(x) for x in open(os.path.join(d, st.LOG), encoding='utf-8')]
+        self.assertEqual([r['status'] for r in got], ['asked', 'withdrawn'])
+        self.assertFalse(st.asked_today('강순옥-a520', None, got, {}, t + 1800))
+
+
 class Wiring(unittest.TestCase):
     def test_checkout_watch_and_the_kit_call_it_without_a_checkout_reply(self):
         cw = (HERE / 'checkout_watch.py').read_text(encoding='utf-8')
@@ -360,7 +522,16 @@ class Wiring(unittest.TestCase):
         self.assertIn('survey_trigger.sold_out(name, args, out)', kit)
         self.assertIn('par.sold_out = []', kit)
         self.assertIn("'auto'", kit[j:j + 400])
-        self.assertIn('finally:', kit[j:j + 1200])
+        self.assertIn('first_no=first_no_here(ev)', kit[j:j + 600])
+        self.assertIn('finally:', kit[j:j + 2200])
+        # 12/02: the ask row only once the reply went; a model-written line through take_model or out of the reply
+        self.assertIn("survey_trigger.commit(logs.parent, asked, out == 'sent')", kit)
+        self.assertLess(kit.index('out = reply(self, effective)'), kit.index("survey_trigger.commit(logs.parent, asked, out == 'sent')"))
+        self.assertIn('survey_trigger.take_model(', kit)
+        self.assertIn('survey_trigger.strip_q(text0)', kit)
+        self.assertIn('survey_trigger.first_no(name, args, out)', kit)
+        self.assertIn('par.first_no, par.survey_meta = [], []', kit)
+        self.assertNotIn('survey_trigger.withdraw(', kit)
         self.assertLess(i, kit.index('out = reply(self, effective)'))
         goal = json.loads((HERE.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
         self.assertIn('그 대화의 결제서보다 먼저 붙지는 않는다', goal)
@@ -368,7 +539,7 @@ class Wiring(unittest.TestCase):
 
     def test_py39_syntax(self):
         import ast
-        for f in ('survey_trigger.py', 'checkout_watch.py', 'survey_harness.py', 'contact_book.py'):
+        for f in ('survey_trigger.py', 'checkout_watch.py', 'survey_harness.py', 'contact_book.py', 'survey_correct.py'):
             ast.parse((HERE / f).read_text(encoding='utf-8'), f, feature_version=(3, 9))
 
 
