@@ -27,6 +27,8 @@ def test(run, kit):
         {'ts': now - 20, 'customer': '', 'item': '두절 가자미 4미', 'reason': '재고없음', 'grade_stock': '재고 0'},  # same SKU as G-flat
     ]
     saved = {k: g[k] for k in ('fetch', 'read_lost', 'market_sold', 'own_sold')}
+    saved['margin_data'], saved['pc_quote'] = g.get('margin_data'), g.get('pc_quote')
+    g['margin_data'] = lambda: ({}, {})              # offline: no goods_pick unless a test says so (nonfood2-1202)
     g['own_sold'] = lambda path=None, now=None: {}
     saved['served'] = g.get('served', g.get('_served_real'))   # put back after the test: the live tool reads sales
     g['served'] = lambda now=None, **k: {}                # offline: no sale meets an ask unless a test says so
@@ -119,6 +121,7 @@ def test(run, kit):
         _test_plain_tofu(g, K, now)
         _test_ours(g, K, now)
         _test_margin_picks(g, K, now)
+        _test_goods_pick(g, K, now)
     finally:
         g.update(saved)
         if saved['served'] is None:
@@ -1201,6 +1204,113 @@ def _test_margin_picks(g, K, now):
         f, f0 = g['fit'](big), g['fit'](plain)
         assert len(f['customer_asked_out_of_stock']) == len(f0['customer_asked_out_of_stock']) and 'margin_picks_by' not in f, len(f0['customer_asked_out_of_stock'])
         assert len(g['json'].dumps(f, ensure_ascii=False)) <= 5900
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                g.pop(k, None)
+            else:
+                g[k] = v
+
+
+def _test_goods_pick(g, K, now):
+    """nonfood2-1202 (대표님 #759, 지시 8번): after b5040d52 the shop called food_candidates 5 times in the windows and
+    best_sellers {kind:'goods'} never (00:40 check), so no goods were ever quoted. goods_pick puts the goods first
+    choice into the food_candidates answer itself: a catalog goods SKU sold in the market's 24 h by GOODS_SHOPS+ shops
+    GOODS_PAID_24H+ times, or one a customer asked for by its SKU (lost_deals sku) - with a price_ceiling row - its
+    estimated most cost (price_ceiling goods math, hold 12 h, grade A, profit as buy_food_lot) and qty 1; a SKU we hold
+    is listed held (qty 0: one at a time, sell it first) and the next one is the pick. Advice only."""
+    H = 3600
+    GCAT = [
+        {'sku': 'G-tissue', 'kind': 'goods', 'name': '크리넥스 3겹 데코&소프트 와이드 35mX24롤', 'category': '생활', 'list_price': 26500},
+        {'sku': 'G-fridge', 'kind': 'goods', 'name': '삼성 냉장고 298L', 'category': '가전', 'list_price': 649000},
+        {'sku': 'G-cup', 'kind': 'goods', 'name': '칫솔꽂이 5구', 'category': '욕실', 'list_price': 7900},
+        {'sku': 'G-mop', 'kind': 'goods', 'name': '물걸레 청소포 30매', 'category': '생활', 'list_price': 9900},
+        {'sku': 'G-nopc', 'kind': 'goods', 'name': '수건 10장', 'category': '생활', 'list_price': 19900},
+        {'sku': 'G-rice', 'kind': 'food', 'name': '새청무 쌀 5kg', 'category': '식품>쌀', 'list_price': 20900, 'shelf_hours': 720},
+    ]
+    def sales(sku, n, amount, shops, start_h=0.1, step_h=0.3):
+        return [[now - (start_h + i * step_h) * H, sku, amount, i % shops, i, 1] for i in range(n)]
+    SOLD = {'sales': sales('G-tissue', 12, 18765, 5) + sales('G-fridge', 3, 558140, 1)      # one shop only: left out
+                     + sales('G-cup', 1, 6000, 1) + sales('G-mop', 6, 7000, 3) + sales('G-nopc', 9, 15000, 4)
+                     + sales('G-rice', 40, 13200, 6)                                      # food: margin_picks' part
+                     + [[now - 30 * H, 'G-cup', 6000, 1, 1, 1] for _ in range(5)] + ['bad', [now, 3]]}
+    PC = {'items': {'G-tissue': ['크리넥스', 'goods', 26500, None, False, 18765, 15817.0, 240, 363],
+                    'G-fridge': ['냉장고', 'goods', 649000, None, False, 558140, 395000.0, 12, 12],
+                    'G-cup': ['칫솔꽂이', 'goods', 7900, None, False, 6000, 4000.0, 1, 1],
+                    'G-mop': ['청소포', 'goods', 9900, None, False, 7000, 9000.0, 6, 6],          # cost over the ceiling
+                    'G-rice': ['새청무', 'food', 20900, 720, True, 16730, 10717, 1, 1]}}
+    calls = []
+    def quote(a):                       # stands for price_ceiling.quote: break-even of selling at `sell`, A refund 3%
+        calls.append(a)
+        even = (a['sell'] * 0.99 - 210 - 206 - a['lot_dues']) * (1 + 0 * a['hold_hours'])
+        return {'max_buy_cost': int(even) if even > 0 else None}
+    gp = g['goods_picks']
+    picks = gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {}, [], now)
+    by = {x['sku']: x for x in picks}
+    # fridge 1 shop, cup 1 sale, nopc no price_ceiling row, rice is food; mop's median cost is over its estimate: last
+    assert [(x['sku'], x.get('over_cost')) for x in picks] == [('G-tissue', None), ('G-mop', True)], picks
+    t = by['G-tissue']
+    assert t['paid_24h'] == 12 and t['shops_24h'] == 5 and t['median_sell'] == 18765 and t['median_cost'] == 15817, t
+    even = 18765 * 0.99 - 416
+    assert t['est_max_cost'] == int(min(even - 300, even / 1.1)) and t['qty'] == 1 and t['held'] == 0, t
+    a = calls[0]
+    assert a['sku'] == 'G-tissue' and a['action'] == 'buy' and a['qty'] == 1 and a['hold_hours'] == 12 and a['grade'] == 'A', a
+    assert a['sell'] == 18765 and a['lot_dues'] == 0 and a['unsold'] == 0 and a['batch_size'] == 1, a
+    # a customer asked for a goods SKU (restock_shoutout want / log_lost_deal sku): listed first even with 1 market sale
+    lost = [{'ts': now - 600, 'customer': 'a', 'item': '칫솔꽂이', 'sku': 'G-cup', 'reason': '재고없음'},
+            {'ts': now - 500, 'customer': 'b', 'item': '칫솔꽂이 5구', 'sku': 'G-cup', 'reason': '재고없음'},
+            {'ts': now - 30 * H, 'customer': 'c', 'item': '크리넥스', 'sku': 'G-tissue', 'reason': '재고없음'},   # too old
+            {'ts': now - 100, 'customer': 'd', 'item': '쌀', 'sku': 'G-rice', 'reason': '재고없음'}, 'bad']
+    picks = gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {}, lost, now)
+    assert [(x['sku'], x.get('asked', 0)) for x in picks] == [('G-cup', 2), ('G-tissue', 0), ('G-mop', 0)], picks
+    # we hold one: held, qty 0 (one at a time; sell it before the next), the next SKU is the pick
+    picks = gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {'G-tissue': 1}, [], now)
+    assert picks[0]['sku'] == 'G-tissue' and picks[0]['held'] == 1 and picks[0]['qty'] == 0, picks
+    # bought 2+ in 7 days and sold none (the 볼락 pattern): not offered again
+    assert [x['sku'] for x in gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {}, [], now, {'G-tissue': {'bought': 2, 'sold': 0}})] == ['G-mop']
+    # a quote that fails or finds no profitable price leaves that SKU out, never the answer
+    assert gp(SOLD, PC, lambda a: {'max_buy_cost': None}, {x['sku']: x for x in GCAT}, {}, [], now) == []
+    assert gp(SOLD, PC, lambda a: 1 / 0, {x['sku']: x for x in GCAT}, {}, [], now) == []
+    assert gp({}, {}, quote, {}, {}, None, now) == [] and gp({'sales': 'x'}, {'items': []}, None, {}, {}, 'x', now) == []
+    # run(): goods_pick (the first with qty 1) is in the default answer, before the food lists; a broken reader hides
+    # nothing else; the answer stays inside the kit's 6,000 characters
+    saved = {k: g.get(k) for k in ('fetch', 'read_lost', 'market_sold', 'margin_data', 'pc_quote', 'ours', 'own_sold')}
+    try:
+        g['fetch'] = lambda base, tk: (GCAT, {'surge': []}, {'balance': 4000000, 'restock': {'open': True}, 'units': []})
+        g['read_lost'] = lambda path=None: []
+        g['market_sold'] = lambda path=None: {}
+        g['margin_data'] = lambda: (SOLD, PC)
+        g['pc_quote'] = lambda: quote
+        g['ours'] = lambda now=None, **k: {}
+        g['own_sold'] = lambda path=None, now=None, **k: {}
+        res = g['run']({}, K())
+        p = res['goods_pick']
+        assert p['sku'] == 'G-tissue' and p['qty'] == 1 and p['est_max_cost'] == t['est_max_cost'], res.get('goods_pick')
+        assert list(res).index('goods_pick') < list(res).index('customer_asked_out_of_stock'), list(res)
+        assert 'buy_food_lot' in res['goods_pick_is'] and 'qty: 1' in res['goods_pick_is'] and len(res['note']) <= 900, res
+        g['fetch'] = lambda base, tk: (GCAT, {'surge': []}, {'balance': 4000000, 'units': [{'unit': 'u', 'sku': 'G-tissue'}]})
+        res = g['run']({}, K())
+        assert res['goods_pick']['sku'] == 'G-mop' and res['goods_held'] == ['G-tissue'], res.get('goods_pick')
+        g['margin_data'] = lambda: ({'sales': SOLD['sales'][:12]}, PC)          # only the tissue sells, and we hold it
+        res = g['run']({}, K())
+        assert res['goods_pick'] is None and res['goods_held'] == ['G-tissue'], res.get('goods_pick')
+        g['margin_data'] = lambda: ({'sales': []}, PC)                         # no goods row: no goods keys at all
+        assert not any(k.startswith('goods') for k in g['run']({}, K())), 'empty goods part'
+        g['margin_data'] = lambda: (_ for _ in ()).throw(ValueError('bad'))
+        res = g['run']({}, K())
+        assert res['goods_pick'] is None and 'goods_error' in res and 'candidates' in res, res.keys()
+        g['margin_data'] = lambda: (SOLD, PC)
+        g['pc_quote'] = lambda: (_ for _ in ()).throw(OSError('no price_ceiling'))
+        res = g['run']({}, K())
+        assert res['goods_pick'] is None and 'goods_error' in res, res.keys()
+        # the margin answer has no goods part
+        g['pc_quote'] = lambda: quote
+        assert 'goods_pick' not in g['run']({'margin': True}, K())
+        # at the size limit goods_pick stays (fit cuts candidates, refill and asks, never it)
+        big = {'note': 'n', 'goods_pick': dict(t), 'customer_asked_out_of_stock': [{'asked': ['쌀%d' % i], 'buy_options': [{'name': '가' * 300}]}
+                                                                               for i in range(20)], 'candidates': []}
+        f = g['fit'](big)
+        assert f['goods_pick']['sku'] == 'G-tissue' and len(g['json'].dumps(f, ensure_ascii=False)) <= 5900
     finally:
         for k, v in saved.items():
             if v is None:

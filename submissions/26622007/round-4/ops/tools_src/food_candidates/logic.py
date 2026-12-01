@@ -46,6 +46,18 @@ PICK_NET = 500                       # credits per unit at the market median, af
 PICK_SHARE = 0.15                    # our part of the market's 6 h paid sales (we had 9% of all sales 00:10-03:10)
 PICK_BUDGET = 0.15                   # all picks' units (held + to buy) at cost within this share of the balance
 FEE_UNIT = 205 + 210                 # gas + market fee per unit, as the sale floor (margin-2040)
+# goods_pick (nonfood2-1202, 대표님 12/1 #759 "잘팔리는 비식품을 해야해"): after the goods buy was opened (b5040d52, 23:53)
+# the shop called food_candidates 5 times in the supply windows and best_sellers {kind:'goods'} never (check 00:40), so no
+# goods were quoted: the window closed on the food. The goods first choice now comes in this answer itself.
+GOODS_PAID_24H = 3                   # market paid sales of the goods SKU in 24 h ...
+GOODS_SHOPS = 2                      # ... by this many shops (a one-shop SKU is that shop's own customer)
+GOODS_HOLD = 12                      # = buy_food_lot GOODS_HOLD: storage 0.5%/h over 12 h in the estimate
+GOODS_GRADE = 'A'                    # a supplied goods unit is A (buy_food_lot reads the quote's grade)
+PROFIT_MIN, PROFIT_RATE = 300, 0.10  # = buy_food_lot: cost + max(300, 10%) under the break-even
+GOODS_LISTED = 3                     # goods rows looked at (the first not held is the pick)
+GOODS_PICK_IS = ('비식품 1순위(시장 24h 여러 가게·여러 건 정산, 또는 손님이 SKU로 찾은 비식품). 식품 1품목을 처리한 직후 같은 창에서 '
+                 'buy_food_lot {sku, qty: 1}로 산다(한 창 3품목에 든다). est_max_cost는 추정(A등급, 12h 보관료·환불, 이익 포함)이고 '
+                 '실제 상한은 buy_food_lot이 견적으로 확인한다. goods_held: 이미 가진 비식품(먼저 판다)')
 MARGIN_HINT = '{margin: true}'       # how to ask for margin_picks (a separate small answer, review r1 I1)
 PICKS_IS = ('시장 24h 실거래 중앙값·실제 매입 원가로 건당 이익(net) 큰 식품(ours_24h: 우리 24h 판매, 정보). 손님 항목·refill 다음 '
             'qty만큼 산다(1개 시험 대신. qty 0: 보유분 먼저 팔기, budget: 잔액 15% 예산 소진). 첫 제시 median_24h, 하한 floor')
@@ -910,6 +922,107 @@ def margin_picks(sold, pc, foods, held, balance, now, hist=None, skip=()):
     return out
 
 
+def pc_quote():
+    """price_ceiling's quote(), the one buy_food_lot's goods break-even calls (run from the round dir)."""
+    from runpy import run_path
+    return run_path('ops/price_ceiling.py')['quote']
+
+
+def _goods_max_cost(quote, sku, sell, cost):
+    """buy_food_lot goods_break_even for 1 unit with no storage / forum dues yet (the real quote adds them): price_ceiling
+    goods math at the market median sale, hold GOODS_HOLD, grade GOODS_GRADE, then cost + max(300, 10%) under it."""
+    r = quote(dict(sku=sku, action='buy', cost=cost, qty=1, batch_size=1, lot_dues=0, unsold=0, sell=int(sell),
+                   hold_hours=GOODS_HOLD, grade=GOODS_GRADE))
+    even = r.get('max_buy_cost') if isinstance(r, dict) else None
+    if type(even) not in (int, float) or not math.isfinite(even):
+        return None
+    return int(min(even - PROFIT_MIN, even / (1 + PROFIT_RATE)))
+
+
+class _Lazy:
+    """Loads price_ceiling only when a goods row needs its estimate (the usual answer has a few)."""
+    def __init__(self, load):
+        self.load, self.fn, self.err = load, None, None
+
+    def __call__(self, a):
+        if self.fn is None:
+            try:
+                self.fn = self.load()
+            except Exception as e:                      # said in the answer (goods_error), not hidden as "no pick"
+                self.err = e
+                raise
+        return self.fn(a)
+
+
+def goods_picks(sold, pc, quote, goods, held, lost, now, hist=None):
+    """[{sku, name, list_price, paid_24h, shops_24h, asked?, median_sell, median_cost, est_max_cost, held, qty}], best
+    first, at most GOODS_LISTED. A catalog goods SKU with a price_ceiling row (a market median sale and supply cost) that
+    the market sold GOODS_PAID_24H+ times in 24 h by GOODS_SHOPS+ shops, or that customers asked for by its SKU in 24 h
+    (lost_deals sku, out of stock); asked first, then most sold. est_max_cost: price_ceiling goods break-even (see
+    _goods_max_cost); a SKU with no profitable price is left out, and so is one we bought 2+ of in 7 days and sold none;
+    one whose median supply cost is over the estimate is marked over_cost and listed after the others (a quote can be
+    lower than the median; buy_food_lot decides). qty 1, or 0 with held when we hold it (goal: goods one at a time, sell the
+    held one first). Advice for goal (13): it buys, blocks or refuses nothing."""
+    rows = sold.get('sales') if isinstance(sold, dict) else None
+    items = pc.get('items') if isinstance(pc, dict) else None
+    if not isinstance(rows, list) or not isinstance(items, dict) or not isinstance(goods, dict) or not goods:
+        return []
+    held = held if isinstance(held, dict) else {}
+    hist = hist if isinstance(hist, dict) else {}
+    n, shops = {}, {}
+    for r in rows:
+        if not isinstance(r, list) or len(r) < 4:
+            continue
+        ts, sku = r[0], r[1]
+        if type(ts) not in (int, float) or not math.isfinite(ts) or not isinstance(sku, str) or sku not in goods:
+            continue
+        if not now - 24 * 3600 <= ts <= now + 60:
+            continue
+        n[sku] = n.get(sku, 0) + 1
+        shops.setdefault(sku, set()).add(r[3])
+    asked = {}
+    for r in lost if isinstance(lost, list) else []:
+        if not isinstance(r, dict) or r.get('sku') not in goods or not out_of_stock(r):
+            continue
+        ts = r.get('ts')
+        if type(ts) not in (int, float) or not math.isfinite(ts) or not now - LOOKBACK_H * 3600 <= ts <= now + 60:
+            continue
+        asked.setdefault(r['sku'], set()).add(str(r.get('customer') or '') or id(r))
+    want = [k for k in set(n) | set(asked)
+            if len(asked.get(k, ())) > 0 or (n.get(k, 0) >= GOODS_PAID_24H and len(shops.get(k, ())) >= GOODS_SHOPS)]
+    want.sort(key=lambda k: (-len(asked.get(k, ())), -n.get(k, 0), k))
+    out = []
+    for sku in want:
+        it, cat = items.get(sku), goods[sku]
+        if not isinstance(it, list) or len(it) < 7 or it[1] != 'goods' or not isinstance(cat, dict) or cat.get('kind') != 'goods':
+            continue
+        sell, cost = it[5], it[6]
+        if type(sell) not in (int, float) or type(cost) not in (int, float) or not (sell > 0 and cost > 0):
+            continue
+        if not (math.isfinite(sell) and math.isfinite(cost)):
+            continue
+        h = hist.get(sku)
+        if isinstance(h, dict) and (h.get('bought') or 0) >= 2 and not h.get('sold'):
+            continue                                    # the 볼락 pattern: bought again and again, sold none
+        try:
+            top = _goods_max_cost(quote, sku, sell, cost)
+        except Exception:                               # an estimate that fails leaves the SKU out, never the answer
+            continue
+        if top is None or top <= 0:
+            continue
+        have = held.get(sku, 0) if type(held.get(sku, 0)) is int else 0
+        e = {'sku': sku, 'name': str(cat.get('name') or '')[:30], 'list_price': cat.get('list_price'),
+             'paid_24h': n.get(sku, 0), 'shops_24h': len(shops.get(sku, ())), 'median_sell': int(sell),
+             'median_cost': int(round(cost)), 'est_max_cost': top, 'held': have, 'qty': 0 if have > 0 else 1}
+        if asked.get(sku):
+            e['asked'] = len(asked[sku])
+        if top < cost:
+            e['over_cost'] = True                       # the market's median supply cost is over the estimate
+        out.append(e)
+    out.sort(key=lambda e: bool(e.get('over_cost')))   # stable: likely to pass buy_food_lot first, then by asks / sales
+    return out[:GOODS_LISTED]
+
+
 def held_first(e):
     """The ask's first option is held (the rule of the rank and the cuts before check-0610 7-1): a later held option
     marked held changes the mark only, never where the ask goes or whether it is kept; nor does a hold marked only
@@ -1063,6 +1176,25 @@ def run(args, kit):
                       'cover': cover(n), 'qty': max(0, min(4, cover(n) - held.get(k, 0))), **({'asked': True} if k in in_asked else {})}
                      for k, n in mine.items() if n > 0 and k in names),
                     key=lambda x: (-x['qty'], -x['sold_24h']))[:REFILL_MAX]
+    goods_part = {'goods_pick': None}
+    try:
+        sold_d, pc_d = margin_data()
+        gp = []
+        if isinstance(sold_d, dict) and sold_d.get('sales'):
+            gs = {x.get('sku'): x for x in cat if isinstance(x, dict) and x.get('kind') == 'goods'} if isinstance(cat, list) else {}
+            lazy = _Lazy(pc_quote)
+            gp = goods_picks(sold_d, pc_d, lazy, gs, held, read_lost(), _clock(), hist)
+            if not gp and lazy.err is not None:
+                raise lazy.err
+        goods_part['goods_pick'] = next((x for x in gp if x['qty'] > 0), None)
+        if any(x['held'] > 0 for x in gp):
+            goods_part['goods_held'] = [x['sku'] for x in gp if x['held'] > 0]
+        if gp:
+            goods_part['goods_pick_is'] = GOODS_PICK_IS
+        else:                                           # nothing to say: no room taken from the asks (fit)
+            goods_part = {}
+    except Exception as e:                              # advice only: a bad file or price_ceiling shows no pick
+        goods_part = {'goods_pick': None, 'goods_error': type(e).__name__ + ': ' + str(e)[:120]}
     res = fit({'balance': inv.get('balance'), 'restock': inv.get('restock'), 'surge_skus': sorted(surge),
             'inventory_ok': isinstance(inv.get('units'), list),
             'note': ('customer_asked_out_of_stock: 최근 %dh 손님이 찾았는데 재고 0이었던 식품. 공급 창이 열리면 항목마다 '
@@ -1075,6 +1207,7 @@ def run(args, kit):
                      'refill: 그 밖의 품목은 qty(다음 %d시간 판매 cover − held, sold_24h로 직접 빼지 않음)만큼만 다시 채우고, qty 0이면 그 품목은 이번 창에 건너뛰고 가진 것을 먼저 판다(asked: true는 손님 항목으로 산 수를 qty에서 뺀다). '
                      'candidates는 카탈로그일 뿐 매입 근거가 아니다(우리 판매·손님 문의가 없는 품목은 1개만 시험). '
                      '한 창 3품목·품목당 4개는 최대치이지 채울 목표가 아니다: 근거 있는 품목이 없으면 그 창은 건너뛴다.') % (LOOKBACK_H, COVER_H),
+            **goods_part,
             'customer_asked_out_of_stock': asked,
             'refill': refill, 'margin_picks_by': MARGIN_HINT,
             'candidates': out[:80], 'food_skus': n_food})
