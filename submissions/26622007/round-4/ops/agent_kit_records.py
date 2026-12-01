@@ -1360,7 +1360,7 @@ def install(ak, logs, checkout=False):
                 note = wait_note(getattr(par, 'events', None), time.time(), getattr(ak, 'A2A_WAIT', 80))
                 if note:
                     messages[-1] = dict(messages[-1], content=messages[-1]['content'] + note)
-                    write('missed-messages.jsonl', {'kind': 'wait_note', 'note': note[:160]})
+                    write('wait-notes.jsonl', {'kind': 'wait_note', 'note': note[:160]})   # own file: missed-messages counts stay
         except Exception:
             pass
         try:
