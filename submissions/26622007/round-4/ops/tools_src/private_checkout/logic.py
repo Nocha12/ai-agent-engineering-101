@@ -62,8 +62,10 @@ LOG = 'logs/checkouts.jsonl'
 # names since it: either one -> no new checkout (payment_pending); not readable -> none either
 # (payment_check_unavailable). Neither, and the last one still has RESEND_SPAN of its hold, the same unit and terms:
 # that same checkout again (reused), never a second one the customer could also pay.
-PAY_SCAN_MAX = 1500          # blocks (about one a second) read back from the head
-PAY_SCAN_BUDGET = 20         # s for the whole chain read
+PAY_SCAN_MAX = 600           # blocks (about one a second) read back from the head
+PAY_SCAN_BUDGET = 15         # s for the whole chain read (live 12/1: 60 s back 2.0 s, 300 s 5.9 s, 600 s 13 s)
+PAY_SCAN_WINDOW = 420        # s: the chain is read back this far at most (a payment comes seconds after its market
+                             # order and an order lives 600 s: older ones are the open-order check's)
 RESEND_SPAN = HOLD - 60      # s: an earlier checkout handed back again only with a minute of its hold left
 PAY_TEXT = ('이 문의에 앞서 낸 결제서({order})로 {what}. 새 결제서를 내지 않습니다. 손님께 결제를 확인하고 있다고 답하고, '
             '이미 보낸 결제가 체인에 있으면 다시 결제하지 마시라고 안내합니다')
@@ -577,7 +579,7 @@ def payment_pending(kit, args, rows, prior, now):
                 'error': PAY_TEXT.format(order=o, what='낸 결제가 이미 체인에 들어왔습니다')}
     buyer = args.get('buyer')
     try:
-        paid = chain_paid(kit, args, digests, t0)
+        paid = chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW))
         opened = _open_orders(market_tail(kit, args, t0, now), buyer, t0, now) \
             if isinstance(buyer, str) and buyer else []
     except Exception:

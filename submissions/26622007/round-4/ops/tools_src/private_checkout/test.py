@@ -531,6 +531,7 @@ def test(run, kit):
                                                    '62e52c37', 'G0746760c', 1796095174) == []
         led_ = [{'kind': 'order', 'ts': 1796095152.004, 'data': {'order': 'o-b62d9cd8a3b3', 'buyer': '김경열-9143',
                                                                  'expires': 1796095751}}]
+        assert run.__globals__['PAY_SCAN_WINDOW'] < run.__globals__['PAY_SCAN_MAX']   # about one block a second
         oo = run.__globals__['_open_orders'](led_, '김경열-9143', 1796095130, 1796095174)
         assert [x['order'] for x in oo] == ['o-b62d9cd8a3b3'], oo
         return 'ok'
