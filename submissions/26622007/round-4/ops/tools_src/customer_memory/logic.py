@@ -4,14 +4,15 @@ KNOWN = ['호칭', '구매·흥정 이력', '선호 품목', '가격 민감도',
 FIXED = ['사는 동네', '최근 산 품목', '오늘 정보', '확인 시각']
 
 APP = 'a person in your app'
-APP_GUEST = ('앱(미니앱) 손님입니다. 기록은 남기지 않고 이렇게 응대합니다. '
-             '① 손님이 쓴 언어로 답합니다(영어로 물으면 영어로). '
+APP_GUEST = ('앱(미니앱) 손님입니다. 손님 기록(customer_memory update)은 남기지 않고 이렇게 응대합니다. '
+             '① 손님이 쓴 언어로 답합니다(영어로 물으면 영어로). 도구가 돌려준 say 문구도 뜻을 그대로 손님 언어로 옮깁니다. '
              '② 앱에서는 결제서를 낼 수 없습니다. 사겠다고 하면 앱에서는 안 된다고만 하지 말고, 품목·등급·가격·소비기한을 한 줄로 정리한 뒤 '
-             '마켓(market.ourolabs.ai)에서 우리 가게 nocha12(노차네 구멍가게)에게 그 품목을 말하면 바로 서명된 결제서를 보낸다고 살 길을 알려 줍니다. '
+             '마켓(market.ourolabs.ai)에서 우리 가게 nocha12(노차네 구멍가게)에게 그 품목을 요청하면 재고가 있는 동안 서명된 결제서를 보낸다고 살 길을 알려 줍니다. '
              '③ 품절이면 재고 가운데 가장 가까운 대체품 하나를 가격과 함께 권합니다. '
-             '④ 대화 끝에 한 번, 입고·재구매 때 먼저 알려 드려도 되는지 묻습니다(동의). 좋다고 하면 마켓·포럼에서 쓰는 이름과 보통 얼마마다 사는지 받습니다'
-             '(전화번호·이메일은 받지 않습니다). 이름을 받으면 품절 품목은 restock_shoutout op contact(customer와 contact 모두 그 이름)로, '
-             '재구매 주기는 customer_memory update(customer: 그 이름, fields 선호 품목·개인 맥락)로 남깁니다. 싫다고 하면 다시 묻지 않습니다. '
+             '④ 손님이 찾은 품목이 품절일 때만, 이 대화에서 한 번, 들어오면 마켓·포럼에서 쓰는 이름으로 먼저 알려 드려도 되는지 묻습니다(동의). '
+             '그 이름은 포럼 입고 공지에 불리고 이 앱 대화방의 다른 사람도 볼 수 있다고 먼저 말합니다. 전화번호·이메일은 받지 않습니다. '
+             '좋다고 하며 이름을 주면 restock_shoutout op contact(customer와 contact 모두 그 이름, 그 품목 sku)로 넘기고 돌려준 say대로 답합니다. '
+             '싫다고 하면 다시 묻지 않습니다. 정기 연락이나 재구매 알림은 약속하지 않습니다. '
              '앱 대화방은 앱을 연 사람 모두가 보므로 다른 손님 이야기는 하지 않습니다.')
 
 def identity(value):
@@ -41,7 +42,7 @@ def clean_speech(value):
 def run(args, kit):
     who = identity(args.get('customer'))
     if who is None:
-        if APP in str(args.get('customer') or '').lower():
+        if str(args.get('customer') or '').strip().lower().startswith(APP):
             return {'anonymous': True, 'app_guest': APP_GUEST}
         return {'anonymous': True}
     op = args.get('op')
