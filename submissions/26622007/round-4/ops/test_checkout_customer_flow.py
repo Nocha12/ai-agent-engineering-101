@@ -150,6 +150,9 @@ def complete(self, messages, max_tokens=4000, timeout=180):
         else:
             step = ('sleep', {'seconds': 30})
         return json.dumps({'thought': step[0], 'action': step[0], 'args': step[1]})
+    elif '품절시험' in text:                                 # 12/02 (4): looks the asked item up, none left, no checkout
+        plan = [('check_item_inventory', {'sku': 'G9'}),
+                ('reply', {'to': mid, 'text': '찾으시는 강아지 간식은 지금 없어요.', 'state': 'input_required'})]
     elif '결제서' in text:
         unit = (re.findall(r'u-[0-9a-f]{12}', text) or ['u-c654df1133b3'])[0]
         plan = [('private_checkout', {'op': 'create', 'unit': unit, 'reply_to': mid}),
@@ -175,6 +178,8 @@ class Tools(ak.Toolbox):
         return '\n'.join('- ' + n for n in self.tools)
 
     def run(self, name, mode, args=None, d=None):
+        if name == 'check_item_inventory' and (args or {}).get('sku') == 'G9':   # 12/02 (4): none left
+            return {'ok': True, 'result': {'ok': True, 'sku': 'G9', 'count': 0, 'items': []}}
         if name == 'check_item_inventory':
             return {'ok': True, 'result': {'ok': True, 'units': 1, 'skus': [{'sku': 'G1', 'name': '배추김치2kg', 'count': 1,
                                                                              'grades': {'B': {'n': 1, 'floor': 8000, 'price': 8534}}}]}}
@@ -234,6 +239,14 @@ def run(coro):
 
 
 class CustomerFlow(unittest.TestCase):
+    def setUp(self):                                        # 12/02: a checkout reply then a reply asks the survey once a
+        self.tearDown()                                     # day; each test starts without an earlier test's ask
+
+    def tearDown(self):
+        p = ROOT / 'logs' / 'survey.jsonl'
+        if p.exists():
+            p.unlink()
+
     def client(self):
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=APP), base_url='http://shop.test')
 
@@ -523,6 +536,46 @@ class CustomerFlow(unittest.TestCase):
             for f in (pend, log):
                 if f.exists():
                     f.unlink()
+
+    def test_survey_right_after_a_checkout_reply_and_at_a_sold_out_end(self):   # 12/02 owner 1202 (1), (4)
+        import survey_trigger as st
+        log = ROOT / 'logs' / 'survey.jsonl'
+
+        def rows():
+            return [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+        async def first():
+            async with self.client() as c:
+                cu = Customer(c)
+                co = await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
+                nxt = await cu.talk('nocha12', '고마워요, 잠깐 생각해 볼게요')
+                more = await cu.talk('nocha12', '하나만 더 물어볼게요')
+                return co, nxt, more
+
+        async def soldout():
+            async with self.client() as c:
+                return await Customer(c).talk('nocha12', '강아지 간식 품절시험 있어요?', new_conversation=True)
+        try:
+            if log.exists():
+                log.unlink()
+            co, nxt, more = run(first())
+            self.assertNotIn(st.SURVEY_Q, co['agent_says'])                 # never with the checkout
+            self.assertTrue(co.get('data') and any('checkout_jwt' in x for x in co['data']))
+            self.assertTrue(nxt['agent_says'].rstrip().endswith(st.SURVEY_Q), nxt['agent_says'])
+            self.assertEqual(1, nxt['agent_says'].count(st.SURVEY_Q))
+            self.assertNotIn(st.SURVEY_Q, more['agent_says'])               # once
+            self.assertEqual([(r['status'], r['path'], r['channel']) for r in rows()],
+                             [('asked', 'after_checkout', 'next_reply')])
+            so = run(soldout())
+            self.assertNotIn(st.SURVEY_Q, so['agent_says'])                 # the same customer, the same day
+            log.unlink()
+            so = run(soldout())
+            self.assertTrue(so['agent_says'].rstrip().endswith(st.SURVEY_Q), so['agent_says'])
+            self.assertEqual([(r['status'], r['path'], r['sku'], r['kind']) for r in rows()],
+                             [('asked', 'sold_out', 'G9', '안 산')])
+        finally:
+            if log.exists():
+                log.unlink()
 
     def test_plain_reply_has_no_hint(self):
         async def go():
