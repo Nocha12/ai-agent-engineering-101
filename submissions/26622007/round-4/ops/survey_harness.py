@@ -81,7 +81,11 @@ def report(rs, now):
     silent = [r for r in rs if r.get('status') == '무응답']
     use = [r for r in ans if useful(r)]
     good, bad = {k: [] for k in TOPICS}, {k: [] for k in TOPICS}
+    unsplit = []
     for r in ans:
+        if r.get('channel') == 'a2a' and not r.get('good') and not r.get('bad'):
+            unsplit.append(r)                       # an A2A reply as it came: not split into good / bad (review M2)
+            continue
         for k in topics(r.get('good') or ''):
             good[k].append(r)
         for k in topics(r.get('bad') or (r.get('answer') if not r.get('good') else '') or ''):
@@ -91,7 +95,8 @@ def report(rs, now):
     L = [f'# 앙케이트 메타 하네스 {day} ({time.strftime("%H:%M", time.localtime(now))})', '',
          f'- 물음 {len(asks)} · 답 {len(ans)} · 무응답 {len(silent)} · 응답률 {len(ans) / len(asks):.0%}' if asks else '- 물음 0',
          f'- 쓸모 있는 답 {len(use)}/{len(ans)}' + (f' ({len(use) / len(ans):.0%})' if ans else ''),
-         '- 손님 종류별 물음/답: ' + ', '.join(f'{k} {a}/{b}' for k, (a, b) in by_kind.items()), '',
+         '- 손님 종류별 물음/답: ' + ', '.join(f'{k} {a}/{b}' for k, (a, b) in by_kind.items()),
+         f'- 좋은/아쉬운 점으로 나뉘지 않은 A2A 답 {len(unsplit)}건(주제 표에서 뺌, 원문은 logs/survey.jsonl)', '',
          '| 주제 | 좋은 점 | 아쉬운 점 |', '|---|---|---|']
     L += [f'| {k} | {len(good[k])} | {len(bad[k])} |' for k in TOPICS]
     cands = sorted((k for k in TOPICS if bad[k]), key=lambda k: (-len(bad[k]), k))[:3]

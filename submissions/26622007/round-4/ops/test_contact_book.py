@@ -70,6 +70,10 @@ class Plan(unittest.TestCase):
                                       past={'박진호-0753'}), [])
         st = {'sent': {'박진호-0753|x|repurchase': {'ts': T0 - 60}}}
         self.assertEqual(cb.push_plan(cards, {'customers': {}}, st, T0, None, survey=[], lost=lost, past=set()), [])
+        # review I2: a stop answered over A2A is never asked again
+        stop = [{'ts': T0 - 30 * 86400, 'status': 'opt_out', 'customer': '박진호-0753', 'channel': 'a2a'}]
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=stop, lost=lost,
+                                      past={'박진호-0753'}), [])
         # the same lost order is asked about once
         once = [{'ts': T0 - 2 * 86400, 'status': 'asked', 'customer': '박진호-0753', 'kind': '안 산', 'lost_order': 'o-9'}]
         lost2 = [dict(lost[0], ts=T0 - 60)]
@@ -177,6 +181,7 @@ class Book(unittest.TestCase):
         sv = [json.loads(l) for l in (self.d / 'logs' / 'survey.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertEqual([(r['status'], r['kind'], r['channel']) for r in sv], [('asked', '지난', 'a2a'), ('answered', '지난', 'a2a')])
         self.assertEqual(sv[1]['answer'], '네 좋아요')
+        self.assertFalse(any(r['status'] == 'opt_out' for r in sv))          # '네 좋아요' is not a stop
         clock[0] = T0 + cb.CARD_EVERY + 1
         bk.once()
         self.assertEqual(len(seen), 1)                                     # once a day

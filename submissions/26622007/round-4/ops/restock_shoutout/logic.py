@@ -1167,8 +1167,9 @@ def _survey_log(kit, row):
     try:
         with open(path, 'a', encoding='utf-8') as f:
             f.write(json.dumps(row, ensure_ascii=False) + '\n')
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _survey_asked_recently(kit, key, conv, now):
@@ -1183,12 +1184,14 @@ def _survey_asked_recently(kit, key, conv, now):
     except OSError:
         return False
     for line in tail:
-        if '"asked"' not in line:
+        if '"asked"' not in line and '"opt_out"' not in line:
             continue
         try:
             r = json.loads(line)
         except ValueError:
             continue
+        if key and r.get('status') == 'opt_out' and r.get('customer') == key:
+            return True                                 # said stop over A2A: never asked again
         if r.get('status') != 'asked' or now - _num(r.get('ts')) >= SURVEY_GAP:
             continue
         if (key and r.get('customer') == key) or (not key and conv and r.get('conversation') == conv):
@@ -1207,17 +1210,20 @@ def survey_line(kit, s, key, kind, sku, name, now, conv=None):
             return None
         if _survey_asked_recently(kit, key, None, now):
             return None
-        c['survey_asked'] = now
     else:
         anon = s.get('anon_survey') if isinstance(s.get('anon_survey'), dict) else {}
         s['anon_survey'] = {k: v for k, v in anon.items() if now - _num(v) < SURVEY_GAP}
         if not conv or conv in s['anon_survey'] or _survey_asked_recently(kit, None, conv, now):
             return None
-        s['anon_survey'][conv] = now
     item = _short(name) if name and not SKU_ID.fullmatch(str(name)) else None
-    _survey_log(kit, {'ts': int(now), 'status': 'asked', 'customer': key or '(익명)', 'conversation': conv if not key else None,
-                      'kind': kind, 'sku': sku, 'item': item, 'channel': 'reply',
-                      **({'lost_deal': 'last_refusal'} if kind == '안 산' else {})})
+    if not _survey_log(kit, {'ts': int(now), 'status': 'asked', 'customer': key or '(익명)',
+                             'conversation': conv if not key else None, 'kind': kind, 'sku': sku, 'item': item,
+                             'channel': 'reply', **({'lost_deal': 'last_refusal'} if kind == '안 산' else {})}):
+        return None                                     # not counted anywhere: not asked (review M4)
+    if key:
+        c['survey_asked'] = now
+    else:
+        s['anon_survey'][conv] = now
     return SURVEY_Q
 
 

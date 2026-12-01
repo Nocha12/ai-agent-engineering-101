@@ -52,6 +52,7 @@ SURVEY_PAST_GAP = 7 * 86400      # a past customer ('지난') at most once a wee
 SURVEY_LOST_WINDOW = 6 * 3600    # an unpaid checkout ('안 산') is asked about within this long of its lost-deal row
 PHONE = re.compile(r'(?<!\d)(?:0\d{1,2}[- .]?\d{3,4}[- .]?\d{4})(?!\d)')
 EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
+STOP = re.compile(r'그만|보내지\s*마|보내지\s*말|원치\s*않|받지\s*않|싫어|싫습|사양|거절|필요\s*없|stop|unsubscribe', re.I)
 _SAYS = re.compile(r'"from": "an agent that says it is \'([^\'"]{1,60})\'')
 _TASK = re.compile(r'"task": "([0-9A-Za-z][0-9A-Za-z_.:-]{0,79})"')
 
@@ -165,6 +166,8 @@ def survey_plan(name, c, survey, lost, past, now):
     survey: rows of logs/survey.jsonl, lost: rows of logs/lost_deals.jsonl, past: names that bought from us."""
     if c.get('opt_out'):
         return None
+    if any(isinstance(r, dict) and r.get('status') == 'opt_out' and r.get('customer') == name for r in survey or []):
+        return None                                     # said stop to an A2A survey: never again
     asks = [r for r in survey or [] if isinstance(r, dict) and r.get('status') == 'asked' and r.get('customer') == name]
     if any(now - _num(r.get('ts')) < SURVEY_GAP for r in asks):
         return None                                     # asked today, by any path
@@ -370,6 +373,8 @@ class Book:
                 self._survey_write({'ts': int(now), 'status': 'answered', 'customer': name, 'kind': sv[1], 'sku': None,
                                     'item': None, 'good': None, 'bad': None, 'answer': ans, 'channel': 'a2a',
                                     **({'lost_order': sv[2]} if len(sv) > 2 else {})})
+                if STOP.search(said):                                  # review I2: a no is kept, never asked again
+                    self._survey_write({'ts': int(now), 'status': 'opt_out', 'customer': name, 'channel': 'a2a'})
             self._write({'ts': now, 'sent': kind, 'to': name, 'status': code,
                          'answer': '' if sv else (said or '')[:300]})
 

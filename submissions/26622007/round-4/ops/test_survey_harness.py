@@ -47,6 +47,14 @@ class T(unittest.TestCase):
         self.assertIn('2. **재고**', text)
         self.assertIsNone(h.run(self.d, T0 + 200)['report'])                     # same day, < 10 new answers
 
+    def test_a2a_answers_not_counted_as_complaints(self):          # review M2
+        self.put({'ts': T0, 'status': 'asked', 'customer': 'p', 'kind': '지난', 'channel': 'a2a'},
+                 {'ts': T0 + 5, 'status': 'answered', 'customer': 'p', 'kind': '지난', 'channel': 'a2a',
+                  'good': None, 'bad': None, 'answer': '가격이 싸서 좋아요'})
+        text = open(h.run(self.d, T0 + 100)['report'], encoding='utf-8').read()
+        self.assertIn('| 가격 | 0 | 0 |', text)
+        self.assertIn('나뉘지 않은 A2A 답 1건', text)
+
     def test_empty_log_writes_nothing(self):
         self.assertIsNone(h.run(self.d, T0)['report'])
 

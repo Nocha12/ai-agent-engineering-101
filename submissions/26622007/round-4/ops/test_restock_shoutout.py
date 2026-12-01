@@ -245,6 +245,24 @@ class Live(unittest.TestCase):
         self.assertIsNone(self.call(op='bought', customer='최씨', sku='MILK', order='o4')['survey_ask'])   # opt_out: no survey
         self.assertEqual(len(self.shout()['customers']['김씨']['buys']['MILK']['ts']), 3)
 
+    def test_survey_stop_over_a2a_and_unwritable_log(self):
+        # review I2: a '그만' answered over A2A (contact_book writes status opt_out) stops the reply path too
+        with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': T0 - 9 * 86400, 'status': 'opt_out', 'customer': '한씨', 'channel': 'a2a'},
+                               ensure_ascii=False) + '\n')
+        self.sale('o1')
+        self.assertIsNone(self.call(op='bought', customer='한씨', sku='MILK', order='o1')['survey_ask'])
+        # review M4: when the ask cannot be logged it is not asked (and not marked)
+        self.sale('o2')
+        logp = Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl')
+        logp.unlink()
+        logp.mkdir()                                         # a directory: the append fails
+        try:
+            self.assertIsNone(self.call(op='bought', customer='오씨', sku='MILK', order='o2')['survey_ask'])
+            self.assertNotIn('survey_asked', self.shout()['customers']['오씨'])
+        finally:
+            logp.rmdir()
+
     def test_survey_one_a_day_across_paths_and_after_the_checkout(self):
         # an ask over A2A (ops/contact_book.py) today blocks the ask after a sale; the anonymous get one per conversation
         with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:
@@ -266,7 +284,12 @@ class Live(unittest.TestCase):
         self.assertIn('결제서·정산 안내 뒤', b['note'])
         import re as _re
         goal = json.loads((Path(__file__).resolve().parent.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
-        self.assertIn('결제서를 낸 답에는 설문·연락 동의를 붙이지 않는다', goal)
+        self.assertIn('정산 없이 결제서만 내는 답에는 설문·연락 동의를 붙이지 않는다', goal)
+        self.assertIn('survey_ask는 그 결제서 안내보다 뒤, 답의 맨 끝에만 둔다', goal)
+        # review I1: the exact args the goal gives carry the conversation's task (anonymous once a conversation)
+        self.assertIn('op bought(customer, task(이 대화의 task 그대로), sku, name, order)', goal)
+        self.assertIn('op declined {customer(from 그대로), task(이 대화의 task 그대로)', goal)
+        self.assertIn('op survey {customer, task, kind', goal)
         self.assertIn('결제서 발급이 먼저', goal)
         self.assertIsNone(_re.search(r'알려 드려도 될까요|연락 동의 한 줄', goal))
 
