@@ -52,12 +52,10 @@ FEE_UNIT = 205 + 210                 # gas + market fee per unit, as the sale fl
 GOODS_PAID_24H = 3                   # market paid sales of the goods SKU in 24 h ...
 GOODS_SHOPS = 2                      # ... by this many shops (a one-shop SKU is that shop's own customer)
 GOODS_HOLD = 12                      # = buy_food_lot GOODS_HOLD: storage 0.5%/h over 12 h in the estimate
-GOODS_GRADE = 'A'                    # a supplied goods unit is A (buy_food_lot reads the quote's grade)
+GOODS_GRADES = ('A', 'B')            # buy_food_lot uses the worst grade on the quote; live quotes carry B and C too (review I2)
 PROFIT_MIN, PROFIT_RATE = 300, 0.10  # = buy_food_lot: cost + max(300, 10%) under the break-even
 GOODS_LISTED = 3                     # goods rows looked at (the first not held is the pick)
-GOODS_PICK_IS = ('비식품 1순위(시장 24h 여러 가게·여러 건 정산, 또는 손님이 SKU로 찾은 비식품). 식품 1품목을 처리한 직후 같은 창에서 '
-                 'buy_food_lot {sku, qty: 1}로 산다(한 창 3품목에 든다). est_max_cost는 추정(A등급, 12h 보관료·환불, 이익 포함)이고 '
-                 '실제 상한은 buy_food_lot이 견적으로 확인한다. goods_held: 이미 가진 비식품(먼저 판다)')
+GOODS_NAME = 18                      # characters of the name in the answer: it competes with the asks for fit() (review I1)
 MARGIN_HINT = '{margin: true}'       # how to ask for margin_picks (a separate small answer, review r1 I1)
 PICKS_IS = ('시장 24h 실거래 중앙값·실제 매입 원가로 건당 이익(net) 큰 식품(ours_24h: 우리 24h 판매, 정보). 손님 항목·refill 다음 '
             'qty만큼 산다(1개 시험 대신. qty 0: 보유분 먼저 팔기, budget: 잔액 15% 예산 소진). 첫 제시 median_24h, 하한 floor')
@@ -928,15 +926,30 @@ def pc_quote():
     return run_path('ops/price_ceiling.py')['quote']
 
 
-def _goods_max_cost(quote, sku, sell, cost):
+def _goods_max_cost(quote, sku, sell, cost, grade):
     """buy_food_lot goods_break_even for 1 unit with no storage / forum dues yet (the real quote adds them): price_ceiling
-    goods math at the market median sale, hold GOODS_HOLD, grade GOODS_GRADE, then cost + max(300, 10%) under it."""
+    goods math at the market median sale, hold GOODS_HOLD, the grade given, then cost + max(300, 10%) under it."""
     r = quote(dict(sku=sku, action='buy', cost=cost, qty=1, batch_size=1, lot_dues=0, unsold=0, sell=int(sell),
-                   hold_hours=GOODS_HOLD, grade=GOODS_GRADE))
+                   hold_hours=GOODS_HOLD, grade=grade))
     even = r.get('max_buy_cost') if isinstance(r, dict) else None
     if type(even) not in (int, float) or not math.isfinite(even):
         return None
     return int(min(even - PROFIT_MIN, even / (1 + PROFIT_RATE)))
+
+
+def _short_pick(e):
+    """The pick as the answer shows it (~110 characters, review I1): sku, name, qty 1, est_max {A, B} (estimated most
+    cost by the quote's grade), asked (customers), over_cost (the market median supply cost is over the A estimate:
+    the quote may be refused; one quote is still asked, buy_food_lot decides)."""
+    if not e:
+        return None
+    out = {'sku': e['sku'], 'name': e['name'][:GOODS_NAME], 'qty': e['qty'],
+           'est_max': {'A': e['est_max_cost'], 'B': e.get('est_max_b')}}
+    if e.get('asked'):
+        out['asked'] = e['asked']
+    if e.get('over_cost'):
+        out['over_cost'] = True
+    return out
 
 
 class _Lazy:
@@ -945,6 +958,8 @@ class _Lazy:
         self.load, self.fn, self.err = load, None, None
 
     def __call__(self, a):
+        if self.err is not None:
+            raise self.err
         if self.fn is None:
             try:
                 self.fn = self.load()
@@ -1005,22 +1020,24 @@ def goods_picks(sold, pc, quote, goods, held, lost, now, hist=None):
         if isinstance(h, dict) and (h.get('bought') or 0) >= 2 and not h.get('sold'):
             continue                                    # the 볼락 pattern: bought again and again, sold none
         try:
-            top = _goods_max_cost(quote, sku, sell, cost)
+            tops = {gr: _goods_max_cost(quote, sku, sell, cost, gr) for gr in GOODS_GRADES}
         except Exception:                               # an estimate that fails leaves the SKU out, never the answer
             continue
+        top = tops['A']
         if top is None or top <= 0:
             continue
         have = held.get(sku, 0) if type(held.get(sku, 0)) is int else 0
         e = {'sku': sku, 'name': str(cat.get('name') or '')[:30], 'list_price': cat.get('list_price'),
              'paid_24h': n.get(sku, 0), 'shops_24h': len(shops.get(sku, ())), 'median_sell': int(sell),
-             'median_cost': int(round(cost)), 'est_max_cost': top, 'held': have, 'qty': 0 if have > 0 else 1}
+             'median_cost': int(round(cost)), 'est_max_cost': top, 'est_max_b': tops['B'], 'held': have,
+             'qty': 0 if have > 0 else 1}
         if asked.get(sku):
             e['asked'] = len(asked[sku])
         if top < cost:
             e['over_cost'] = True                       # the market's median supply cost is over the estimate
         out.append(e)
     out.sort(key=lambda e: bool(e.get('over_cost')))   # stable: likely to pass buy_food_lot first, then by asks / sales
-    return out[:GOODS_LISTED]
+    return [e for e in out if e['held']] + [e for e in out if not e['held']][:GOODS_LISTED]   # held ones take no place (review M1)
 
 
 def held_first(e):
@@ -1186,12 +1203,10 @@ def run(args, kit):
             gp = goods_picks(sold_d, pc_d, lazy, gs, held, read_lost(), _clock(), hist)
             if not gp and lazy.err is not None:
                 raise lazy.err
-        goods_part['goods_pick'] = next((x for x in gp if x['qty'] > 0), None)
+        goods_part['goods_pick'] = _short_pick(next((x for x in gp if x['qty'] > 0), None))
         if any(x['held'] > 0 for x in gp):
             goods_part['goods_held'] = [x['sku'] for x in gp if x['held'] > 0]
-        if gp:
-            goods_part['goods_pick_is'] = GOODS_PICK_IS
-        else:                                           # nothing to say: no room taken from the asks (fit)
+        if not gp:                                      # nothing to say: no room taken from the asks (fit)
             goods_part = {}
     except Exception as e:                              # advice only: a bad file or price_ceiling shows no pick
         goods_part = {'goods_pick': None, 'goods_error': type(e).__name__ + ': ' + str(e)[:120]}

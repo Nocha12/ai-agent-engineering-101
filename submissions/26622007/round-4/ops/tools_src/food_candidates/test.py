@@ -1234,27 +1234,33 @@ def _test_goods_pick(g, K, now):
                      + sales('G-cup', 1, 6000, 1) + sales('G-mop', 6, 7000, 3) + sales('G-nopc', 9, 15000, 4)
                      + sales('G-rice', 40, 13200, 6)                                      # food: margin_picks' part
                      + [[now - 30 * H, 'G-cup', 6000, 1, 1, 1] for _ in range(5)] + ['bad', [now, 3]]}
-    PC = {'items': {'G-tissue': ['크리넥스', 'goods', 26500, None, False, 18765, 15817.0, 240, 363],
+    PC = {'items': {'G-tissue': ['크리넥스', 'goods', 26500, None, False, 18765, 14000.0, 240, 363],   # live 15817 is over A: see the over_cost case
                     'G-fridge': ['냉장고', 'goods', 649000, None, False, 558140, 395000.0, 12, 12],
                     'G-cup': ['칫솔꽂이', 'goods', 7900, None, False, 6000, 4000.0, 1, 1],
                     'G-mop': ['청소포', 'goods', 9900, None, False, 7000, 9000.0, 6, 6],          # cost over the ceiling
                     'G-rice': ['새청무', 'food', 20900, 720, True, 16730, 10717, 1, 1]}}
     calls = []
-    def quote(a):                       # stands for price_ceiling.quote: break-even of selling at `sell`, A refund 3%
+    REF = {'A': 0.03, 'B': 0.12, 'C': 0.35}
+    def quote(a):                       # stands for price_ceiling.quote: sale - fees, the grade's refund, storage over the hold
         calls.append(a)
-        even = (a['sell'] * 0.99 - 210 - 206 - a['lot_dues']) * (1 + 0 * a['hold_hours'])
+        even = (a['sell'] * 0.99 - 210) * (1 - REF[a['grade']]) / (1 + 0.005 * a['hold_hours']) - 206 - a['lot_dues']
         return {'max_buy_cost': int(even) if even > 0 else None}
+    def est(sell, gr):
+        even = int((sell * 0.99 - 210) * (1 - REF[gr]) / 1.06 - 206)
+        return int(min(even - 300, even / 1.1))
     gp = g['goods_picks']
     picks = gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {}, [], now)
     by = {x['sku']: x for x in picks}
     # fridge 1 shop, cup 1 sale, nopc no price_ceiling row, rice is food; mop's median cost is over its estimate: last
     assert [(x['sku'], x.get('over_cost')) for x in picks] == [('G-tissue', None), ('G-mop', True)], picks
     t = by['G-tissue']
-    assert t['paid_24h'] == 12 and t['shops_24h'] == 5 and t['median_sell'] == 18765 and t['median_cost'] == 15817, t
-    even = 18765 * 0.99 - 416
-    assert t['est_max_cost'] == int(min(even - 300, even / 1.1)) and t['qty'] == 1 and t['held'] == 0, t
+    assert t['paid_24h'] == 12 and t['shops_24h'] == 5 and t['median_sell'] == 18765 and t['median_cost'] == 14000, t
+    assert t['est_max_cost'] == est(18765, 'A') and t['est_max_b'] == est(18765, 'B') and t['qty'] == 1 and t['held'] == 0, t
+    assert t['est_max_cost'] >= t['median_cost'] and 'over_cost' not in t, t
     a = calls[0]
     assert a['sku'] == 'G-tissue' and a['action'] == 'buy' and a['qty'] == 1 and a['hold_hours'] == 12 and a['grade'] == 'A', a
+    assert calls[1]['grade'] == 'B' and calls[1]['sku'] == 'G-tissue', calls[1]
+    # the same figure buy_food_lot's goods break-even gives for an A quote of 1 with no dues (review M3)
     assert a['sell'] == 18765 and a['lot_dues'] == 0 and a['unsold'] == 0 and a['batch_size'] == 1, a
     # a customer asked for a goods SKU (restock_shoutout want / log_lost_deal sku): listed first even with 1 market sale
     lost = [{'ts': now - 600, 'customer': 'a', 'item': '칫솔꽂이', 'sku': 'G-cup', 'reason': '재고없음'},
@@ -1266,6 +1272,8 @@ def _test_goods_pick(g, K, now):
     # we hold one: held, qty 0 (one at a time; sell it before the next), the next SKU is the pick
     picks = gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {'G-tissue': 1}, [], now)
     assert picks[0]['sku'] == 'G-tissue' and picks[0]['held'] == 1 and picks[0]['qty'] == 0, picks
+    picks = gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {'G-tissue': 1, 'G-cup': 1, 'G-fridge': 1}, lost, now)
+    assert [x['sku'] for x in picks if x['qty']] == ['G-mop'], picks                # review M1
     # bought 2+ in 7 days and sold none (the 볼락 pattern): not offered again
     assert [x['sku'] for x in gp(SOLD, PC, quote, {x['sku']: x for x in GCAT}, {}, [], now, {'G-tissue': {'bought': 2, 'sold': 0}})] == ['G-mop']
     # a quote that fails or finds no profitable price leaves that SKU out, never the answer
@@ -1285,9 +1293,11 @@ def _test_goods_pick(g, K, now):
         g['own_sold'] = lambda path=None, now=None, **k: {}
         res = g['run']({}, K())
         p = res['goods_pick']
-        assert p['sku'] == 'G-tissue' and p['qty'] == 1 and p['est_max_cost'] == t['est_max_cost'], res.get('goods_pick')
+        assert p == {'sku': 'G-tissue', 'name': '크리넥스 3겹 데코&소프트 와이드', 'qty': 1,
+                     'est_max': {'A': t['est_max_cost'], 'B': t['est_max_b']}}, p
+        assert len(g['json'].dumps(p, ensure_ascii=False)) <= 130, p          # review I1: little room taken from the asks
         assert list(res).index('goods_pick') < list(res).index('customer_asked_out_of_stock'), list(res)
-        assert 'buy_food_lot' in res['goods_pick_is'] and 'qty: 1' in res['goods_pick_is'] and len(res['note']) <= 900, res
+        assert 'goods_pick_is' not in res and len(res['note']) <= 900, res
         g['fetch'] = lambda base, tk: (GCAT, {'surge': []}, {'balance': 4000000, 'units': [{'unit': 'u', 'sku': 'G-tissue'}]})
         res = g['run']({}, K())
         assert res['goods_pick']['sku'] == 'G-mop' and res['goods_held'] == ['G-tissue'], res.get('goods_pick')
@@ -1300,8 +1310,10 @@ def _test_goods_pick(g, K, now):
         res = g['run']({}, K())
         assert res['goods_pick'] is None and 'goods_error' in res and 'candidates' in res, res.keys()
         g['margin_data'] = lambda: (SOLD, PC)
-        g['pc_quote'] = lambda: (_ for _ in ()).throw(OSError('no price_ceiling'))
+        loads = []
+        g['pc_quote'] = lambda: (loads.append(1), (_ for _ in ()).throw(OSError('no price_ceiling')))[1]
         res = g['run']({}, K())
+        assert len(loads) == 1, loads                                          # review M2
         assert res['goods_pick'] is None and 'goods_error' in res, res.keys()
         # the margin answer has no goods part
         g['pc_quote'] = lambda: quote
