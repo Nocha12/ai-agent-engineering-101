@@ -1,0 +1,206 @@
+"""Tests for ops/survey_trigger.py (12/01 #14815 follow-up: '산' at the payment, '안 산' at an expired checkout or a
+first no and gone, one a day across paths, narrow stop words), offline. Also runs under /usr/bin/python3 (3.9).
+Run: python3 -I ops/test_survey_trigger.py"""
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import survey_trigger as st  # noqa: E402
+import survey_harness as sh  # noqa: E402
+
+T0 = 1_800_000_000
+FROM = "an agent that says it is '%s' (unverified: anyone can claim a name), over A2A"
+ANON = 'an agent that did not say who it is, over A2A'
+
+
+def sale(order, co, ts=T0, sku='G1'):
+    return {'ts': ts, 'order': order, 'checkout_order': co, 'sku': sku, 'tx_hash': '0x' + order, 'sealed': True}
+
+
+def msg(task, who, ts=T0 - 300, text='두부 있어요?'):
+    return {'dir': 'in', 'kind': 'a2a', 'from': FROM % who if who else ANON, 'text': text, 'task': task, 'ts': ts}
+
+
+class Stop(unittest.TestCase):
+    def test_narrow_stop_words(self):                                          # review N1
+        for t in ('그만큼 싸서 좋아요', '가격 그만하면 괜찮아요', '상품 사양 설명이 자세해서 좋아요',
+                  '아쉬운 건 기다리는 게 싫어요', '포장이 필요 없이 과해요', 'one-stop 쇼핑', '아쉬운 점은 없어요',
+                  '네 좋아요', '답을 받지 않아서 아쉬웠어요', '좋은 점은 빨라요, 아쉬운 건 사양 정보가 적어요'):
+            self.assertFalse(st.is_stop(t), t)
+        for t in ('그만', '그만요', '이제 그만 보내세요', '그만 좀 하세요', '보내지 마세요', '원치 않아요', '수신 거부',
+                  'STOP', 'stop.', '싫어요', '필요 없어요', '사양할게요', '알림 받지 않겠습니다', '연락하지 마세요'):
+            self.assertTrue(st.is_stop(t), t)
+
+    def test_same_pattern_in_the_forged_tool(self):
+        src = (HERE / 'restock_shoutout' / 'logic.py').read_text(encoding='utf-8')
+        ns = {}
+        start = src.index('SURVEY_STOP = re.compile(')
+        end = src.index('def survey_stop(text):')
+        exec('import re\n' + src[start:end], ns)
+        self.assertEqual(ns['SURVEY_STOP'].pattern, st.STOP.pattern)
+        self.assertEqual(ns['SURVEY_SHORT_NO'].pattern, st.SHORT_NO.pattern)
+
+    def test_one_question_no_consent(self):
+        self.assertEqual(st.SURVEY_Q, '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?')
+        src = (HERE / 'survey_trigger.py').read_text(encoding='utf-8')
+        self.assertNotIn('알려 드려도 될까요', src)
+        self.assertNotIn('연락처를', src)
+
+
+class Pending(unittest.TestCase):
+    def test_sale_is_owed_a_bought_survey_named_or_by_conversation(self):
+        issued = [{'event': 'issued', 'order': 't-kim', 'buyer': '김씨-0001'}]
+        msgs = [msg('t-kim', '김씨-0001'), msg('t-anon', None), {'dir': 'in', 'kind': 'app', 'from': 'a person in your app',
+                                                                  'task': 't-app', 'ts': T0 - 100}]
+        sales = [sale('o1', 't-kim'), sale('o2', 't-kim-2', T0 + 5), sale('o3', 't-anon'), sale('o4', 't-app'),
+                 dict(sale('o5', 't-x'), tx_hash=None)]
+        p = st.build_pending(sales, issued, msgs, [], [], [], T0 + 60)
+        self.assertEqual([(x['kind'], x['customer'], x['conversation'], x['ref']) for x in p],
+                         [('산', '김씨-0001', 't-kim', 'sale:o1'), ('산', None, 't-anon', 'sale:o3'),
+                          ('산', '김씨-0001', 't-kim', 'sale:o2')])  # by time; the app guest and an unsettled row: none
+        # an ask at or after the sale (any path, op bought included) covers every sale of that customer
+        asked = [{'ts': T0 + 30, 'status': 'asked', 'customer': '김씨-0001', 'kind': '산', 'channel': 'reply'}]
+        p = st.build_pending(sales, issued, msgs, [], [], asked, T0 + 60)
+        self.assertEqual([x['ref'] for x in p], ['sale:o3'])
+        # an ask the day before does not; older than a day: dropped
+        old = [dict(asked[0], ts=T0 - 86000)]
+        self.assertEqual(len(st.build_pending(sales, issued, msgs, [], [], old, T0 + 60)), 3)
+        self.assertEqual(st.build_pending(sales, issued, msgs, [], [], [], T0 + st.PENDING_TTL + 10), [])
+
+    def test_expired_checkout_and_first_no_then_gone_are_owed_a_not_bought_survey(self):
+        lost = [{'ts': T0, 'customer': '최씨-0002', 'by': 'lost_deal_auto', 'order': 't-choi', 'sku': 'G2'},
+                {'ts': T0, 'customer': '(익명)', 'by': 'lost_deal_auto', 'order': 't-a2-3', 'sku': 'G2'},
+                {'ts': T0, 'customer': '박씨', 'by': 'restock_shoutout', 'order': None, 'sku': 'G2'}]
+        p = st.build_pending([], [], [], lost, [], [], T0 + 60)
+        self.assertEqual([(x['kind'], x['customer'], x['conversation'], x.get('lost_order')) for x in p],
+                         [('안 산', '최씨-0002', 't-choi', 't-choi'), ('안 산', None, 't-a2', 't-a2-3')])
+        per = [{'ts': T0, 'customer': '한씨-0003', 'sku': 'G3', 'step': 'reoffer'},
+               {'ts': T0, 'customer': None, 'sku': 'G3', 'step': 'reoffer', 'conversation': 't-anon'},
+               {'ts': T0, 'customer': None, 'sku': 'G3', 'step': 'reoffer'},                 # old row: no conversation
+               {'ts': T0, 'customer': '장씨-0004', 'sku': 'G4', 'step': 'reoffer'},
+               {'ts': T0 + 60, 'customer': '장씨-0004', 'sku': 'G4', 'step': 'close'},         # its second no: asked there
+               {'ts': T0, 'customer': '오씨-0005', 'sku': 'G5', 'step': 'reoffer'}]
+        sales = [sale('o9', 't-oh', T0 + 120)]
+        issued = [{'event': 'issued', 'order': 't-oh', 'buyer': '오씨-0005'}]
+        self.assertEqual([x for x in st.build_pending([], [], [], [], per, [], T0 + 600) if x['ref'].startswith('left:')], [])
+        p = st.build_pending(sales, issued, [], [], per, [], T0 + st.LEFT_AFTER + 1)
+        self.assertEqual(sorted((x['kind'], x['customer'] or x['conversation']) for x in p),
+                         [('산', '오씨-0005'), ('안 산', 't-anon'), ('안 산', '한씨-0003')])   # 오씨 bought after: '산' only
+        # still talking (a message after the re-offer, within LEFT_AFTER): not yet
+        msgs = [msg('t-han', '한씨-0003', T0 + st.LEFT_AFTER - 10)]
+        p = st.build_pending([], [], msgs, [], per[:1], [], T0 + st.LEFT_AFTER + 1)
+        self.assertEqual(p, [])
+        p = st.build_pending([], [], msgs, [], per[:1], [], T0 + 2 * st.LEFT_AFTER)
+        self.assertEqual([x['customer'] for x in p], ['한씨-0003'])
+
+    def test_scan_writes_the_file_and_one_trace_line_per_new_ref(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, 'logs'))
+            with open(os.path.join(d, 'logs', 'sales.jsonl'), 'w', encoding='utf-8') as f:
+                f.write(json.dumps(sale('o1', 't-kim')) + '\n')
+            with open(os.path.join(d, 'logs', 'checkouts.jsonl'), 'w', encoding='utf-8') as f:
+                f.write(json.dumps({'event': 'issued', 'order': 't-kim', 'buyer': '김씨-0001'}) + '\n')
+            self.assertEqual(st.scan(d, T0 + 60), 1)
+            self.assertEqual(st.scan(d, T0 + 180), 1)
+            self.assertEqual([p['ref'] for p in st.read_pending(d)], ['sale:o1'])
+            trace = Path(d, 'logs', 'survey-trigger.jsonl').read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(trace), 1)
+            self.assertNotIn('김씨', trace[0])                                       # no name in the trace
+
+
+class Reply(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.d, 'logs'))
+
+    def pend(self, *rows):
+        with open(os.path.join(self.d, st.PENDING), 'w', encoding='utf-8') as f:
+            json.dump({'ts': T0, 'pending': list(rows)}, f, ensure_ascii=False)
+
+    def log(self):
+        p = os.path.join(self.d, st.LOG)
+        return [json.loads(x) for x in open(p, encoding='utf-8')] if os.path.exists(p) else []
+
+    def add_log(self, row):
+        with open(os.path.join(self.d, st.LOG), 'a', encoding='utf-8') as f:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+
+    def test_next_reply_of_a_named_customer_gets_one_line_once_a_day(self):
+        self.pend({'ref': 'left:김씨-0001:G2:1', 'kind': '안 산', 'customer': '김씨-0001', 'conversation': 't-old',
+                   'sku': 'G2', 'ts': T0 - 7200},
+                  {'ref': 'sale:o1', 'kind': '산', 'customer': '김씨-0001', 'conversation': 't-old', 'sku': 'G1', 'ts': T0 - 600})
+        got = st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '두부 B등급 3,200크레딧 있어요.', '두부 있어요?', T0)
+        self.assertEqual(got[0], '\n\n' + st.SURVEY_Q)
+        self.assertEqual((got[1]['kind'], got[1]['ref'], got[1]['channel']), ('산', 'sale:o1', 'next_reply'))  # '산' first
+        self.assertEqual(self.log()[-1]['status'], 'asked')
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '네', '', T0 + 60))   # once a day
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '네', '', T0 + 86400 + 1))   # '산' asked, '안 산' covered too
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '이씨-0002', 't-new', '네', '', T0))         # someone else: nothing
+
+    def test_limits_shared_with_the_other_paths_and_stops(self):
+        self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김씨-0001', 'conversation': 't1', 'ts': T0 - 600},
+                  {'ref': 'sale:o2', 'kind': '산', 'customer': '최씨-0002', 'conversation': 't2', 'ts': T0 - 600},
+                  {'ref': 'sale:o3', 'kind': '산', 'customer': '한씨-0003', 'conversation': 't3', 'ts': T0 - 600},
+                  {'ref': 'sale:o4', 'kind': '산', 'customer': '오씨-0004', 'conversation': 't4', 'ts': T0 - 600})
+        self.add_log({'ts': T0 - 3000, 'status': 'asked', 'customer': '김씨-0001', 'kind': '지난', 'channel': 'a2a'})
+        self.add_log({'ts': T0 - 9 * 86400, 'status': 'opt_out', 'customer': '최씨-0002', 'channel': 'a2a'})
+        with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
+            json.dump({'customers': {'한씨-0003': {'opt_out': T0 - 10}}}, f, ensure_ascii=False)
+        for who in ('김씨-0001', '최씨-0002', '한씨-0003'):
+            self.assertIsNone(st.take_for_reply(self.d, FROM % who, 't9', '네', '', T0), who)
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '이제 그만 보내세요', T0))   # its own stop
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네 ' + st.SURVEY_Q, '', T0))    # already there
+        self.assertTrue(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '고마워요', T0))
+        with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
+            f.write('{broken')
+        self.pend({'ref': 'sale:o5', 'kind': '산', 'customer': '정씨-0005', 'conversation': 't5', 'ts': T0 - 600})
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '정씨-0005', 't5', '네', '', T0))   # opt_out unreadable: nothing
+
+    def test_anonymous_only_in_its_own_conversation_app_guest_never(self):
+        self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': None, 'conversation': 't-anon', 'ts': T0 - 600})
+        self.assertIsNone(st.take_for_reply(self.d, ANON, 't-other', '네', '', T0))
+        self.assertIsNone(st.take_for_reply(self.d, 'a person in your app', 't-anon', '네', '', T0))
+        got = st.take_for_reply(self.d, ANON, 't-anon-2', '네', '', T0)            # a reissue of the same conversation
+        self.assertEqual((got[1]['customer'], got[1]['conversation']), ('(익명)', 't-anon'))
+        self.assertIsNone(st.take_for_reply(self.d, ANON, 't-anon', '네', '', T0 + 10))
+
+    def test_unwritable_log_asks_nothing_and_withdrawn_is_not_counted(self):
+        self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김씨-0001', 'conversation': 't1', 'ts': T0 - 600})
+        os.mkdir(os.path.join(self.d, st.LOG))
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0))
+        os.rmdir(os.path.join(self.d, st.LOG))
+        got = st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0)
+        st.withdraw(self.d, got[1])
+        rs = sh.without_withdrawn(sh.rows(self.d))
+        self.assertEqual([r['status'] for r in rs], [])
+        self.assertEqual(sh.no_answers(rs, T0 + 3 * 3600), [])
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't1', '네', '', T0 + 60))   # still the day's one
+
+
+class Wiring(unittest.TestCase):
+    def test_checkout_watch_and_the_kit_call_it_without_a_checkout_reply(self):
+        cw = (HERE / 'checkout_watch.py').read_text(encoding='utf-8')
+        self.assertLess(cw.index('lost_deal_auto import record'), cw.index('survey_trigger import scan'))
+        self.assertLess(cw.index('survey_trigger import scan'), cw.index('survey_harness import run'))
+        kit = (HERE / 'agent_kit_records.py').read_text(encoding='utf-8')
+        i = kit.index('survey_trigger.take_for_reply(')
+        self.assertIn('and not issued', kit[i - 400:i])                              # never in a checkout reply
+        self.assertLess(i, kit.index('out = reply(self, effective)'))
+        goal = json.loads((HERE.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
+        self.assertIn('결제서가 나가는 답에는 붙지 않는다', goal)
+        self.assertIsNone(re.search(r'알려 드려도 될까요|연락 동의 한 줄', goal))
+
+    def test_py39_syntax(self):
+        import ast
+        for f in ('survey_trigger.py', 'checkout_watch.py', 'survey_harness.py', 'contact_book.py'):
+            ast.parse((HERE / f).read_text(encoding='utf-8'), f, feature_version=(3, 9))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -111,9 +111,16 @@ def report(rs, now):
     return day, '\n'.join(L), len(ans)
 
 
+def without_withdrawn(rs):
+    """An ask whose reply never went (ops/survey_trigger.py withdraw) is neither an ask nor a 무응답."""
+    gone = {(r.get('ref'), r.get('asked_ts')) for r in rs if r.get('status') == 'withdrawn'}
+    return [r for r in rs if r.get('status') != 'withdrawn'
+            and not (r.get('status') == 'asked' and (r.get('ref'), r.get('ts')) in gone)]
+
+
 def run(root='.', now=None):
     now = time.time() if now is None else now
-    rs = rows(root)
+    rs = without_withdrawn(rows(root))
     add = no_answers(rs, now)
     if add:
         with open(os.path.join(root, LOG), 'a', encoding='utf-8') as f:

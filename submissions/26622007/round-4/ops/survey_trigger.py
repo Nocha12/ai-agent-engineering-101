@@ -1,0 +1,337 @@
+"""survey_trigger: when the survey question is due, decided outside the model's turn (대표님 12/01 #14815 follow-up).
+
+Why: 30 minutes after 1726538f, 0 asks. Buyers pay our sealed checkout straight to the market after our reply, so the
+shop gets no turn at the payment and `op bought` (the '산' ask) is almost never called (3 times ever, last 11-29). A
+customer who says no once gets one re-offer and usually leaves, so the second no (the '안 산' ask) never comes.
+
+1. scan(root) runs from checkout_watch (cron, every 2 min, under its lock; /usr/bin/python3 3.9) and rewrites
+   logs/survey-pending.json: the surveys owed now, each with a ref, from
+   - '산'    a settled sale of ours in logs/sales.jsonl (the payment confirmation),
+   - '안 산' an unpaid checkout that expired (lost_deal_auto row in logs/lost_deals.jsonl), or a first no with a
+             re-offer (logs/persuade.jsonl step reoffer) after which the customer said nothing for LEFT_AFTER and bought
+             nothing.
+   A pending survey is dropped once an ask for that customer (or anonymous conversation) is in logs/survey.jsonl at or
+   after its time, by any path, or after PENDING_TTL.
+2. Delivery, one sentence only (SURVEY_Q), no consent or contact question:
+   - a buyer with an A2A card: ops/contact_book.py sends it (its own one-a-day rules);
+   - anyone else: take_for_reply() is called by the kit (ops/agent_kit_records.py) right before a reply goes to that
+     customer (named: any conversation; anonymous: the same conversation) and puts the sentence at the very end.
+     Never in a reply that carries a checkout: the checkout always comes first, the survey in a later reply.
+3. Limits, all paths together: one ask a customer a day (an anonymous conversation once), never after a stop
+   (shoutout.json opt_out, or a survey.jsonl opt_out row), never in the same reply as the customer's own stop.
+
+Nothing here sells, pays or posts. Reads logs/, writes logs/survey-pending.json, logs/survey.jsonl (asked/withdrawn
+rows) and logs/survey-trigger.jsonl (one line per new pending ref)."""
+import json
+import os
+import re
+import threading
+import time
+
+SURVEY_Q = '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?'   # the same words everywhere
+SURVEY_GAP = 86400               # one ask a customer a day, every path together
+PENDING_TTL = 24 * 3600          # a survey owed is dropped after this long
+LEFT_AFTER = 20 * 60             # a first no, then nothing for this long: the customer left
+EARLY = 600                      # an ask up to this long before the event (op bought in the same turn) covers it
+SALES_TAIL = 4 << 20
+CHECKOUTS_TAIL = 8 << 20
+MSGS_TAIL = 8 << 20
+SURVEY_TAIL = 4 << 20
+PENDING = 'logs/survey-pending.json'
+LOG = 'logs/survey.jsonl'
+TRACE = 'logs/survey-trigger.jsonl'
+ANON = ('did not say who it is', 'a person in your app')
+NAME = re.compile(r'[가-힣]{2,6}-[0-9a-f]{4}')   # a village customer's name on a checkout (contact_book)
+APP = 'a person in your app'
+REISSUE = re.compile(r'-\d{1,2}$')       # a reissue in the same conversation is <task>-2 (lost_deal_auto)
+# review N1 (1726538f): only a stop, not '그만큼'·'사양 설명'·'기다리는 게 싫어요'. The bare refusals count only when they
+# are the whole reply.
+STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할게요|둘게요)'
+                  r'|(?:^|[\s,.!])그만(?:요|이요|해요|하세요|할게요)?[\s.!~]*$'
+                  r'|^\s*그만(?![큼하한두둔])'
+                  r'|보내지\s*(?:마|말)|원치\s*않|받지\s*않(?:을게|겠|고\s*싶)|수신\s*거부'
+                  r'|연락\s*(?:하지|주지)\s*(?:마|말)|(?<![\w-])stop(?![\w-])|unsubscribe', re.I)
+SHORT_NO = re.compile(r'^\s*(?:싫어요?|싫습니다|사양(?:할게요|합니다|하겠습니다)?|거절(?:할게요|합니다)?'
+                      r'|필요\s*없(?:어요|습니다|음)|됐어요|됐습니다)[\s.!~]*$')
+LOCK = threading.Lock()          # the kit's reply threads and contact_book's thread: check and append together
+
+
+def is_stop(text):
+    t = str(text or '').strip()
+    return bool(t) and bool(STOP.search(t) or SHORT_NO.match(t))
+
+
+def conversation(task):
+    return REISSUE.sub('', str(task or ''))[:80]
+
+
+def customer_key(frm):
+    """restock_shoutout's key: the quoted name, None for an anonymous customer or an app guest."""
+    t = str(frm or '')
+    if any(a in t for a in ANON):
+        return None
+    m = re.search(r"says it is '([^']+)'", t)
+    if m:
+        t = m.group(1)
+    t = t.strip().strip('"\'').strip('[]').strip()
+    return t[:40] or None
+
+
+def _num(v, default=0.0):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def _tail_rows(path, limit):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            text = f.read().decode('utf-8', 'replace')
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        if not line.startswith('{'):
+            continue
+        try:
+            r = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def _who_match(p, r):
+    """The ask row r is for the pending survey p's customer (or its anonymous conversation)."""
+    if p.get('customer'):
+        return r.get('customer') == p['customer']
+    return bool(p.get('conversation')) and r.get('conversation') == p['conversation']
+
+
+def consumed(p, survey):
+    for r in survey:
+        if r.get('status') != 'asked':
+            continue
+        if p.get('ref') and r.get('ref') == p['ref']:
+            return True
+        if _who_match(p, r) and _num(r.get('ts')) >= _num(p.get('ts')) - EARLY:
+            return True
+    return False
+
+
+def opted_out(name, survey, shout, conv=None):
+    if not name:                                        # an anonymous '그만' is kept for its conversation
+        return bool(conv) and any(r.get('status') == 'opt_out' and r.get('conversation') == conv for r in survey)
+    custs = (shout or {}).get('customers') if isinstance(shout, dict) else None
+    c = custs.get(name) if isinstance(custs, dict) and isinstance(custs.get(name), dict) else {}
+    if c.get('opt_out'):
+        return True
+    return any(r.get('status') == 'opt_out' and r.get('customer') == name for r in survey)
+
+
+def asked_today(name, conv, survey, shout, now):
+    """An ask within SURVEY_GAP for this customer (named) or this conversation (anonymous), by any path."""
+    custs = (shout or {}).get('customers') if isinstance(shout, dict) else None
+    if name:
+        c = custs.get(name) if isinstance(custs, dict) and isinstance(custs.get(name), dict) else {}
+        if now - _num(c.get('survey_asked')) < SURVEY_GAP:
+            return True
+    else:
+        anon = (shout or {}).get('anon_survey') if isinstance(shout, dict) else None
+        if conv and isinstance(anon, dict) and now - _num(anon.get(conv)) < SURVEY_GAP:
+            return True
+    for r in survey:
+        if r.get('status') != 'asked' or now - _num(r.get('ts')) >= SURVEY_GAP:
+            continue
+        if (name and r.get('customer') == name) or (not name and conv and r.get('conversation') == conv):
+            return True
+    return False
+
+
+def build_pending(sales, issued, msgs, lost, persuade, survey, now):
+    """[pending survey] owed now. Pure. sales/issued/msgs/lost/persuade/survey: rows of the logs of the same names
+    (issued: checkouts.jsonl rows with event issued; msgs: messages.jsonl rows)."""
+    buyer = {}
+    for r in issued:
+        if isinstance(r.get('order'), str) and isinstance(r.get('buyer'), str) and r['buyer']:
+            buyer[r['order']] = r['buyer']
+            buyer.setdefault(conversation(r['order']), r['buyer'])
+    said = {}                                           # conversation -> (customer key or None, app guest?)
+    last_in = {}                                        # customer key / conv:<task> -> last message time
+    for m in msgs:
+        if m.get('dir') != 'in' or not m.get('task'):
+            continue
+        conv, frm = conversation(m['task']), str(m.get('from') or '')
+        key = customer_key(frm)
+        said.setdefault(conv, (key, APP in frm or m.get('kind') == 'app'))
+        t = _num(m.get('ts'))
+        for k in ((key,) if key else ()) + ('conv:' + conv,):
+            last_in[k] = max(last_in.get(k, 0.0), t)
+    out = []
+
+    def add(p):
+        if now - _num(p['ts']) >= PENDING_TTL or now < _num(p['ts']):
+            return
+        if p['customer'] is None and not p['conversation']:
+            return
+        if not consumed(p, survey):
+            out.append(p)
+
+    sold = []                                           # (ts, customer, conversation) of each sale
+    for r in sales:
+        co, ts = r.get('checkout_order'), r.get('ts')
+        if not isinstance(co, str) or type(ts) not in (int, float) or not r.get('tx_hash'):
+            continue
+        conv = conversation(co)
+        key, app = said.get(conv, (None, False))
+        b = buyer.get(co) or buyer.get(conv)
+        name = key or (b if b and NAME.fullmatch(b) else None)   # the name the kit sees in the from line first
+        sold.append((float(ts), name, conv))
+        if app and not name:
+            continue                                    # an app guest is not recorded
+        add({'ref': 'sale:' + str(r.get('order') or co), 'kind': '산', 'customer': name or None,
+             'conversation': conv, 'sku': r.get('sku'), 'item': None, 'ts': int(ts), 'order': r.get('order')})
+    for r in lost:
+        if r.get('by') != 'lost_deal_auto' or not r.get('order'):
+            continue
+        name = r.get('customer') if r.get('customer') not in (None, '', '(익명)') else None
+        conv = conversation(r['order'])
+        if not name and said.get(conv, (None, False))[1]:
+            continue
+        add({'ref': 'lost:' + str(r['order']), 'kind': '안 산', 'customer': name, 'conversation': conv,
+             'sku': r.get('sku'), 'item': None, 'ts': int(_num(r.get('ts'))), 'lost_order': r['order']})
+    for i, r in enumerate(persuade):
+        if r.get('step') != 'reoffer':
+            continue
+        ts, sku = _num(r.get('ts')), r.get('sku')
+        name = r.get('customer') if isinstance(r.get('customer'), str) and r.get('customer') else None
+        conv = conversation(r.get('conversation')) if r.get('conversation') else ''
+        if not name and not conv:
+            continue                                    # an old anonymous row: no way to reach them
+        if now - ts < LEFT_AFTER:
+            continue
+        later = persuade[i + 1:]
+        if any(x.get('sku') == sku and x.get('step') in ('close', 'sold', 'nothing')
+               and ((name and x.get('customer') == name) or (not name and conv and conversation(x.get('conversation')) == conv))
+               for x in later):
+            continue                                    # the second no came (its own ask) or they bought
+        if any(t >= ts and ((name and n == name) or (conv and c == conv)) for t, n, c in sold):
+            continue                                    # bought something after the re-offer: '산' instead
+        k = name or ('conv:' + conv)
+        if last_in.get(k, 0.0) > ts + 5 and now - last_in.get(k, 0.0) < LEFT_AFTER:
+            continue                                    # still talking
+        add({'ref': 'left:%s:%s:%d' % (name or conv, sku, int(ts)), 'kind': '안 산', 'customer': name,
+             'conversation': conv, 'sku': sku, 'item': None, 'ts': int(ts), 'lost_deal': 'first_no_left'})
+    seen, uniq = set(), []
+    for p in sorted(out, key=lambda p: p['ts']):
+        if p['ref'] not in seen:
+            seen.add(p['ref'])
+            uniq.append(p)
+    return uniq
+
+
+def _write_json(path, obj):
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(',', ':'))
+    os.replace(tmp, path)
+
+
+def read_pending(root):
+    try:
+        with open(os.path.join(str(root), PENDING), encoding='utf-8') as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return []
+    rows = d.get('pending') if isinstance(d, dict) else None
+    return [p for p in rows or [] if isinstance(p, dict) and p.get('ref')]
+
+
+def scan(root, now=None):
+    """checkout_watch: rewrite logs/survey-pending.json. Returns how many are pending."""
+    now = time.time() if now is None else now
+    root = str(root)
+    j = lambda rel: os.path.join(root, rel)    # noqa: E731
+    issued = [r for r in _tail_rows(j('logs/checkouts.jsonl'), CHECKOUTS_TAIL) if r.get('event') == 'issued']
+    pend = build_pending(_tail_rows(j('logs/sales.jsonl'), SALES_TAIL), issued, _tail_rows(j('logs/messages.jsonl'), MSGS_TAIL),
+                         _tail_rows(j('logs/lost_deals.jsonl'), 2 << 20), _tail_rows(j('logs/persuade.jsonl'), 2 << 20),
+                         _tail_rows(j(LOG), SURVEY_TAIL), now)
+    old = {p['ref'] for p in read_pending(root)}
+    try:
+        with open(j(PENDING), encoding='utf-8') as f:
+            known = (json.load(f) or {}).get('known') or {}
+    except (OSError, ValueError, AttributeError):
+        known = {}
+    known = {k: v for k, v in known.items() if now - _num(v) < 2 * PENDING_TTL} if isinstance(known, dict) else {}
+    new = [p for p in pend if p['ref'] not in old and p['ref'] not in known]
+    for p in pend:
+        known.setdefault(p['ref'], int(now))
+    _write_json(j(PENDING), {'ts': int(now), 'pending': pend, 'known': known})
+    if new:
+        with open(j(TRACE), 'a', encoding='utf-8') as f:
+            for p in new:
+                f.write(json.dumps({'ts': int(now), 'event': 'pending', 'ref': p['ref'], 'kind': p['kind'],
+                                    'named': bool(p['customer'])}, ensure_ascii=False) + '\n')
+    return len(pend)
+
+
+def _shoutout(root):
+    try:
+        with open(os.path.join(str(root), 'shoutout.json'), encoding='utf-8') as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else None
+    except FileNotFoundError:
+        return {}                                       # no customers recorded yet: nobody opted out there
+    except (OSError, ValueError):
+        return None
+
+
+def take_for_reply(root, frm, task, text, said='', now=None):
+    """(line to add at the end of the reply, ask row) when a pending survey is owed to this customer and may be asked
+    now; else None. The ask row is written first (under LOCK): a reply that then fails is withdrawn()."""
+    now = time.time() if now is None else now
+    if SURVEY_Q in str(text or '') or APP in str(frm or '') or is_stop(said):
+        return None
+    name, conv = customer_key(frm), conversation(task)
+    if not name and not conv:
+        return None
+    pend = [p for p in read_pending(root) if now - _num(p.get('ts')) < PENDING_TTL
+            and ((name and p.get('customer') == name) or (not p.get('customer') and conv and p.get('conversation') == conv))]
+    if not pend:
+        return None
+    shout = _shoutout(root)
+    if shout is None:
+        return None                                     # opt_out unreadable: ask nothing
+    with LOCK:
+        survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
+        if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
+            return None
+        pend = [p for p in pend if not consumed(p, survey)]
+        if not pend:
+            return None
+        p = sorted(pend, key=lambda p: (p['kind'] != '산', -_num(p.get('ts'))))[0]
+        row = {'ts': int(now), 'status': 'asked', 'customer': name or '(익명)', 'conversation': None if name else conv,
+               'kind': p['kind'], 'sku': p.get('sku'), 'item': p.get('item'), 'channel': 'next_reply', 'ref': p['ref']}
+        for k in ('lost_order', 'lost_deal', 'order'):
+            if p.get(k):
+                row[k] = p[k]
+        try:
+            with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
+                f.write(json.dumps(row, ensure_ascii=False) + '\n')
+        except OSError:
+            return None                                 # not counted anywhere: not asked
+    return '\n\n' + SURVEY_Q, row
+
+
+def withdraw(root, row):
+    """The reply with the survey did not go: the ask is withdrawn (survey_harness counts it neither as an ask nor as
+    무응답). It still counts for the day's limit, on the safe side."""
+    try:
+        with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': int(time.time()), 'status': 'withdrawn', 'ref': row.get('ref'),
+                                'asked_ts': row.get('ts'), 'customer': row.get('customer'),
+                                'conversation': row.get('conversation')}, ensure_ascii=False) + '\n')
+    except OSError:
+        pass

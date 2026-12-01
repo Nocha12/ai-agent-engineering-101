@@ -79,6 +79,37 @@ class Plan(unittest.TestCase):
         lost2 = [dict(lost[0], ts=T0 - 60)]
         self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=once, lost=lost2, past=set()), [])
 
+    def test_pending_bought_or_not_bought_survey_for_a_card_holder(self):    # 12/01 survey trigger
+        card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/.well-known/agent-card.json'}
+        cards = cb.card_buyers(agents(card))
+        pend = [{'ref': 'left:박진호-0753:G3:1', 'kind': '안 산', 'customer': '박진호-0753', 'ts': T0 - 3000},
+                {'ref': 'sale:o-1', 'kind': '산', 'customer': '박진호-0753', 'ts': T0 - 600},
+                {'ref': 'sale:o-2', 'kind': '산', 'customer': '김정현-0338', 'ts': T0 - 600}]
+        p = cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=[], past={'박진호-0753'},
+                         pending=pend)
+        self.assertEqual([(n, k, t) for n, _, k, t, _ in p], [('박진호-0753', 'survey:산::sale:o-1', cb.SURVEY_Q)])
+        asked = [{'ts': T0 - 60, 'status': 'asked', 'customer': '박진호-0753', 'kind': '산', 'ref': 'sale:o-1'}]
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=asked, lost=[], past=set(),
+                                      pending=pend), [])                     # one a day
+        p = cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=[], past=set(), pending=pend[:1])
+        self.assertEqual([k for _, _, k, _, _ in p], ['survey:안 산::left:박진호-0753:G3:1'])
+        old = [dict(pend[1], ts=T0 - cb.SURVEY_PENDING_TTL - 1)]
+        self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=[], past=set(),
+                                      pending=old), [])
+
+    def test_survey_stop_also_stops_the_repurchase_offer(self):              # review N3
+        card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/.well-known/agent-card.json'}
+        cards = cb.card_buyers(agents(card))
+        ok = {'customers': {'박진호-0753': {'consent': {'ts': T0}, 'notices': [offer_notice()]}}}
+        self.assertEqual(len(cb.push_plan(cards, ok, {'sent': {}}, T0, U, survey=[])), 1)
+        stop = [{'ts': T0 - 60, 'status': 'opt_out', 'customer': '박진호-0753', 'channel': 'reply'}]
+        self.assertEqual(cb.push_plan(cards, ok, {'sent': {}}, T0, U, survey=stop), [])
+
+    def test_stop_words_are_narrow(self):                                     # review N1
+        for t in ('그만큼 싸서 좋아요', '상품 사양 설명이 자세해서 좋아요', '아쉬운 건 기다리는 게 싫어요', 'one-stop 쇼핑'):
+            self.assertFalse(cb._st.is_stop(t), t)
+        self.assertTrue(cb._st.is_stop('이제 그만 보내세요'))
+
     def test_opt_out_wins_even_for_the_ipad(self):
         shout = {'customers': {'아이패드 손님': {'opt_out': T0}}}
         self.assertEqual(cb.push_plan(cb.card_buyers(agents()), shout, {'sent': {}}, T0), [])
@@ -189,6 +220,18 @@ class Book(unittest.TestCase):
         self.assertTrue(any(r.get('sent') == 'survey:지난' and r.get('to') == '아이패드 손님' for r in log))
         self.assertEqual(sum(1 for r in log if 'cards' in r), 2)            # every card check is logged
         self.assertTrue((self.d / 'logs' / 'contact-book.json').exists())
+
+    def test_once_sends_the_pending_survey_with_its_ref_and_a_stop_answer_is_kept(self):
+        (self.d / 'logs' / 'survey-pending.json').write_text(json.dumps({'pending': [
+            {'ref': 'sale:o-1', 'kind': '산', 'customer': '아이패드 손님', 'ts': T0 - 600}]}, ensure_ascii=False), encoding='utf-8')
+        bk = cb.Book(self.d, market=None, clock=lambda: T0)
+        (self.d / 'shoutout.json').write_text('{"customers": {}}', encoding='utf-8')
+        bk.get_json = lambda url, auth=False, timeout=10: (200, agents()) if url.endswith('/api/agents') else (404, None)
+        bk.send = lambda card, text: (200, '그만 보내세요')
+        bk.once()
+        sv = [json.loads(l) for l in (self.d / 'logs' / 'survey.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([(r['status'], r.get('kind'), r.get('ref')) for r in sv],
+                         [('asked', '산', 'sale:o-1'), ('answered', '산', 'sale:o-1'), ('opt_out', None, None)])
 
     def test_unreadable_record_sends_nothing_and_is_kept(self):          # review r1 M1: fail closed
         (self.d / 'logs' / 'contact-push.json').write_text('{broken', encoding='utf-8')

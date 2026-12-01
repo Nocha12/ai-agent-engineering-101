@@ -75,6 +75,11 @@ def main(argv=None):
                 record(args.dir)
             except Exception as error:
                 print(f"[checkout warning] lost-deal record unavailable ({type(error).__name__})", file=sys.stderr)
+            try:                                    # 12/01 survey trigger: '산' at the payment, '안 산' at an expired
+                from survey_trigger import scan as survey_scan   # checkout or a first no and gone (logs/survey-pending.json)
+                survey_scan(str(args.dir))
+            except Exception as error:
+                print(f"[checkout warning] survey trigger unavailable ({type(error).__name__})", file=sys.stderr)
             try:                                    # 대표님 12/01 #14815: survey 무응답 rows + daily meta-harness report
                 from survey_harness import run as survey_run
                 survey_run(str(args.dir))

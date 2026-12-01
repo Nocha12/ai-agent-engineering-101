@@ -11,7 +11,8 @@ ops (args.op):
   notice    {customer}                              at the start of that customer's next conversation: one short line
   consent   {customer, answer: yes|no, sku?, name?}  the customer's answer to the consent line (no = opt_out)
   ask       {customer, sku?, name?}                 nothing any more (12/01 #14815): no line at a checkout
-  survey    {customer, kind: 산|안 산|지난, sku?, item?, good?, bad?, answer}  the customer's answer to the survey question
+  survey    {customer, task, kind?: 산|안 산|지난, sku?, item?, good?, bad?, answer}  the customer's answer to the survey
+                                                  question (kind: the last ask's when not given; a stop is an opt_out)
   due       {}                                      consented customers due to buy again within N h: what to buy
   stats     {}                                      predicted buys, how many of those customers bought, cost left
   declined  {customer, sku, unit?, price?, reason?, last_message}  the customer turned an item down: one re-offer, then a close
@@ -1230,6 +1231,44 @@ def survey_line(kit, s, key, kind, sku, name, now, conv=None):
     return SURVEY_Q
 
 
+# review N1 (1726538f): a stop, not '그만큼'·'사양 설명'·'기다리는 게 싫어요'. The same pattern as ops/survey_trigger.py
+# (a forged tool cannot import it; test_survey_trigger checks they are the same).
+SURVEY_STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할게요|둘게요)'
+                         r'|(?:^|[\s,.!])그만(?:요|이요|해요|하세요|할게요)?[\s.!~]*$'
+                         r'|^\s*그만(?![큼하한두둔])'
+                         r'|보내지\s*(?:마|말)|원치\s*않|받지\s*않(?:을게|겠|고\s*싶)|수신\s*거부'
+                         r'|연락\s*(?:하지|주지)\s*(?:마|말)|(?<![\w-])stop(?![\w-])|unsubscribe', re.I)
+SURVEY_SHORT_NO = re.compile(r'^\s*(?:싫어요?|싫습니다|사양(?:할게요|합니다|하겠습니다)?|거절(?:할게요|합니다)?'
+                             r'|필요\s*없(?:어요|습니다|음)|됐어요|됐습니다)[\s.!~]*$')
+
+
+def survey_stop(text):
+    t = str(text or '').strip()
+    return bool(t) and bool(SURVEY_STOP.search(t) or SURVEY_SHORT_NO.match(t))
+
+
+def _last_ask_kind(kit, key, conv):
+    """The kind of the last ask to this customer (or anonymous conversation) within 2 days, any path."""
+    path = 'logs/survey.test.jsonl' if kit.testing else 'logs/survey.jsonl'
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - (2 << 20)))
+            tail = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        if '"asked"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get('status') == 'asked' and ((key and r.get('customer') == key) or (not key and conv and r.get('conversation') == conv)):
+            return r.get('kind') if time.time() - _num(r.get('ts')) < 2 * 86400 or kit.testing else None
+    return None
+
+
 def survey_mask(text, handles=()):
     """The answer as kept: contact handles the customer gave, phone numbers and e-mails hidden."""
     t = _hide(str(text or '')[:500], [h for h in handles if h], '[연락처]')
@@ -1629,8 +1668,10 @@ def persuade_hint(plan):
     return ' '.join(says) or None
 
 
-def _persuade_log(kit, row):
+def _persuade_log(kit, row, conv=None):
     path = 'logs/persuade.test.jsonl' if kit.testing else 'logs/persuade.jsonl'
+    if conv:                                            # survey trigger: a first no and gone is asked in that conversation
+        row = dict(row, conversation=str(conv)[:80])
     try:
         with open(path, 'a', encoding='utf-8') as f:
             f.write(json.dumps(row, ensure_ascii=False) + '\n')
@@ -1680,7 +1721,8 @@ def _declined(args, kit, s, now, key, c):
         done['closed'] = now
         ask = survey_line(kit, s, key, '안 산', sku, done.get('name'), now,
                           conv=args.get('task') or args.get('conversation')) if first_close else None
-        _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'close', 'reasons': reasons})
+        _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'close', 'reasons': reasons},
+                      args.get('task') or args.get('conversation'))
         if first_close and not done.get('lost'):
             _lost_on_close(kit, key, sku, done.get('name'), done.get('offer') or said, reasons,
                            args.get('last_message'), now)
@@ -1697,13 +1739,19 @@ def _declined(args, kit, s, now, key, c):
                     'offer': (plan.get('offer') or {}).get('price')}
     _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'reoffer' if hint else 'nothing',
                         'reasons': reasons, 'said': said, 'offer': (plan.get('offer') or {}).get('price'),
-                        'alternatives': [a['sku'] for a in plan['alternatives']]})
+                        'alternatives': [a['sku'] for a in plan['alternatives']]},
+                 args.get('task') or args.get('conversation'))
     if not hint:                                        # nothing to offer again: this no is the last one
         _lost_on_close(kit, key, sku, (plan.get('item') or {}).get('name'), said, reasons,
                        args.get('last_message'), now)
         mem[sku]['lost'] = now                          # the next no closes without a second row
-        return {'ok': True, 'persuade': False, 'reasons': reasons, 'say': CLOSE_SAY,
-                'note': '다시 권할 실제 근거(재고·가격·대안)가 없다: 정중히 끝낸다'}
+        mem[sku]['closed'] = now                        # the last no: its survey is asked here, not again (12/01 trigger)
+        ask = survey_line(kit, s, key, '안 산', sku, (plan.get('item') or {}).get('name'), now,
+                          conv=args.get('task') or args.get('conversation'))
+        return {'ok': True, 'persuade': False, 'reasons': reasons, 'say': CLOSE_SAY + (' ' + ask if ask else ''),
+                **({'survey_ask': ask} if ask else {}),
+                'note': '다시 권할 실제 근거(재고·가격·대안)가 없다: 정중히 끝낸다' + (
+                    ". 손님이 앙케이트에 답하면 op survey {customer, task, answer, good, bad}" if ask else '')}
     return {'ok': True, 'persuade': True, 'reasons': reasons, 'say_hint': hint, **plan,
             'note': ('한 번만 다시 권한다: 취소·종료 대신 say_hint의 사실을 한두 문장으로 말한다. offer가 있으면 그 unit·price로 '
                      'private_checkout create 결제서를 바로 낸다(하한 이상, 도구가 다시 확인). alternatives·other는 하나만 이름·등급·기한·가격으로 '
@@ -1738,12 +1786,28 @@ def run(args, kit):
 def _survey(args, kit, s, now, w):
     """op survey {customer, kind (산|안 산|지난), sku?, item?, good?, bad?, answer (the customer's words)}."""
     key = customer_key(args.get('customer'))
+    conv = str(args.get('task') or args.get('conversation') or '')[:80]
     kind = str(args.get('kind') or '').strip()
+    if not kind:                                        # the kit added the question (survey trigger): its own ask says
+        kind = _last_ask_kind(kit, key, conv) or ''
     if kind not in SURVEY_KINDS:
         return {'ok': False, 'error': "kind must be '산', '안 산' or '지난'"}
     answer = str(args.get('answer') or '').strip()
     if not answer:
         return {'ok': False, 'error': 'answer (the customer\'s words) is required'}
+    if survey_stop(answer):                             # review N3: '그만' to the survey stops every notice and offer
+        if key:
+            c = _cust(s, key)
+            c['opt_out'] = now
+            c['notices'] = []
+            c.pop('consent', None)
+            if w is not None:
+                w['entries'] = [e for e in w['entries'] if e.get('customer') != key]
+        _survey_log(kit, {'ts': int(now), 'status': 'opt_out', 'customer': key or '(익명)', 'channel': 'reply',
+                          'conversation': None if key else conv or None})
+        return {'ok': True, 'recorded': True, 'opt_out': True,
+                'say': '알겠습니다. 앞으로 이런 질문이나 안내는 드리지 않을게요.',
+                'note': '그만이라고 했다: 다시 묻거나 권하지 않는다'}
     handles = [e.get('contact') for e in (w['entries'] if w is not None else []) if e.get('customer') == key] if key else []
     row = {'ts': int(now), 'status': 'answered', 'customer': key or '(익명)', 'kind': kind,
            'sku': str(args.get('sku') or '')[:40] or None, 'item': str(args.get('item') or '')[:60] or None,

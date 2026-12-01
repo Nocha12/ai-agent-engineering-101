@@ -36,6 +36,10 @@ try:                                            # owner 12/01 #14808: Jev tool r
     import tool_router
 except Exception:                               # missing or broken: no hint, the kit runs as before
     tool_router = None
+try:                                            # 12/01 survey trigger (ops/survey_trigger.py): the owed survey line
+    import survey_trigger
+except Exception:                               # missing or broken: no survey line, replies as before
+    survey_trigger = None
 
 DECISION_TOOLS = ('best_sellers', 'price_ceiling', 'buy_food_lot', 'food_candidates', 'stock_research')
 TEXT_MAX = 8000
@@ -1128,7 +1132,23 @@ def install(ak, logs, checkout=False):
             body = str(args.get('text') or '')
             effective = dict(args, text=clean_reply(body) if issued else without_checkout(body),
                              data=None if issued else model_data(args.get('data')))
+        asked = None
+        try:                                    # 12/01 survey trigger: never stops a reply; never in a checkout reply
+            if (survey_trigger is not None and ev is not None and getattr(ev, 'kind', None) == 'a2a'
+                    and not ev.done.is_set() and not issued and (args or {}).get('state') != 'failed'):
+                got = survey_trigger.take_for_reply(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
+                                                    str((effective or {}).get('text') or ''), getattr(ev, 'text', ''))
+                if got:
+                    effective = dict(effective, text=str(effective.get('text') or '').rstrip() + got[0])
+                    asked = got[1]
+        except Exception:
+            asked = None
         out = reply(self, effective)
+        if asked is not None and out != 'sent':
+            try:
+                survey_trigger.withdraw(logs.parent, asked)
+            except Exception:
+                pass
         if checkout and out != 'sent' and ev is not None:
             ev.checkout_plan = None
         try:

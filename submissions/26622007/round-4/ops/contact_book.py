@@ -50,9 +50,14 @@ SURVEY_Q = '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하�
 SURVEY_GAP = 86400               # one survey ask a customer a day, all paths together
 SURVEY_PAST_GAP = 7 * 86400      # a past customer ('지난') at most once a week
 SURVEY_LOST_WINDOW = 6 * 3600    # an unpaid checkout ('안 산') is asked about within this long of its lost-deal row
+SURVEY_PENDING_TTL = 24 * 3600   # a survey owed (logs/survey-pending.json) is sent within this long of its event
 PHONE = re.compile(r'(?<!\d)(?:0\d{1,2}[- .]?\d{3,4}[- .]?\d{4})(?!\d)')
 EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
-STOP = re.compile(r'그만|보내지\s*마|보내지\s*말|원치\s*않|받지\s*않|싫어|싫습|사양|거절|필요\s*없|stop|unsubscribe', re.I)
+try:                                                    # 12/01 survey trigger: pending surveys, the narrow stop (review N1)
+    import survey_trigger as _st
+except Exception:                                       # missing or broken: no pending surveys, the old stop words
+    _st = None
+STOP = _st.STOP if _st else re.compile(r'그만\s*(?:보내|하세요|해\s*주|받)|보내지\s*(?:마|말)|원치\s*않|수신\s*거부|unsubscribe', re.I)
 _SAYS = re.compile(r'"from": "an agent that says it is \'([^\'"]{1,60})\'')
 _TASK = re.compile(r'"task": "([0-9A-Za-z][0-9A-Za-z_.:-]{0,79})"')
 
@@ -161,28 +166,40 @@ def on_sale(inv, now):
             and (not _num(u.get('expires_at')) or _num(u.get('expires_at')) > now + 3600)}
 
 
-def survey_plan(name, c, survey, lost, past, now):
-    """('지난'|'안 산', lost order or None) when this card holder may get the survey question now, else None.
-    survey: rows of logs/survey.jsonl, lost: rows of logs/lost_deals.jsonl, past: names that bought from us."""
+def _said_stop(name, survey):
+    return any(isinstance(r, dict) and r.get('status') == 'opt_out' and r.get('customer') == name for r in survey or [])
+
+
+def survey_plan(name, c, survey, lost, past, now, pending=None):
+    """('산'|'안 산'|'지난', lost order or None, ref or None) when this card holder may get the survey question now,
+    else None. survey: rows of logs/survey.jsonl, lost: rows of logs/lost_deals.jsonl, past: names that bought from us,
+    pending: logs/survey-pending.json rows (ops/survey_trigger.py: a sale of ours, an expired checkout, a first no
+    and gone), the owed ones first."""
     if c.get('opt_out'):
         return None
-    if any(isinstance(r, dict) and r.get('status') == 'opt_out' and r.get('customer') == name for r in survey or []):
+    if _said_stop(name, survey):
         return None                                     # said stop to an A2A survey: never again
     asks = [r for r in survey or [] if isinstance(r, dict) and r.get('status') == 'asked' and r.get('customer') == name]
     if any(now - _num(r.get('ts')) < SURVEY_GAP for r in asks):
         return None                                     # asked today, by any path
+    owed = [p for p in pending or [] if isinstance(p, dict) and p.get('customer') == name and p.get('ref')
+            and now - _num(p.get('ts')) < SURVEY_PENDING_TTL
+            and not any(a.get('ref') == p['ref'] or _num(a.get('ts')) >= _num(p.get('ts')) - 600 for a in asks)]
+    if owed:
+        p = sorted(owed, key=lambda p: (p.get('kind') != '산', -_num(p.get('ts'))))[0]
+        return p.get('kind') or '산', p.get('lost_order'), p['ref']
     for r in reversed(lost or []):
         if (isinstance(r, dict) and r.get('by') == 'lost_deal_auto' and r.get('customer') == name
                 and now - _num(r.get('ts')) < SURVEY_LOST_WINDOW
                 and not any(a.get('lost_order') == r.get('order') for a in asks)):
-            return '안 산', r.get('order')
+            return '안 산', r.get('order'), None
     if (name in (past or ()) or (c.get('buys') or {})) and not any(
             a.get('kind') == '지난' and now - _num(a.get('ts')) < SURVEY_PAST_GAP for a in asks):
-        return '지난', None
+        return '지난', None, None
     return None
 
 
-def push_plan(cards, shout, state, now, units=None, survey=None, lost=None, past=None):
+def push_plan(cards, shout, state, now, units=None, survey=None, lost=None, past=None, pending=None):
     """[(name, card, kind, text, key)]: what may be sent now. Pure: the caller records each key before it sends.
     A repurchase offer goes once per notice event (review r1 I2), only while its unit is still on sale (units: on_sale()).
     The survey question is planned before the repurchase offer and takes the customer's one message of the day."""
@@ -192,14 +209,14 @@ def push_plan(cards, shout, state, now, units=None, survey=None, lost=None, past
     out = []
     for name, card in cards:
         c = custs.get(name) if isinstance(custs.get(name), dict) else {}
-        if c.get('opt_out'):
+        if c.get('opt_out') or _said_stop(name, survey):   # review N3: a stop to the survey stops the offers too
             continue
         if any(k.startswith(f'{name}|') and now - _num((v or {}).get('ts')) < PUSH_DAY_CAP for k, v in sent.items()):
             continue                                    # one message a customer per day
-        sv = survey_plan(name, c, survey, lost, past, now)
+        sv = survey_plan(name, c, survey, lost, past, now, pending)
         if sv:
-            out.append((name, card, 'survey:' + sv[0] + (':' + str(sv[1]) if sv[1] else ''), SURVEY_Q,
-                        f'{name}|{day(now)}|survey'))
+            kind = 'survey:' + sv[0] + (':' + str(sv[1] or '') if sv[1] or sv[2] else '') + (':' + sv[2] if sv[2] else '')
+            out.append((name, card, kind, SURVEY_Q, f'{name}|{day(now)}|survey'))
             continue
         if not c.get('consent'):                        # no consent: no offer
             continue
@@ -354,26 +371,40 @@ class Book:
             except (OSError, ValueError, AttributeError):
                 past = set()
             plan = push_plan(cards, self.shoutout(), state, now, units, survey=self._rows('logs/survey.jsonl'),
-                             lost=self._rows('logs/lost_deals.jsonl'), past=past)
+                             lost=self._rows('logs/lost_deals.jsonl'), past=past,
+                             pending=_st.read_pending(self.dir) if _st else None)
         write_json(str(self.state_path), state)
         self._write({'ts': now, 'cards': len(cards), 'card_names': state['cards'][:20], 'plan': len(plan)})
         for name, card, kind, text, key in plan:
             state['sent'][key] = {'ts': now, 'status': 'sending'}      # recorded before the send: never twice
             write_json(str(self.state_path), state)
-            sv = kind.split(':') if kind.startswith('survey:') else None
-            if sv:                                                     # the ask row first: counted even if the send dies
-                self._survey_write({'ts': int(now), 'status': 'asked', 'customer': name, 'conversation': None,
-                                    'kind': sv[1], 'sku': None, 'item': None, 'channel': 'a2a',
-                                    **({'lost_order': sv[2]} if len(sv) > 2 else {})})
+            sv = kind.split(':', 3) if kind.startswith('survey:') else None
+            extra = {}
+            if sv:
+                if len(sv) > 2 and sv[2]:
+                    extra['lost_order'] = sv[2]
+                if len(sv) > 3 and sv[3]:
+                    extra['ref'] = sv[3]
+                if _st:                                                # a reply path may have asked meanwhile (same process)
+                    with _st.LOCK:
+                        rows = self._rows('logs/survey.jsonl')
+                        if _st.asked_today(name, None, rows, self.shoutout(), now) or _st.opted_out(name, rows, self.shoutout()):
+                            state['sent'][key] = {'ts': now, 'status': 'skipped: asked today'}
+                            write_json(str(self.state_path), state)
+                            continue
+                        self._survey_write({'ts': int(now), 'status': 'asked', 'customer': name, 'conversation': None,
+                                            'kind': sv[1], 'sku': None, 'item': None, 'channel': 'a2a', **extra})
+                else:                                                  # the ask row first: counted even if the send dies
+                    self._survey_write({'ts': int(now), 'status': 'asked', 'customer': name, 'conversation': None,
+                                        'kind': sv[1], 'sku': None, 'item': None, 'channel': 'a2a', **extra})
             code, said = self.send(card, text)
             state['sent'][key] = {'ts': now, 'status': code, 'answered': bool(said)}
             write_json(str(self.state_path), state)
             if sv and said and code == 200:
                 ans = EMAIL.sub('[연락처]', PHONE.sub('[연락처]', said))[:500]
                 self._survey_write({'ts': int(now), 'status': 'answered', 'customer': name, 'kind': sv[1], 'sku': None,
-                                    'item': None, 'good': None, 'bad': None, 'answer': ans, 'channel': 'a2a',
-                                    **({'lost_order': sv[2]} if len(sv) > 2 else {})})
-                if STOP.search(said):                                  # review I2: a no is kept, never asked again
+                                    'item': None, 'good': None, 'bad': None, 'answer': ans, 'channel': 'a2a', **extra})
+                if (_st.is_stop(said) if _st else STOP.search(said)):                                  # review I2: a no is kept, never asked again
                     self._survey_write({'ts': int(now), 'status': 'opt_out', 'customer': name, 'channel': 'a2a'})
             self._write({'ts': now, 'sent': kind, 'to': name, 'status': code,
                          'answer': '' if sv else (said or '')[:300]})

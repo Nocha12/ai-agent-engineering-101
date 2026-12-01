@@ -1105,6 +1105,35 @@ class Live(unittest.TestCase):
         self.at(T0 + 4 * self.DAY)                                         # past PERSUADE_TTL: a new visit, a new once
         self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['persuade'])
 
+    def test_nothing_to_offer_again_is_the_last_no_and_asks_the_survey(self):   # 12/01 survey trigger
+        self.shop()
+        r = self.call(op='declined', customer='손님가-0002', task='t-gone', sku='GONE', last_message='안 살게요')
+        self.assertFalse(r['persuade'], r)
+        self.assertIn('좋은 점 하나랑 아쉬운 점', r['survey_ask'])             # the last no: asked with the close
+        self.assertTrue(r['say'].endswith(r['survey_ask']))
+        again = self.call(op='declined', customer='손님가-0002', task='t-gone', sku='GONE', last_message='안 사요')
+        self.assertNotIn('survey_ask', again)                               # once
+        rows = [json.loads(l) for l in Path('logs/persuade.test.jsonl' if self.kit.testing else 'logs/persuade.jsonl')
+                .read_text(encoding='utf-8').splitlines()]
+        self.assertEqual({x.get('conversation') for x in rows}, {'t-gone'})   # survey_trigger finds a first no and gone
+
+    def test_survey_answer_kind_from_the_ask_and_a_stop_is_an_opt_out(self):  # review N3
+        with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': T0 - 60, 'status': 'asked', 'customer': '윤씨', 'kind': '안 산',
+                                'channel': 'next_reply', 'ref': 'lost:t1'}, ensure_ascii=False) + '\n')
+        a = self.call(op='survey', customer='윤씨', task='t2', answer='기한이 좀 짧았어요', bad='기한이 좀 짧았어요')
+        self.assertTrue(a['ok'], a)
+        self.assertEqual(self.survey_rows()[-1]['kind'], '안 산')
+        self.assertFalse(self.call(op='survey', customer='모르는씨', answer='좋아요')['ok'])   # no ask, no kind
+        self.call(op='consent', customer='윤씨', answer='yes')
+        b = self.call(op='survey', customer='윤씨', kind='안 산', answer='그만 보내세요')
+        self.assertTrue(b['opt_out'], b)
+        c = self.shout()['customers']['윤씨']
+        self.assertTrue(c['opt_out'] and 'consent' not in c, c)
+        self.assertEqual(self.survey_rows()[-1]['status'], 'opt_out')
+        n = self.call(op='survey', customer='윤씨', kind='안 산', answer='그만큼 싸서 좋아요')    # review N1: not a stop
+        self.assertNotIn('opt_out', n)
+
     def test_price_offer_never_under_the_floor_and_none_on_clearance(self):
         self.shop()
         fl = self.floor(18000)
