@@ -294,7 +294,7 @@ class Live(unittest.TestCase):
         self.assertIn('결제서 답에는 아무 줄도 붙이지 않는다', a['note'])
         self.sale('o5')
         b = self.call(op='bought', customer='정씨', sku='MILK', order='o5')
-        self.assertIn('결제서·정산 안내 뒤', b['note'])
+        self.assertIn('정산 안내 뒤', b['note'])
         import re as _re
         goal = json.loads((Path(__file__).resolve().parent.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
         self.assertIn('정산 없이 결제서만 내는 답에는 설문·연락 동의를 직접 붙이지 않는다', goal)

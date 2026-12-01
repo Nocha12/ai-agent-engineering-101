@@ -1836,7 +1836,7 @@ def _op(op, args, kit, s, now, w=None):
                 out['survey_ask'] = ask
                 if ask:
                     out['survey_meta'] = meta
-                    out['note'] += ('. 답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 손님이 답하면 '
+                    out['note'] += ('. 답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(정산 안내 뒤. 새 결제서가 같이 나가는 답이면 가게 시스템이 빼고 다음 답에 붙인다). 손님이 답하면 '
                                     "op survey {customer, kind: '산', task, item, good, bad, answer}")
             return out
         c = _cust(s, key)
@@ -1951,7 +1951,7 @@ def _op(op, args, kit, s, now, w=None):
                                 conv=args.get('task') or args.get('conversation'))
         return {'ok': True, 'customer': key, 'sku': sku, 'count': b['count'], 'regular': b['count'] >= REGULAR_MIN,
                 'survey_ask': ask, **({'survey_meta': meta} if ask else {}),
-                **({'note': '답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 손님이 답하면 '
+                **({'note': '답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(정산 안내 뒤. 새 결제서가 같이 나가는 답이면 가게 시스템이 빼고 다음 답에 붙인다). 손님이 답하면 '
                             "op survey {customer, kind: '산', sku, item, good, bad, answer}"} if ask else {})}
 
     if op == 'consent':

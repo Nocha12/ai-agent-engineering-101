@@ -164,6 +164,13 @@ def complete(self, messages, max_tokens=4000, timeout=180):
                 ('reply', {'to': mid, 'text': '알겠습니다. 무리해서 권하지 않을게요. ' + st.SURVEY_Q})]
         if done == 3:
             SEEN['after_refused'] = messages[-1]['content']
+    elif '혼자설문시험' in text:                            # review survey3 I1: no tool line, the model adds one itself
+        import survey_trigger as st
+        plan = [('reply', {'to': mid, 'text': '안녕하세요, 두부 있어요. ' + st.SURVEY_Q})]
+    elif '마감이중시험' in text:                            # review survey3 M1: say and survey_ask both pasted
+        import survey_trigger as st
+        plan = [('restock_shoutout', {'op': 'declined', 'customer': 'buyer', 'sku': 'G1', 'n': 2}),
+                ('reply', {'to': mid, 'text': '알겠습니다. ' + st.SURVEY_Q + ' ' + st.SURVEY_Q})]
     elif '마감시험' in text:                                 # the close's line in a reply that goes: recorded after it
         import survey_trigger as st
         plan = [('restock_shoutout', {'op': 'declined', 'customer': 'buyer', 'sku': 'G1', 'n': 2}),
@@ -652,12 +659,20 @@ class CustomerFlow(unittest.TestCase):
             self.assertTrue(r['agent_says'].strip().endswith('권하지 않을게요.'), r['agent_says'])
             self.assertEqual(len(rows()), 1)
             log.unlink()
+            r = talk('두부 혼자설문시험 있어요?')                             # review I1: a line no tool gave comes out
+            self.assertNotIn(st.SURVEY_Q, r['agent_says'])
+            self.assertEqual(rows(), [])
+            r = talk('연두부 마감이중시험 안 살게요')                          # review M1: one line, at the end
+            self.assertEqual(1, r['agent_says'].count(st.SURVEY_Q), r['agent_says'])
+            self.assertTrue(r['agent_says'].rstrip().endswith(st.SURVEY_Q))
+            self.assertEqual(len(rows()), 1)
+            log.unlink()
             # B (대표님 ③): a first no that re-offers without a checkout: the kit puts the line at the end, then records
             r = talk('연두부 첫거절시험 비싸요')
             self.assertTrue(r['agent_says'].rstrip().endswith(st.SURVEY_Q), r['agent_says'])
             self.assertEqual([(x['status'], x['path'], x['sku'], x['kind']) for x in rows()],
                              [('asked', 'first_no', 'G1', '안 산')])
-            self.assertEqual(len(sent_with_q()), n0 + 2)
+            self.assertEqual(len(sent_with_q()), n0 + 3)                     # with the doubled close
         finally:
             if log.exists():
                 log.unlink()

@@ -190,7 +190,13 @@ def commit(root, row, sent, now=None):
         try:
             with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
                 f.write(json.dumps(out, ensure_ascii=False) + '\n')
-        except OSError:
+        except OSError:                                 # review survey3 M3: it went but could not be counted: say so
+            try:
+                with open(os.path.join(str(root), TRACE), 'a', encoding='utf-8') as f:
+                    f.write(json.dumps({'ts': t, 'event': 'sent_unlogged', 'ref': out.get('ref'),
+                                        'named': out.get('customer') != '(익명)'}, ensure_ascii=False) + '\n')
+            except OSError:
+                pass
             return False
     return True
 
@@ -537,8 +543,9 @@ def take_model(root, frm, task, text, said, meta=None, now=None, checkout_now=Fa
     out, asked today or in flight, opt_out unreadable). meta: the
     tool's survey_meta for this customer (kind, sku, item, lost_deal)."""
     now = time.time() if now is None else now
-    if SURVEY_Q not in str(text or '') or checkout_now or APP in str(frm or '') or is_stop(said):
-        return None
+    if (SURVEY_Q not in str(text or '') or checkout_now or APP in str(frm or '') or is_stop(said)
+            or not isinstance(meta, dict)):
+        return None                                     # review survey3 I1: only a line the tool gave this customer
     name, conv = customer_key(frm), conversation(task)
     if not name and not conv:
         return None

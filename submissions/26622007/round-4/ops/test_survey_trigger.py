@@ -403,11 +403,12 @@ class SentOnly(unittest.TestCase):
         self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't1', q, '', None, T0, checkout_now=True))   # never with a checkout
         self.put({'ts': T0 - 9 * 86400, 'status': 'opt_out', 'customer': '최씨-0002'})
         self.assertIsNone(st.take_model(self.d, FROM % '최씨-0002', 't1', q, '', None, T0))
-        a = st.take_model(self.d, FROM % '김씨-0001', 't1', q, '', None, T0)
-        self.assertEqual(a['kind'], '안 산')                              # no meta, not paid
-        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't9', q, '', None, T0 + 1))   # in flight
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't1', q, '', None, T0))   # review I1: no tool line
+        a = st.take_model(self.d, FROM % '김씨-0001', 't1', q, '', {}, T0)
+        self.assertEqual(a['kind'], '안 산')                              # no kind in meta, not paid
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't9', q, '', {}, T0 + 1))   # in flight
         st.commit(self.d, a, True, T0)
-        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't9', q, '', None, T0 + 2))   # once a day
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't9', q, '', {}, T0 + 2))   # once a day
         b = st.take_model(self.d, ANON, 't-a', q, '', {'kind': '산'}, T0)
         self.assertEqual((b['customer'], b['conversation'], b['kind']), ('(익명)', 't-a', '산'))
 
