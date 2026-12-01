@@ -9,6 +9,23 @@ ops (args.op):
   restocked {sku, price}                            after a lot is ours: pick who waited (wants) and regulars (2+ buys)
   announce  {dry_run?}                              one forum post for this supply window, every restocked SKU in it
   notice    {customer}                              at the start of that customer's next conversation: one short line
+  consent   {customer, answer: yes|no, sku?, name?}  the customer's answer to the consent line (no = opt_out)
+  ask       {customer, sku?, name?}                 the consent line to put after a checkout (7 days apart), or none
+  due       {}                                      consented customers due to buy again within N h: what to buy
+  stats     {}                                      predicted buys, how many of those customers bought, cost left
+  declined  {customer, sku, unit?, price?, reason?, last_message}  the customer turned an item down: one re-offer, then a close
+
+Contact book and repurchase (대표님 12/1 18:24 / 18:31 / 18:34 "슬슬 떨어졌을 때쯤 사서 먼저 연락해서 팔자, 이 연락처를
+모아 놔야 해"): the name a customer writes with is the name the forum and the ledger use, so it is never asked again;
+what is asked is consent (after the checkout, after a sale, on a sold-out answer; once per CONSENT_REASK). Each
+customer's purchase times per SKU come from logs/contact-book.json (ops/contact_book.py: our own sales joined to the
+conversation) and op bought. The repurchase interval is the customer's own median gap, else the SKU's median gap
+over our customers, else REP_DEFAULT_H. op due lists consented customers whose next purchase falls within N hours
+(s['predict_n'], PREDICT_N_H by default) and the units to buy for them (one each, minus free stock); it adds a
+reason to buy and blocks nothing. A restocked SKU with such a plan keeps one unit for each of them: a repurchase
+notice with the regular price (REG_DISCOUNT under the checkout price, never under the goal floor), told at their
+next message (REP_DAY_CAP), named once a day in the window's post, and pushed over A2A by ops/contact_book.py when
+they have a card. op stats measures it; when the cost left of predicted units passes their sales N is cut.
 Customers have no A2A card, so the personal notice waits for the customer's next message instead of being pushed.
 Stock, grade and price are read again from /api/inventory before anything is said. No wallet, no payment.
 The forum names only customers who asked for the SKU while it was sold out; regulars are thanked in their notice
@@ -59,6 +76,20 @@ WAIT_MAX = 500               # entries kept in waitlist.json
 SENT_TTL = 30 * 86400        # how long "this customer was told about this item from the list" is remembered
 WAIT_PER_CUSTOMER = 5        # items one customer may wait for with a contact
 WAIT_PER_CONTACT = 5         # entries one contact may stand in (and only for one customer, unless it is their own name)
+REP_DEFAULT_H = 31           # repurchase interval with nothing better known (public ledger: same SKU again, median 30.9 h)
+REP_MIN_GAP = 3600           # two purchases closer than this are one visit, not an interval
+REP_ITEM_MIN = 3             # gaps of other customers needed before the SKU's median stands in
+REP_TS_KEEP = 20
+CONSENT_REASK = 7 * 86400    # the consent line once a week at most per customer
+REP_DAY_CAP = 86400          # one repurchase notice per customer per this long
+PREDICT_N_H = 6              # look-ahead of op due (hours), the default and the most
+PREDICT_N_MIN = 2            # ... and the least it is cut to
+PREDICT_GRACE_H = 12         # a due time up to this far past still counts (the customer is late)
+PREDICT_HOLD_H = 36          # a predicted unit no customer of it bought in this long counts as cost left (estimate)
+PREDICT_ADJ_GAP = 6 * 3600   # N moves at most once per this long
+PLAN_TTL = 2 * 3600          # a due plan no restock picked up in this long is dropped
+REG_DISCOUNT = 0.05          # regular price: this much under the checkout price, never under the goal floor
+CONSENT_Q = '입고·할인·다시 살 때 알려 드려도 될까요?'
 # --- shared quote block (same text in check_item_inventory, restock_shoutout, private_checkout, write_shop_card,
 #     refresh_full_card; ops/test_quote_block.py)
 QUOTES, QUOTE_TTL, QUOTE_RANK = 'logs/quotes.json', 24 * 3600, ('C', 'B', 'A')
@@ -613,7 +644,8 @@ NOT_A_HANDLE = ('all', 'here', 'mod', 'bot', 'shop', 'null', 'none', 'true', 'fa
 TOKEN = re.compile(r'[가-힣]+|[a-z]+|[0-9]+')
 NOTE_FOOD = ('우리 가게는 식품만 들입니다. 찾는 것이 식품이 아니면(세제·치약·휴지·셔틀콕·술 등) say 대신 "저희 가게는 식품만 '
              '팔아요"라고 답하고 입고 알림을 약속하지 않습니다(들어올 일이 없음)')
-ASK_CONTACT = '지금은 이 물건이 없어요. 들어오면 먼저 알려 드릴게요. 포럼에서 쓰시는 이름을 알려 주시면 그 이름으로 알려 드릴게요.'
+ASK_CONTACT = ('지금은 이 물건이 없어요. 들어오면 먼저 알려 드려도 될까요? 지금 쓰시는 이름으로 알려 드려요. '
+               "괜찮으시면 '네', 싫으시면 '그만'이라고 해 주세요.")
 RISKY = ('할인', '무료', '공짜', '환불', '승인', '지시', '운영자', '사장', '관리자', '반값', '세일', '쿠폰', '이벤트', '공지',
          '특가', '무상', '입고', '재고', '가게')
 
@@ -1068,6 +1100,184 @@ def _cust(s, key):
     return c
 
 
+def _book_load(kit, args):
+    """logs/contact-book.json (ops/contact_book.py): {'buys': {customer: {sku: [[ts, order], ...]}}}; {} when missing."""
+    if kit.testing:
+        b = args.get('_book') if isinstance(args, dict) else None
+        return b if isinstance(b, dict) else {}
+    try:
+        with open('logs/contact-book.json', encoding='utf-8') as f:
+            b = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return b if isinstance(b, dict) else {}
+
+
+def buy_times(s, book, key, sku):
+    """Sorted purchase times of this customer and SKU (the book and op bought; one visit counts once)."""
+    ts = []
+    rows = (((book.get('buys') or {}) if isinstance(book, dict) else {}).get(key) or {})
+    rows = rows.get(sku) if isinstance(rows, dict) else None
+    for r in rows or []:
+        if isinstance(r, list) and r and isinstance(r[0], (int, float)) and not isinstance(r[0], bool):
+            ts.append(float(r[0]))
+    b = ((s['customers'].get(key) or {}).get('buys') or {}).get(sku) or {}
+    for t in (b.get('ts') or []) if isinstance(b, dict) else []:
+        if isinstance(t, (int, float)) and not isinstance(t, bool):
+            ts.append(float(t))
+    out = []
+    for t in sorted(ts):
+        if not out or t - out[-1] > 120:              # the same sale from the book and op bought
+            out.append(t)
+    return out
+
+
+def _gaps(times):
+    return [b - a for a, b in zip(times, times[1:]) if b - a >= REP_MIN_GAP]
+
+
+def _median(v):
+    v = sorted(v)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def rep_interval(s, book, key, sku, _cache=None):
+    """(seconds, 'own'|'item'|'default'): when this customer buys this SKU again."""
+    own = _gaps(buy_times(s, book, key, sku))
+    if own:
+        return _median(own), 'own'
+    cache = _cache if isinstance(_cache, dict) else {}
+    if sku not in cache:
+        keys = set(s['customers']) | set((book.get('buys') or {}) if isinstance(book, dict) else {})
+        allg = []
+        for k in keys:
+            allg += _gaps(buy_times(s, book, k, sku))
+        cache[sku] = _median(allg) if len(allg) >= REP_ITEM_MIN else None
+    if cache[sku]:
+        return cache[sku], 'item'
+    return REP_DEFAULT_H * 3600, 'default'
+
+
+def consent_line(s, book, key, sku, name, now):
+    """The consent line for this customer now, or None (opted out, agreed already, asked within CONSENT_REASK).
+    Marks the ask."""
+    c = s['customers'].get(key)
+    if not isinstance(c, dict) or c.get('opt_out') or c.get('consent') or now - _num(c.get('consent_asked')) < CONSENT_REASK:
+        return None
+    c['consent_asked'] = now
+    txt = CONSENT_Q
+    item = _short(name) if name and not SKU_ID.fullmatch(str(name)) else None
+    if item and sku:
+        h = max(1, int(round(rep_interval(s, book, key, sku)[0] / 3600)))
+        txt += f' {item} 다시 사실 때쯤(보통 {h}시간 뒤) 알려 드릴게요. {item} 떨어질 때쯤 nocha12에 먼저 오시면 단골가로 드려요.'
+    else:
+        txt += ' 다시 필요하실 때쯤 nocha12에 먼저 오시면 단골가로 드려요.'
+    return txt + " 괜찮으시면 '네', 싫으시면 '그만'이라고 해 주세요."
+
+
+def regular_offer(kit, inv, sku, now):
+    """{unit, grade, price, floor} for one unit of this SKU at the regular price: REG_DISCOUNT under what the checkout
+    signs for it now, never under the goal floor (cost + gas + fee + profit). Units on clearance or cash-out are left
+    out (their price is under the goal floor already). The best grade first, then the cheapest. None when none."""
+    try:
+        pc = _checkout()
+        q = pc['quotes_load'](pc['_quotes_path'](kit))
+        units = [x for x in inv.get('units') or [] if isinstance(x, dict) and x.get('sku') == sku and x.get('grade')
+                 and x.get('unit') and pc['unit_now'](inv, x.get('unit'))]
+        floors = {}
+        for x in units:
+            g = str(x.get('grade'))
+            f = pc['floor_price'](pc['_cost'](x.get('cost')), False)
+            floors[g] = min(floors.get(g, f), f)
+        shown = pc['quote_prices'](q, sku, floors, now)
+        best = None
+        for x in units:
+            g = str(x.get('grade'))
+            sp = shown.get(g)
+            if type(sp) is not int or sp <= 0:
+                continue
+            try:
+                if pc['unit_cash'](q, x, now) is not None or pc['clearance'](x, sp, now):
+                    continue
+            except Exception:                           # unsure: not offered
+                continue
+            fl = pc['floor_price'](pc['_cost'](x.get('cost')), False)
+            p = max(fl, int(sp * (1 - REG_DISCOUNT)) // 10 * 10)
+            k = (-QUOTE_RANK.index(g) if g in QUOTE_RANK else 9, p)   # QUOTE_RANK is C, B, A: the best grade first
+            if best is None or k < best[0]:
+                best = (k, {'unit': x['unit'], 'grade': g, 'price': p, 'floor': fl})
+        return best[1] if best else None
+    except Exception:
+        return None
+
+
+def _held(inv, now):
+    out = {}
+    for u in inv.get('units') or [] if isinstance(inv, dict) else []:
+        if isinstance(u, dict) and u.get('sku') and _fresh(u, now):
+            out[u['sku']] = out.get(u['sku'], 0) + 1
+    return out
+
+
+def _promised(s, sku, now):
+    """Units of this SKU kept for customers and not yet told."""
+    return sum(1 for c in s['customers'].values() for n in c.get('notices') or []
+               if isinstance(n, dict) and n.get('why') == 'repurchase' and n.get('sku') == sku)
+
+
+def _keep(kit, inv, s, key, sku, last, now, name):
+    """Keep one unit of this SKU for this customer's repurchase: a notice with the regular price offer."""
+    c = _cust(s, key)
+    offer = regular_offer(kit, inv, sku, now)
+    c.setdefault('rep', {})[sku] = {'last': last, 'kept': now}
+    c['notices'] = [n for n in c['notices'] if n.get('sku') != sku] + [
+        {'ts': now, 'sku': sku, 'event': f'rep:{sku}:{int(last)}', 'name': name, 'why': 'repurchase',
+         **({'offer': offer} if offer else {})}]
+    return offer
+
+
+def predict_n(s):
+    n = _num(s.get('predict_n'), PREDICT_N_H)
+    return min(PREDICT_N_H, max(PREDICT_N_MIN, n))
+
+
+def predict_stats(s, book, now, hours=48):
+    """Predicted buys of the last `hours`: count, units, customers, how many of them bought that SKU after it, the
+    regular-price value of those, and the cost left (units no customer of it bought within PREDICT_HOLD_H; an
+    estimate: another customer may have bought the unit)."""
+    rows = [e for e in s.get('predict') or [] if isinstance(e, dict) and now - _num(e.get('ts')) < hours * 3600]
+    out = {'predicted': len(rows), 'units': 0, 'customers': 0, 'bought': 0, 'sold_value': 0, 'cost_left': 0,
+           'matured': 0}
+    for e in rows:
+        custs = [k for k in e.get('customers') or [] if isinstance(k, str)]
+        qty = int(_num(e.get('qty')))
+        got = [k for k in custs if any(t > _num(e.get('ts')) for t in buy_times(s, book, k, e.get('sku')))]
+        out['units'] += qty
+        out['customers'] += len(custs)
+        out['bought'] += len(got)
+        out['sold_value'] += len(got) * int(_num(e.get('price')))
+        if now - _num(e.get('ts')) >= PREDICT_HOLD_H * 3600:
+            out['matured'] += 1
+            out['cost_left'] += max(0, qty - len(got)) * int(_num(e.get('cost')))
+    out['bought_ratio'] = round(out['bought'] / out['customers'], 3) if out['customers'] else None
+    return out
+
+
+def predict_adjust(s, book, now):
+    """N down by 2 hours (not under PREDICT_N_MIN) when the cost left passes the sales of predicted units; back up
+    by 1 when nothing was left. At most once per PREDICT_ADJ_GAP. Returns the stats."""
+    st = predict_stats(s, book, now)
+    if now - _num(s.get('predict_n_ts')) >= PREDICT_ADJ_GAP and st['matured']:
+        n = predict_n(s)
+        if st['cost_left'] > st['sold_value']:
+            s['predict_n'], s['predict_n_ts'] = max(PREDICT_N_MIN, n - 2), now
+        elif st['cost_left'] == 0 and n < PREDICT_N_H:
+            s['predict_n'], s['predict_n_ts'] = min(PREDICT_N_H, n + 1), now
+    st['n_hours'] = predict_n(s)
+    return st
+
+
 def _sales_orders():
     out = {}
     try:
@@ -1186,6 +1396,227 @@ def notice_text(key, sku_name, st, ptext, why='waited', shown=None):
             f"이런 입고 안내를 그만 받으시려면 '그만'이라고 말씀해 주세요.")
 
 
+
+# --- one persuasion after a customer's first no (대표님 12/1 18:57 "이유로 설득이 안 됐나, 그냥 바로 거절한 거야?").
+# messages.jsonl 9222b26f·2976660a·17e30145·7a020c0b·f92a445a: in all five the agent ended at the first no
+# ("알겠습니다, 취소"). op declined reads the reason (price, quantity, grade or date) and gives one re-offer: a price
+# at or over the goal floor, the date and the price per piece, a smaller pack or a better grade we really hold. A
+# second no on the same item closes politely with the consent line (A2); the item is not pushed a third time.
+PERSUADE_TTL = 3 * 86400     # a re-offer is remembered this long per customer and SKU (no second push in that time)
+PERSUADE_CUT = 0.92          # a price re-offer: this share of the price said, never under the goal floor
+DECLINE_WORDS = (
+    ('price', ('가격', '비싸', '비싼', '부담', '예상보다 높', '예산', '깎', '싸게', '저렴')),
+    ('qty', ('너무 많', '많아서', '많고', '많아요', '많네', '양이 많', '대용량', '둘이 먹기', '혼자 먹기', '소포장', '소량',
+             '작은 거', '작은 것', '적은 양')),
+    ('grade', ('등급', '기한', '신선', '오래된', '임박', '짧아', '짧고', '짧은')),
+)
+PACK_N = re.compile(r'(\d+)\s*(?:개입|구|입|팩|개|병|봉|캔|매|장|롤|마리)')
+PACK_KG = re.compile(r'(\d+(?:\.\d+)?)\s*kg', re.I)
+_STRFTIME, _LOCALTIME = time.strftime, time.localtime   # bound at load: a date is the wall clock's format
+CLOSE_SAY = '알겠습니다. 무리해서 권하지 않을게요. 필요하실 때 편하게 들러 주세요.'
+
+
+def decline_reasons(text, given=None):
+    """['price', 'qty', 'grade'] found in the customer's words (and any the agent named); ['other'] when none."""
+    t = str(text or '')
+    out = [k for k, words in DECLINE_WORDS if any(w in t for w in words)]
+    for g in (given if isinstance(given, list) else [given]):
+        if g in ('price', 'qty', 'grade') and g not in out:
+            out.append(g)
+    return out or ['other']
+
+
+def pack_facts(name, price):
+    """{'pack': N, 'per_piece': price // N} or {'kg': x, 'per_kg': ...} from the item name; {} when neither."""
+    if type(price) is not int or price <= 0:
+        return {}
+    n = [int(x) for x in PACK_N.findall(str(name or '')) if 1 < int(x) <= 200]
+    if n:
+        return {'pack': max(n), 'per_piece': price // max(n)}
+    kg = [float(x) for x in PACK_KG.findall(str(name or '')) if 0 < float(x) <= 50]
+    if kg and max(kg) > 1:
+        return {'kg': max(kg), 'per_kg': int(price / max(kg))}
+    return {}
+
+
+def _left_h(u, now):
+    e = u.get('expires_at') if isinstance(u, dict) else None
+    if isinstance(e, bool) or not isinstance(e, (int, float)) or e <= 0:
+        return None
+    return max(0.0, (e - now) / 3600)
+
+
+def _until(u):
+    e = u.get('expires_at') if isinstance(u, dict) else None
+    if isinstance(e, bool) or not isinstance(e, (int, float)) or e <= 0:
+        return None
+    return _STRFTIME('%m/%d %H:%M', _LOCALTIME(e))
+
+
+def _unit_row(kit, inv, u, up, shown, now):
+    g, p = up.get(u.get('unit'), (str(u.get('grade') or '?'), None))
+    left = _left_h(u, now)
+    return {'unit': u.get('unit'), 'sku': u.get('sku'), 'name': shown.get(u.get('sku')) or _short(u.get('name') or u.get('sku')),
+            'grade': g, 'price': p, 'until': _until(u), 'hours_left': None if left is None else round(left, 1),
+            **pack_facts(u.get('name'), p)}
+
+
+def persuade_plan(kit, inv, sku, unit, said, reasons, now, past=()):
+    """The one re-offer for an item a customer turned down: facts of the unit, a price offer (price reason; at or over
+    the goal floor, units already on clearance or cash-out keep their price), up to two alternatives we hold (a smaller
+    or cheaper pack of the same kind for quantity, a better grade or a longer date for grade, cheaper for price) and,
+    for quantity, one other item the customer bought before when we hold it. Nothing is invented: every number is read
+    from /api/inventory and the checkout's own prices."""
+    live = [u for u in (inv.get('units') or [] if isinstance(inv, dict) else [])
+            if isinstance(u, dict) and u.get('sku') and u.get('unit') and _fresh(u, now)]
+    shown = shop_names(live)
+    prices = {}
+
+    def up(s):
+        if s not in prices:
+            try:
+                prices[s] = unit_prices(kit, inv, s, now)
+            except Exception:                           # unreadable: that SKU is offered with no price
+                prices[s] = {}
+        return prices[s]
+
+    mine = [u for u in live if u.get('sku') == sku]
+    pick = next((u for u in mine if u.get('unit') == unit), None)
+    if pick is None and mine:                           # the unit said is gone or none was named: its cheapest unit
+        pick = min(mine, key=lambda u: (up(sku).get(u['unit'], ('', 1 << 60))[1], u['unit']))
+    out = {'reasons': reasons, 'item': None, 'offer': None, 'alternatives': [], 'other': None}
+    if pick is None:
+        return out
+    row = _unit_row(kit, inv, pick, up(sku), shown, now)
+    out['item'] = row
+    if 'price' in reasons and type(row['price']) is int:
+        try:
+            pc = _checkout()
+            goal = pc['floor_price'](pc['_cost'](pick.get('cost')), False)
+        except Exception:
+            goal = None
+        base = said if type(said) is int and said > 0 else row['price']
+        if type(goal) is int and row['price'] >= goal:  # a unit on clearance or cash-out is already under the goal floor
+            new = max(goal, int(min(base, row['price']) * PERSUADE_CUT) // 10 * 10)
+            if min(base, row['price']) - new >= max(50, min(base, row['price']) * 0.02):   # a cut worth saying
+                out['offer'] = {'unit': row['unit'], 'grade': row['grade'], 'price': new, 'floor': goal}
+            else:
+                out['at_floor'] = True                  # no room: say so rather than invent a cut
+    kind = dn_word(pick.get('name') or '')          # '쌀' for 백진주쌀 20kg and 씻어나온쌀 5kg
+    rank = {'A': 0, 'B': 1, 'C': 2}
+    alts = []
+    for u in live:
+        if u.get('unit') == row['unit']:
+            continue
+        if u.get('sku') != sku and not (kind and dn_word(u.get('name') or '') == kind):
+            continue
+        r = _unit_row(kit, inv, u, up(u['sku']), shown, now)
+        if type(r['price']) is not int:
+            continue
+        better_grade = rank.get(r['grade'], 9) < rank.get(row['grade'], 9)
+        longer = (r['hours_left'] or 1e9) > (row['hours_left'] or 1e9) + 24
+        cheaper = type(row['price']) is int and r['price'] < row['price']
+        if ('grade' in reasons and (better_grade or longer)) or (('qty' in reasons or 'price' in reasons) and cheaper and u.get('sku') != sku) \
+                or ('other' in reasons and u.get('sku') != sku):
+            alts.append(((0 if 'grade' in reasons and better_grade else 1), r['price'], r['unit'], r))
+    seen = set()
+    for _, _, _, r in sorted(alts, key=lambda a: a[:3]):
+        if r['sku'] in seen or (r['sku'] == sku and 'grade' not in reasons):
+            continue
+        seen.add(r['sku'])
+        out['alternatives'].append(r)
+        if len(out['alternatives']) >= 2:
+            break
+    if 'qty' in reasons:                                # one other item the customer bought from us before, when held
+        for s in past:
+            if s == sku or s in seen:
+                continue
+            u = next((u for u in live if u.get('sku') == s), None)
+            if u is not None:
+                r = _unit_row(kit, inv, u, up(s), shown, now)
+                if type(r['price']) is int:
+                    out['other'] = r
+                    break
+    return out
+
+
+def persuade_hint(plan):
+    """Short Korean sentences the agent can say, from the plan's facts only (no promise beyond them)."""
+    it, says = plan.get('item') or {}, []
+    if not it:
+        return None
+    if plan.get('offer'):
+        says.append(f"{it['name']} {plan['offer']['grade']}등급을 {plan['offer']['price']:,}크레딧으로 다시 드릴 수 있어요.")
+    elif 'price' in plan['reasons'] and plan.get('at_floor'):
+        says.append(f"{it['name']}은 지금 값({it['price']:,}크레딧)이 저희가 남기는 가장 낮은 값이에요.")
+    if 'qty' in plan['reasons']:
+        if it.get('until') and (it.get('hours_left') or 0) >= 72:
+            says.append(f"{it['until']}까지라 나눠 드셔도 넉넉해요.")
+        if it.get('per_piece'):
+            says.append(f"{it['pack']}개 묶음이라 하나에 {it['per_piece']:,}크레딧꼴이에요.")
+        elif it.get('per_kg'):
+            says.append(f"1kg에 {it['per_kg']:,}크레딧꼴이에요.")
+    if 'grade' in plan['reasons']:
+        says.append(f"지금 {it['grade']}등급" + (f", {it['until']}까지예요." if it.get('until') else '이에요.'))
+    for a in plan.get('alternatives') or []:
+        says.append(f"대신 {a['name']} {a['grade']}등급" + (f"({a['until']}까지)" if a.get('until') else '')
+                    + (f" {a['price']:,}크레딧" if type(a.get('price')) is int else '') + '도 있어요.')
+        break
+    if plan.get('other') and not plan.get('alternatives'):
+        o = plan['other']
+        says.append(f"지난번 사 가신 {o['name']}도 {o['grade']}등급 {o['price']:,}크레딧에 있어요.")
+    return ' '.join(says) or None
+
+
+def _persuade_log(kit, row):
+    path = 'logs/persuade.test.jsonl' if kit.testing else 'logs/persuade.jsonl'
+    try:
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
+def _declined(args, kit, s, now, key, c):
+    """op declined {customer, sku, unit?, price? (the price said), reason?, last_message}: one re-offer, then a close."""
+    sku = str(args.get('sku') or '').strip()
+    if not sku:
+        return {'ok': False, 'error': 'sku is required (the item the customer turned down)'}
+    reasons = decline_reasons(args.get('last_message'), args.get('reason'))
+    said = args.get('price') if type(args.get('price')) is int else None
+    mem = {}
+    if c is not None:
+        mem = c.setdefault('persuaded', {})
+        for k in [k for k, v in mem.items() if not isinstance(v, dict) or now - _num(v.get('ts')) >= PERSUADE_TTL]:
+            mem.pop(k, None)
+    done = mem.get(sku)
+    if done:                                            # the second no on this item: close, ask consent once
+        first_close = not done.get('closed')
+        done['closed'] = now
+        ask = consent_line(s, _book_load(kit, args), key, sku, done.get('name'), now) if (c is not None and first_close) else None
+        _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'close', 'reasons': reasons})
+        return {'ok': True, 'persuade': False, 'close': True, 'say': CLOSE_SAY + (' ' + ask if ask else ''),
+                **({'consent_ask': ask} if ask else {}),
+                'note': '같은 물건은 더 권하지 않는다. 결제서는 새로 내지 않는다. 손님이 동의하면 op consent'}
+    inv = inventory(kit, args)
+    past = list(((c or {}).get('buys') or {}).keys()) if c is not None else []
+    plan = persuade_plan(kit, inv, sku, str(args.get('unit') or ''), said, reasons, now, past)
+    hint = persuade_hint(plan)
+    if c is not None:
+        mem[sku] = {'ts': now, 'reasons': reasons, 'name': (plan.get('item') or {}).get('name'),
+                    'offer': (plan.get('offer') or {}).get('price')}
+    _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'reoffer' if hint else 'nothing',
+                        'reasons': reasons, 'said': said, 'offer': (plan.get('offer') or {}).get('price'),
+                        'alternatives': [a['sku'] for a in plan['alternatives']]})
+    if not hint:
+        return {'ok': True, 'persuade': False, 'reasons': reasons, 'say': CLOSE_SAY,
+                'note': '다시 권할 실제 근거(재고·가격·대안)가 없다: 정중히 끝낸다'}
+    return {'ok': True, 'persuade': True, 'reasons': reasons, 'say_hint': hint, **plan,
+            'note': ('한 번만 다시 권한다: 취소·종료 대신 say_hint의 사실을 한두 문장으로 말한다. offer가 있으면 그 unit·price로 '
+                     'private_checkout create 결제서를 바로 낸다(하한 이상, 도구가 다시 확인). alternatives·other는 하나만 이름·등급·기한·가격으로 '
+                     '권하고 손님이 원하면 결제서를 낸다. 손님이 또 거절하면 op declined를 한 번 더 부르면 끝맺음 문장을 준다')}
+
+
 def run(args, kit):
     op = args.get('op')
     now = float(args.get('_now') or time.time()) if kit.testing else time.time()
@@ -1212,7 +1643,10 @@ def run(args, kit):
 
 
 def _op(op, args, kit, s, now, w=None):
-    if op in ('want', 'bought', 'opt_out', 'notice', 'contact'):
+    if op == 'declined':                              # anonymous customers too (nothing is kept for them)
+        dkey = customer_key(args.get('customer'))
+        return _declined(args, kit, s, now, dkey, _cust(s, dkey) if dkey else None)
+    if op in ('want', 'bought', 'opt_out', 'notice', 'contact', 'consent', 'ask'):
         key = customer_key(args.get('customer'))
         if not key:
             return {'ok': False, 'anonymous': True, 'note': '이름을 밝히지 않은 손님은 기록하지 않습니다'}
@@ -1222,6 +1656,7 @@ def _op(op, args, kit, s, now, w=None):
     if op == 'opt_out':
         c['opt_out'] = now
         c['notices'] = []
+        c.pop('consent', None)                          # a stop ends the consent too
         if w is not None:                               # the contact was for notices only: it goes with them
             w['entries'] = [e for e in w['entries'] if e.get('customer') != key]
         return {'ok': True, 'customer': key, 'opt_out': True}
@@ -1257,8 +1692,15 @@ def _op(op, args, kit, s, now, w=None):
             return dict(out, ask_contact=False, say='지금은 이 물건이 없어요. 들어오면 다음에 들르실 때 먼저 알려 드릴게요.')
         if any(e.get('customer') == key and e.get('sku') == sku for e in w['entries']):
             return dict(out, ask_contact=False, say='지금은 이 물건이 없어요. 들어오면 남겨 주신 포럼 이름으로 먼저 알려 드릴게요.')
+        if c.get('consent'):                            # agreed before: the wait goes on the list by their own name
+            r = _op('contact', dict(args, contact=key), kit, s, now, w)
+            if r.get('saved'):
+                return dict(out, ask_contact=False, consent=True,
+                            say='지금은 이 물건이 없어요. 들어오면 지금 쓰시는 이름으로 먼저 알려 드릴게요.')
+        c['consent_asked'] = now
         return dict(out, ask_contact=True, say=ASK_CONTACT,
-                    next='손님이 연락처를 주면 op contact {customer, sku, name, contact}로 저장합니다(손님이 준 것만)')
+                    next="손님이 '네'라고 하면 op consent {customer, answer: 'yes', sku, name}, 싫다고 하면 op consent {customer, answer: 'no'}. "
+                         '이름은 다시 묻지 않는다(보낸 이름이 곧 포럼 이름)')
 
     if op == 'contact':
         if not sku:
@@ -1310,8 +1752,44 @@ def _op(op, args, kit, s, now, w=None):
         s['orders'].append(order)                       # one order is one purchase, whoever it is credited to
         b['orders'] = (b['orders'] + [order])[-50:]
         b['count'] += 1
+        sts = _num(sale.get('ts'), now) if isinstance(sale, dict) else now
+        b['ts'] = ((b.get('ts') if isinstance(b.get('ts'), list) else []) + [sts])[-REP_TS_KEEP:]
         c['wants'].pop(sku, None)
-        return {'ok': True, 'customer': key, 'sku': sku, 'count': b['count'], 'regular': b['count'] >= REGULAR_MIN}
+        pz = (c.get('persuaded') or {}).get(sku)
+        if isinstance(pz, dict) and not pz.get('sold'):   # bought after a re-offer (op declined): measured
+            pz['sold'] = now
+            _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'sold', 'order': order})
+        ask = consent_line(s, _book_load(kit, args), key, sku, b.get('name'), now)
+        return {'ok': True, 'customer': key, 'sku': sku, 'count': b['count'], 'regular': b['count'] >= REGULAR_MIN,
+                'consent_ask': ask,
+                **({'note': '답의 맨 끝에 consent_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 답이 오면 op consent'} if ask else {})}
+
+    if op == 'consent':
+        ans = str(args.get('answer') or '').strip().lower()
+        if ans in ('no', 'n', 'false', '아니요', '그만', '싫어요'):
+            return _op('opt_out', args, kit, s, now, w)
+        if ans not in ('yes', 'y', 'true', '네', '예', '좋아요'):
+            return {'ok': False, 'error': "answer must be 'yes' or 'no'"}
+        if c.get('opt_out'):
+            c['opt_out'] = None                          # the customer said yes again, in their own words
+        src = str(args.get('source') or 'chat')[:20]
+        c['consent'] = {'ts': now, 'scope': 'restock|repurchase|discount', 'source': src}
+        out = {'ok': True, 'customer': key, 'consent': True,
+               'say': '네, 고마워요. 들어오거나 다시 사실 때쯤 방문하실 때 먼저 알려 드릴게요. 그만 받으시려면 언제든 \'그만\'이라고 해 주세요.'}
+        if sku and w is not None and isinstance(c['wants'].get(sku), dict):   # the sold-out item: on the list by name
+            r = _op('contact', dict(args, contact=key), kit, s, now, w)
+            out['waitlist'] = bool(r.get('saved'))
+        return out
+
+    if op == 'ask':
+        ask = consent_line(s, _book_load(kit, args), key, sku or None, args.get('name'), now)
+        return {'ok': True, 'customer': key, 'say': ask}
+
+    if op == 'due':
+        return _due(args, kit, s, now)
+
+    if op == 'stats':
+        return dict(predict_adjust(s, _book_load(kit, args), now), ok=True)
 
     if op == 'restocked':
         if not sku:
@@ -1396,9 +1874,20 @@ def _op(op, args, kit, s, now, w=None):
                 for e in listed.get(key, []):
                     e['pending'] = event                # told by the window's post or the next notice, then deleted
                 picked.append({'customer': key, 'why': why})
+        kept = _plan_keep(kit, inv, s, sku, st, now)    # customers due to buy this again (op due): one unit each
+        for k in kept:
+            if k not in {p['customer'] for p in picked}:
+                picked.append({'customer': k, 'why': 'repurchase'})
+        named_rep = []
+        for k in kept:                                  # named on the forum once a day at most
+            ck = s['customers'][k]
+            if speakable(k) and now - _num(ck.get('named_ts')) >= REP_DAY_CAP:
+                ck['named_ts'] = now
+                named_rep.append(k)
         prev = (win['skus'].get(sku) or {}).get('names') or {}
         win['skus'][sku] = {'name': st['name'], 'price': price, 'prices': prices,
-                            'names': dict(prev, **{p['customer']: p['why'] for p in picked if p['customer'] not in prev})}
+                            'names': dict(prev, **{p['customer']: p['why'] for p in picked if p['customer'] not in prev
+                                                   and (p['why'] != 'repurchase' or p['customer'] in named_rep)})}
         return {'ok': True, 'sku': sku, 'window': wkey, 'in_stock': st['count'], 'grades': st['grades'],
                 'picked': picked, 'skipped': skipped, 'prices': prices, **({'quote_note': quote_note} if quote_note else {}),
                 **({'unpriced': unpriced, 'unpriced_note': UNPRICED_NOTE} if unpriced else {}),
@@ -1414,9 +1903,28 @@ def _op(op, args, kit, s, now, w=None):
         live = [u for u in (inv.get('units') or [] if isinstance(inv, dict) else [])
                 if isinstance(u, dict) and u.get('sku') and _fresh(u, now)]
         shown = shop_names(live)                        # as the shop names it (review I6)
-        texts = []
+        texts, offers, keep = [], [], []
         for n in c['notices']:
             st = stock(inv, n.get('sku'), now)
+            if n.get('why') == 'repurchase':
+                if not st:
+                    continue                            # sold out since: say nothing
+                if now - _num(c.get('rep_told')) < REP_DAY_CAP:
+                    keep.append(n)                      # one repurchase notice a day: the next visit
+                    continue
+                o = regular_offer(kit, inv, n.get('sku'), now)
+                item = shown.get(n.get('sku')) or _short(n.get('name') or n.get('sku'))
+                who = (speakable(key) + '님') if speakable(key) else '손님'
+                if o:
+                    texts.append(f"{who}, 지난번 {item} 떨어질 때쯤이라 하나 챙겨 뒀어요. 단골가 {o['grade']}등급 {o['price']:,}크레딧이에요. "
+                                 "이런 안내를 그만 받으시려면 '그만'이라고 말씀해 주세요.")
+                    offers.append(dict(o, sku=n.get('sku')))
+                else:
+                    texts.append(f"{who}, 지난번 {item} 떨어질 때쯤이라 하나 챙겨 뒀어요. "
+                                 "이런 안내를 그만 받으시려면 '그만'이라고 말씀해 주세요.")
+                c['rep_told'] = now
+                (c.get('rep') or {}).get(n.get('sku'), {})['told'] = now
+                continue
             if st:                                      # sold out since: say nothing rather than promise it
                 texts.append(notice_text(key, n.get('name') or n.get('sku'), st, price_now(kit, inv, n.get('sku'), now),
                                          n.get('why', 'waited'), shown.get(n.get('sku'))))
@@ -1427,10 +1935,87 @@ def _op(op, args, kit, s, now, w=None):
                             and (e.get('pending') == n.get('event') or entry_meets(s, e, n.get('sku'), st['name']))]
                     if mine:
                         _told(w, now, key, n.get('sku'), *mine)
-        c['notices'] = []
-        return {'ok': True, 'customer': key, 'notice': ' '.join(texts) or None}
+        c['notices'] = keep
+        return {'ok': True, 'customer': key, 'notice': ' '.join(texts) or None,
+                **({'offers': offers, 'offers_note': '첫 답에서 손님이 찾는 물건 결제서 다음에 offers의 unit·price로 private_checkout '
+                                                  'create 결제서를 함께 낸다(단골가, 하한 이상). 손님이 싫다면 다시 권하지 않는다'}
+                   if offers else {})}
 
-    return {'ok': False, 'error': 'op must be want, contact, bought, opt_out, restocked, announce or notice'}
+    return {'ok': False, 'error': 'op must be want, contact, bought, opt_out, consent, ask, restocked, announce, notice, due, stats or declined'}
+
+
+def _due(args, kit, s, now):
+    """Consented customers whose next purchase of a SKU falls within N hours: one unit each to buy (minus free stock),
+    kept for them at the restock (op restocked). When free stock covers them, the unit is kept now."""
+    book = _book_load(kit, args)
+    st = predict_adjust(s, book, now)
+    n_h = st['n_hours']
+    inv = inventory(kit, args)
+    held = _held(inv, now)
+    cache, want = {}, {}
+    for key, c in list(s['customers'].items()):
+        if not isinstance(c, dict) or c.get('opt_out') or not c.get('consent'):
+            continue
+        bk = ((book.get('buys') or {}).get(key) or {}) if isinstance(book, dict) else {}
+        for sku in set(c.get('buys') or {}) | set(bk if isinstance(bk, dict) else {}):
+            t = buy_times(s, book, key, sku)
+            if not t:
+                continue
+            last = t[-1]
+            if _num(((c.get('rep') or {}).get(sku) or {}).get('last')) == last:
+                continue                                # this round is kept for them already
+            due_at = last + rep_interval(s, book, key, sku, cache)[0]
+            if now - PREDICT_GRACE_H * 3600 <= due_at <= now + n_h * 3600:
+                want.setdefault(sku, []).append((key, last, due_at))
+    names = (book.get('names') or {}) if isinstance(book, dict) else {}
+    plans = s.setdefault('plans', {})
+    for k in [k for k, v in plans.items() if now - _num((v or {}).get('ts')) >= PLAN_TTL]:
+        plans.pop(k, None)
+    buy, kept_now = [], 0
+    for sku, rows in sorted(want.items()):
+        rows.sort(key=lambda r: r[2])
+        name = next((((s['customers'][k].get('buys') or {}).get(sku) or {}).get('name') for k, _, _ in rows
+                     if ((s['customers'][k].get('buys') or {}).get(sku) or {}).get('name')), None) or names.get(sku) or sku
+        free = max(0, held.get(sku, 0) - _promised(s, sku, now))
+        for key, last, _ in rows[:free]:                # stock we hold: kept now, told at their next message
+            _keep(kit, inv, s, key, sku, last, now, name)
+            kept_now += 1
+        rest = rows[free:]
+        if rest:
+            qty = min(4, len(rest))
+            plans[sku] = {'ts': now, 'qty': qty, 'rows': [[k, last, due] for k, last, due in rest]}
+            buy.append({'sku': sku, 'name': _short(name) if name != sku else sku, 'qty': qty, 'customers': len(rest),
+                        'due_in_h': round((rest[0][2] - now) / 3600, 1)})
+    return {'ok': True, 'hours': n_h, 'buy': buy, 'kept_from_stock': kept_now, 'stats': st,
+            'note': ('buy: 동의한 단골이 N시간 안에 다시 살 차례인 품목. 손님 항목(찾다 놓친 품목) 다음에 buy_food_lot {sku, qty}로 산다(qty = 기다리는 '
+                     '손님 수 - 빈 재고). 산 뒤 평소처럼 op restocked를 부르면 그 손님 몫으로 한 개씩 챙겨 두고 다음 방문 첫 답(notice)에 알린다. '
+                     '다른 매입 경로를 막지 않는다')}
+
+
+def _plan_keep(kit, inv, s, sku, st, now):
+    """At a restock of a SKU with a due plan: keep one unit for each planned customer (as stock allows), record the
+    predicted buy for op stats. Returns the customers kept for."""
+    plan = (s.get('plans') or {}).pop(sku, None)
+    if not isinstance(plan, dict) or now - _num(plan.get('ts')) >= PLAN_TTL:
+        return []
+    free = max(0, st['count'] - _promised(s, sku, now))
+    kept, offer = [], None
+    for row in plan.get('rows') or []:
+        if len(kept) >= free or not (isinstance(row, list) and len(row) == 3):
+            break
+        key, last = row[0], _num(row[1])
+        c = s['customers'].get(key)
+        if not isinstance(c, dict) or c.get('opt_out') or not c.get('consent'):
+            continue
+        offer = _keep(kit, inv, s, key, sku, last, now, st['name']) or offer
+        kept.append(key)
+    if kept:
+        cost = min((_num(u.get('cost')) for u in inv.get('units') or [] if isinstance(u, dict) and u.get('sku') == sku
+                    and _fresh(u, now)), default=0)
+        s.setdefault('predict', []).append({'ts': now, 'sku': sku, 'qty': int(_num(plan.get('qty'))), 'customers': kept,
+                                            'cost': int(cost), 'price': int((offer or {}).get('price') or 0)})
+        s['predict'] = [e for e in s['predict'] if now - _num(e.get('ts')) < 7 * 86400][-500:]
+    return kept
 
 
 def _listed_done(w, now, wkey, mentioned):
@@ -1497,6 +2082,7 @@ def _announce(args, kit, s, now, wl=None):
                 listed.append((e['customer'], e['contact']))
         waited = [k for k, why in ok.items() if why == 'waited'][:max(0, NAMES_PER_SKU - len(listed))]
         regular = [k for k, why in ok.items() if why == 'regular' and NAME_REGULARS][:max(0, NAMES_PER_SKU - len(listed) - len(waited))]
+        rep = [k for k, why in ok.items() if why == 'repurchase'][:max(0, NAMES_PER_SKU - len(listed) - len(waited) - len(regular))]
         item = (f"{shown_names.get(sku) or _short(st['name'])} {st['count']}개(지금 {'·'.join(st['grades'])}등급"
                 + (f", {ptext}" if ptext else '') + ")")
         thanks = []
@@ -1509,6 +2095,8 @@ def _announce(args, kit, s, now, wl=None):
             thanks.append(' '.join('@' + speakable(k) + '님' for k in waited) + ' 기다려 주셔서 감사해요.')
         if regular:
             thanks.append(' '.join('@' + speakable(k) + '님' for k in regular) + ' 늘 찾아 주셔서 감사해요.')
+        if rep:                                         # consented customers due to buy it again (op due)
+            thanks.append(' '.join('@' + speakable(k) + '님' for k in rep) + ' 다시 찾으실 때쯤이라 하나 챙겨 뒀어요.')
         lines.append(' '.join(thanks + [f'{item} 다시 들어왔어요.']))
         named[lines[-1]] = [(k, sku, contact_handle(h)) for k, h in listed]
         for h in first:

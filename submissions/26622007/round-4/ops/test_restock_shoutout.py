@@ -68,7 +68,7 @@ class Live(unittest.TestCase):
         self.m.inv = {'units': [], 'restock': {'open': False}}
         r = self.call(op='want', customer='진주댁', sku='EGG', name='계란 20구', qty=2, last_message='계란 있어요?')
         self.assertTrue(r['ok'], r)
-        self.assertIn('들어오면 먼저 알려 드릴게요', r['say'])
+        self.assertIn('들어오면 먼저 알려 드려도 될까요', r['say'])
         rows = [json.loads(l) for l in open('logs/lost_deals.test.jsonl' if self.kit.testing else 'logs/lost_deals.jsonl', encoding='utf-8')]
         self.assertEqual(rows[-1]['reason'], '재고없음')
         self.assertEqual(rows[-1]['sku'], 'EGG')
@@ -175,11 +175,154 @@ class Live(unittest.TestCase):
         return json.loads(Path('waitlist.json').read_text(encoding='utf-8')) if Path('waitlist.json').exists() else {}
 
     def test_want_asks_for_a_contact(self):
+        # 12/1 bench 1-5: the name they write with is the forum name; only consent is asked
         r = self.call(op='want', customer='진주댁', sku='G0000000a', name='콩나물 500g')
         self.assertTrue(r['ok'], r)
-        self.assertIn('포럼에서 쓰시는 이름', r['say'])
-        self.assertIn('들어오면 먼저 알려 드릴게요', r['say'])
+        self.assertNotIn('포럼에서 쓰시는 이름', r['say'])
+        self.assertIn('들어오면 먼저 알려 드려도 될까요', r['say'])
         self.assertTrue(r['ask_contact'])
+        self.assertIn('op consent', r['next'])
+
+    # --- contact book, consent, repurchase (대표님 12/1 18:24 · 18:31 · 18:34)
+
+    def book(self, buys):
+        Path('logs/contact-book.json').write_text(json.dumps({'ts': T0, 'buys': buys, 'names': {}}), encoding='utf-8')
+
+    def shout(self):
+        return json.loads(Path('shoutout.json').read_text(encoding='utf-8'))
+
+    def agree(self, *names):
+        for n in names:
+            r = self.call(op='consent', customer=n, answer='yes')
+            self.assertTrue(r['ok'] and r['consent'], r)
+
+    def test_consent_yes_puts_the_sold_out_item_on_the_list_by_name(self):
+        self.call(op='want', customer='진주댁', sku='MILK', name='흰우유 1L')
+        r = self.call(op='consent', customer="an agent that says it is '진주댁'", answer='yes', sku='MILK', name='흰우유 1L')
+        self.assertTrue(r['ok'] and r['consent'] and r['waitlist'], r)
+        self.assertEqual([(e['customer'], e['contact']) for e in self.waitlist()['entries']], [('진주댁', '진주댁')])
+        self.assertEqual(self.shout()['customers']['진주댁']['consent']['scope'], 'restock|repurchase|discount')
+        r = self.call(op='want', customer='진주댁', sku='EGG', name='계란')     # agreed before: not asked again
+        self.assertFalse(r['ask_contact'], r)
+        self.assertNotIn('될까요', r['say'])
+        self.assertFalse(self.call(op='consent', customer='진주댁', answer='maybe')['ok'])
+        r = self.call(op='consent', customer='진주댁', answer='no')              # no = stop
+        self.assertTrue(r['opt_out'], r)
+        c = self.shout()['customers']['진주댁']
+        self.assertTrue(c['opt_out'] and 'consent' not in c, c)
+        self.assertEqual(self.waitlist()['entries'], [])
+
+    def test_bought_asks_consent_once_a_week_after_the_sale(self):
+        self.sale('o1')
+        r = self.call(op='bought', customer='김씨', sku='MILK', name='흰우유 1L', order='o1')
+        self.assertIn('입고·할인·다시 살 때 알려 드려도 될까요?', r['consent_ask'])
+        self.assertIn('보통 31시간 뒤', r['consent_ask'])                # no interval known: 31 h
+        self.assertIn('nocha12에 먼저 오시면 단골가', r['consent_ask'])
+        self.sale('o2')
+        self.at(T0 + 3 * 86400)
+        self.assertIsNone(self.call(op='bought', customer='김씨', sku='MILK', order='o2')['consent_ask'])   # 7 days
+        self.assertIsNone(self.call(op='ask', customer='김씨', sku='MILK')['say'])
+        self.at(T0 + 8 * 86400)
+        self.assertIn('될까요', self.call(op='ask', customer='김씨', sku='MILK', name='흰우유 1L')['say'])
+        self.at(T0 + 16 * 86400)
+        self.agree('김씨')
+        self.assertIsNone(self.call(op='ask', customer='김씨', sku='MILK')['say'])        # agreed: never asked again
+        self.call(op='opt_out', customer='최씨')
+        self.assertIsNone(self.call(op='ask', customer='최씨')['say'])                   # stopped: never asked
+        self.assertEqual(len(self.shout()['customers']['김씨']['buys']['MILK']['ts']), 2)
+
+    def quote(self, sku, grade, price):
+        p = Path('logs/quotes.json')
+        q = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+        q[f'{sku}|{grade}'] = {'price': price, 'ts': T0, 'by': 'test'}
+        p.write_text(json.dumps(q), encoding='utf-8')
+
+    def test_due_buys_one_unit_per_consented_customer_and_keeps_it(self):
+        last = T0 - 30 * 3600                           # 31 h default: due in 1 h
+        self.book({n: {'MILK': [[last, 'o-' + n]]} for n in ('가씨', '나씨', '다씨', '라씨')})
+        self.agree('가씨', '나씨', '라씨')
+        self.call(op='opt_out', customer='라씨')
+        self.m.inv = {'units': [], 'restock': {'open': True, 'opens_at': T0}}
+        d = self.call(op='due')
+        self.assertEqual([(b['sku'], b['qty'], b['customers']) for b in d['buy']], [('MILK', 2, 2)], d)   # 다씨 no consent, 라씨 stopped
+        self.assertEqual(d['hours'], 6)
+        self.m.inv = {'units': [MILK, dict(MILK, unit='u7')], 'restock': {'open': True, 'opens_at': T0}}
+        self.quote('MILK', 'A', 26000)
+        r = self.call(op='restocked', sku='MILK')
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(sorted(p['customer'] for p in r['picked'] if p['why'] == 'repurchase'), ['가씨', '나씨'])
+        s = self.shout()
+        self.assertEqual([(e['sku'], e['qty'], sorted(e['customers'])) for e in s['predict']], [('MILK', 2, ['가씨', '나씨'])])
+        self.assertEqual(s['predict'][0]['price'], 24700)               # 26,000 - 5%, over the floor 22,644
+        self.assertEqual(self.call(op='due')['buy'], [])                # kept: not bought again for the same round
+        n = self.call(op='notice', customer='가씨')
+        self.assertIn('하나 챙겨 뒀어요', n['notice'])
+        self.assertIn('단골가 A등급 24,700크레딧', n['notice'])
+        self.assertEqual(n['offers'][0]['price'], 24700)
+        self.assertGreaterEqual(n['offers'][0]['price'], n['offers'][0]['floor'])
+        for other in ('사실', '다른 가게', '에서 사'):
+            self.assertNotIn(other, n['notice'])
+        self.assertIsNone(self.call(op='notice', customer='다씨')['notice'])     # no consent: nothing kept
+        a = self.call(op='announce')
+        self.assertIn('@가씨님', a['text']); self.assertIn('다시 찾으실 때쯤이라 하나 챙겨 뒀어요', a['text'])
+        self.assertNotIn('다씨', a['text']); self.assertNotIn('라씨', a['text'])
+
+    def test_due_keeps_held_stock_first_and_buys_only_the_rest(self):
+        last = T0 - 30 * 3600
+        self.book({n: {'MILK': [[last, 'o-' + n]]} for n in ('가씨', '나씨', '다씨')})
+        self.agree('가씨', '나씨', '다씨')
+        self.m.inv = {'units': [MILK], 'restock': {'open': False}}
+        d = self.call(op='due')
+        self.assertEqual(d['kept_from_stock'], 1)
+        self.assertEqual([(b['sku'], b['qty']) for b in d['buy']], [('MILK', 2)])
+        self.assertLessEqual(sum(b['qty'] for b in d['buy']) + d['kept_from_stock'], 3)   # never more than who waits
+        d = self.call(op='due')                                       # the kept unit is promised: not kept twice
+        self.assertEqual((d['kept_from_stock'], [(b['sku'], b['qty']) for b in d['buy']]), (0, [('MILK', 2)]))
+
+    def test_due_uses_the_customers_own_interval(self):
+        self.book({'가씨': {'MILK': [[T0 - 19 * 3600, 'a'], [T0 - 9 * 3600, 'b']]},     # every 10 h: due in 1 h
+                   '나씨': {'MILK': [[T0 - 9 * 3600, 'c']]}})                           # 31 h: not yet
+        self.agree('가씨', '나씨')
+        self.m.inv = {'units': [], 'restock': {'open': False}}
+        d = self.call(op='due')
+        self.assertEqual([(b['sku'], b['customers']) for b in d['buy']], [('MILK', 1)], d)
+        self.assertEqual(self.ns['rep_interval'](self.shout(), json.loads(Path('logs/contact-book.json').read_text()),
+                                                 '나씨', 'MILK'), (31 * 3600, 'default'))   # one gap of another customer: too few
+
+    def test_stats_cut_n_when_cost_left_passes_sales(self):
+        self.agree('가씨')
+        s = self.shout()
+        s['predict'] = [{'ts': T0 - 40 * 3600, 'sku': 'MILK', 'qty': 2, 'customers': ['가씨'], 'cost': 20000, 'price': 24700}]
+        Path('shoutout.json').write_text(json.dumps(s), encoding='utf-8')
+        st = self.call(op='stats')
+        self.assertEqual((st['predicted'], st['bought'], st['cost_left'], st['n_hours']), (1, 0, 40000, 4))
+        self.m.inv = {'units': [], 'restock': {'open': False}}
+        self.assertEqual(self.call(op='due')['hours'], 4)            # once per 6 h
+        self.at(T0 + 7 * 3600)
+        self.book({'가씨': {'MILK': [[T0 + 3600, 'x']]}})          # the customer bought it: sold 24,700 > 20,000 left
+        st = self.call(op='stats')
+        self.assertEqual((st['bought'], st['cost_left'], st['n_hours']), (1, 20000, 4))
+
+    def test_regular_offer_never_under_the_floor(self):
+        self.m.inv = {'units': [MILK], 'restock': {'open': False}}
+        self.quote('MILK', 'A', 22700)                  # 5% under would be 21,560: the floor 22,644 stands
+        o = self.ns['regular_offer'](self.kit, self.m.inv, 'MILK', T0)
+        pc = self.ns['_checkout']()
+        fl = pc['floor_price'](pc['_cost'](MILK['cost']), False)
+        self.assertEqual((o['price'], o['floor']), (fl, fl))
+        self.assertGreater(fl, int(22700 * 0.95))
+        self.assertIsNone(self.ns['regular_offer'](self.kit, {'units': []}, 'MILK', T0))
+
+    def test_repurchase_notice_once_a_day(self):
+        self.book({'가씨': {'MILK': [[T0 - 30 * 3600, 'a']], 'RICE': [[T0 - 30 * 3600, 'b']]}})
+        self.agree('가씨')
+        self.m.inv = {'units': [MILK, RICE], 'restock': {'open': False}}
+        self.assertEqual(self.call(op='due')['kept_from_stock'], 2)
+        n1 = self.call(op='notice', customer='가씨')['notice']
+        self.assertEqual(n1.count('챙겨 뒀어요'), 1)
+        self.assertIsNone(self.call(op='notice', customer='가씨')['notice'])     # the other one: tomorrow
+        self.at(T0 + 86400 + 60)
+        self.assertEqual(self.call(op='notice', customer='가씨')['notice'].count('챙겨 뒀어요'), 1)
 
     def test_contact_is_saved_beside_the_ledger_and_never_echoed(self):
         self.call(op='want', customer='진주댁', sku='MILK', name='흰우유 1L')
@@ -792,6 +935,137 @@ class Live(unittest.TestCase):
     def test_anonymous_and_other_shops_ignored(self):
         self.assertTrue(self.call(op='want', customer='a person in your app', sku='MILK')['anonymous'])
         self.assertTrue(self.call(op='notice', customer="did not say who it is")['anonymous'])
+
+    # --- one persuasion after the first no (대표님 12/1 18:57): the five raw refusals of messages.jsonl
+
+    RAW = {   # task id: (the customer's refusal, word for word)
+        '9222b26f': '된장 안내 고맙슈. 우리 집엔 3kg 두 개는 너무 많아서 이번엔 안 살게유. 청국장은 C등급이라 그것도 괜찮습니다.',
+        '2976660a': '20kg은 저희 둘이 먹기엔 너무 많아서 안 살게요. 계란도 C등급에 기한이 짧아 이번엔 됐습니다. '
+                    '소포장 쌀 재고가 있으면 B등급 이상인지와 가격, 기한부터 알려주세요.',
+        '17e30145': '청국장은 12개 묶음에 C등급이고 기한이 얼마 안 남아서 이번엔 안 살게요. 커피도 아직 결제서는 괜찮습니다. 감사합니다.',
+        '7a020c0b': '쌀국수 12개는 가격이 예상보다 높고 등급도 확인이 안 돼서 이번엔 안 살게요. 면류 중 더 소량이고 합리적인 상품이 '
+                    '있으면 상품명·규격, 등급과 남은 기한, 가격을 먼저 알려주세요. 티슈나 과자도 문의드렸는데 재고가 있으면 같이 알려주세요.',
+        'f92a445a': '사과 5kg은 저희 둘이 먹기엔 많고 가격도 예상보다 높아 이번에는 사지 않겠습니다. 감사합니다.',
+    }
+    DAY = 86400
+
+    def shop(self):
+        u = lambda unit, sku, name, cost, grade, days: {'unit': unit, 'sku': sku, 'name': name, 'kind': 'food',
+                                                          'cost': cost, 'grade': grade, 'expires_at': T0 + days * self.DAY}
+        units = [u('d1', 'DOEN', '전통된장 3kg×2개', 12000, 'B', 15), u('c1', 'CHUNG', '담양 생 청국장 170g×12개', 15000, 'C', 1.5),
+                 u('c2', 'CHUNG2', '청국장 170g×3개', 4000, 'B', 6), u('r1', 'RICE20', '백진주쌀 20kg', 40000, 'B', 30),
+                 u('r2', 'RICE5', '씻어나온쌀 5kg', 9000, 'B', 30), u('e1', 'EGGC', '계란 20구', 3000, 'C', 1),
+                 u('e2', 'EGGB', '무항생제 계란 20구', 4200, 'B', 9), u('n1', 'NOOD', '쌀국수12개', 18000, 'B', 12),
+                 u('a1', 'APPLE', '사과5kg', 16000, 'C', 1.2)]
+        for sku, g, p in (('DOEN', 'B', 17925), ('CHUNG', 'C', 23925), ('CHUNG2', 'B', 7800), ('RICE20', 'B', 59000),
+                          ('RICE5', 'B', 14600), ('EGGC', 'C', 4100), ('EGGB', 'B', 7200), ('NOOD', 'B', 27675),
+                          ('APPLE', 'C', 23381)):
+            self.quote(sku, g, p)
+        self.m.inv = {'units': units, 'restock': {'open': False}}
+
+    def decline(self, case, sku, unit=None, price=None, customer='손님가-0001'):
+        return self.call(op='declined', customer=customer, sku=sku, unit=unit, price=price, last_message=self.RAW[case])
+
+    def floor(self, cost):
+        pc = self.ns['_checkout']()
+        return pc['floor_price'](pc['_cost'](cost), False)
+
+    def test_reasons_of_the_five_raw_refusals(self):
+        r = self.ns['decline_reasons']
+        self.assertEqual(r(self.RAW['9222b26f']), ['qty', 'grade'])
+        self.assertEqual(r(self.RAW['2976660a']), ['price', 'qty', 'grade'])   # '가격' in the small-rice question
+        self.assertEqual(r(self.RAW['17e30145']), ['grade'])
+        self.assertEqual(r(self.RAW['7a020c0b']), ['price', 'qty', 'grade'])
+        self.assertEqual(r(self.RAW['f92a445a']), ['price', 'qty'])
+        self.assertEqual(r('그냥 안 살게요'), ['other'])
+        self.assertEqual(r('그냥 안 살게요', 'price'), ['price'])
+
+    def test_9222b26f_doenjang_too_much_says_the_long_date_and_per_piece(self):
+        self.shop()
+        d = self.decline('9222b26f', 'DOEN', 'd1', 17925)
+        self.assertTrue(d['ok'] and d['persuade'], d)
+        self.assertIn('나눠 드셔도 넉넉해요', d['say_hint'])                 # 15 days left: the strength the agent never said
+        self.assertIn('2개 묶음이라 하나에 8,962크레딧꼴', d['say_hint'])
+        self.assertIsNone(d['offer'])                                       # no price reason: no price cut
+
+    def test_2976660a_rice_too_much_offers_the_smaller_rice_and_the_egg_a_better_grade(self):
+        self.shop()
+        d = self.decline('2976660a', 'RICE20', 'r1', 59000)
+        self.assertIn('RICE5', [a['sku'] for a in d['alternatives']], d)
+        self.assertIn('대신 쌀5kg B등급', d['say_hint'])
+        e = self.decline('2976660a', 'EGGC', 'e1', 4100)
+        self.assertEqual(e['alternatives'][0]['sku'], 'EGGB', e)            # a better grade first
+        self.assertEqual(e['alternatives'][0]['grade'], 'B')
+        self.assertIn('지금 C등급', e['say_hint'])
+
+    def test_17e30145_chunggukjang_grade_and_date_names_them_and_a_better_one(self):
+        self.shop()
+        d = self.decline('17e30145', 'CHUNG', 'c1', 23925)
+        self.assertEqual(d['reasons'], ['grade'])
+        self.assertEqual(d['item']['grade'], 'C')
+        self.assertEqual(d['alternatives'][0]['sku'], 'CHUNG2', d)
+        self.assertIn('지금 C등급', d['say_hint'])
+        self.assertIn('청국장', d['say_hint'].split('대신', 1)[1])
+
+    def test_7a020c0b_noodle_price_reoffer_at_or_over_the_floor(self):
+        self.shop()
+        d = self.decline('7a020c0b', 'NOOD', 'n1', 27675)
+        o = d['offer']
+        self.assertEqual(o['unit'], 'n1')
+        self.assertLess(o['price'], 27675)
+        self.assertGreaterEqual(o['price'], self.floor(18000))
+        self.assertGreaterEqual(o['price'], 18000)                         # never under cost
+        self.assertIn(f"{o['price']:,}크레딧으로 다시 드릴 수 있어요", d['say_hint'])
+
+    def test_f92a445a_apple_price_and_amount(self):
+        self.shop()
+        d = self.decline('f92a445a', 'APPLE', 'a1', 23381)
+        self.assertGreaterEqual(d['offer']['price'], self.floor(16000))
+        self.assertLess(d['offer']['price'], 23381)
+        self.assertIn('1kg에', d['say_hint'])
+
+    def test_second_no_closes_with_consent_once_and_never_pushes_a_third_time(self):
+        self.shop()
+        self.assertTrue(self.decline('f92a445a', 'APPLE', 'a1', 23381)['persuade'])
+        c2 = self.decline('f92a445a', 'APPLE', 'a1', 23381)
+        self.assertFalse(c2['persuade'])
+        self.assertTrue(c2['close'])
+        self.assertIn('무리해서 권하지 않을게요', c2['say'])
+        self.assertIn('입고·할인·다시 살 때 알려 드려도 될까요?', c2['say'])   # the consent line (A2)
+        c3 = self.decline('f92a445a', 'APPLE', 'a1', 23381)
+        self.assertTrue(c3['close'])
+        self.assertNotIn('될까요', c3['say'])                              # asked once
+        self.assertNotIn('offer', c3)
+        self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['persuade'])   # another item: its own once
+        self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['close'])
+        self.at(T0 + 4 * self.DAY)                                         # past PERSUADE_TTL: a new visit, a new once
+        self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['persuade'])
+
+    def test_price_offer_never_under_the_floor_and_none_on_clearance(self):
+        self.shop()
+        fl = self.floor(18000)
+        d = self.decline('7a020c0b', 'NOOD', 'n1', fl + 5, customer='다른손-0002')
+        self.assertNotIn('offer', {k: v for k, v in d.items() if v}, d)    # 8% of a price at the floor: no room
+        self.assertTrue(d['at_floor'])
+        self.assertIn('가장 낮은 값', d['say_hint'])
+        q = json.loads(Path('logs/quotes.json').read_text(encoding='utf-8'))   # a cash-out quote (under cost, approved)
+        q['APPLE|C'] = {'price': 9000, 'ts': T0, 'by': 'cashout', 'floor': 9000}
+        Path('logs/quotes.json').write_text(json.dumps(q), encoding='utf-8')
+        d = self.decline('f92a445a', 'APPLE', 'a1', 9000, customer='또다른-0003')
+        self.assertEqual(d['item']['price'], 9000, d)
+        self.assertIsNone(d.get('offer'), d)                            # its price stands: no cut under it
+
+    def test_declined_anonymous_and_logged(self):
+        self.shop()
+        d = self.call(op='declined', customer='a person in your app', sku='APPLE', last_message=self.RAW['f92a445a'])
+        self.assertTrue(d['persuade'], d)
+        self.assertFalse(self.call(op='declined', customer='x', last_message='비싸요')['ok'])   # no sku
+        self.sale('o9')
+        self.decline('f92a445a', 'APPLE', 'a1', 23381, customer='산손님-0004')
+        self.call(op='bought', customer='산손님-0004', sku='APPLE', name='사과5kg', order='o9')
+        rows = [json.loads(l) for l in Path('logs/persuade.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([r['step'] for r in rows], ['reoffer', 'reoffer', 'sold'])
+        self.assertEqual(rows[-1]['customer'], '산손님-0004')
 
 
 def dry_run():

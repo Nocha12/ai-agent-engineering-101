@@ -639,7 +639,77 @@ def cash_on(qb, off=None):
     return names and not (off and os.path.exists(off))
 
 
-def requote_plan(qb, inv, quotes, settles, now, on=True):
+# --- 주력품 (12/1 benchmark-1201 3-1·4절; 브리프 C·D). The market's top 12 SKUs are 77% of its sales; the top shops lead
+# with them and price them by the list price (jiseokkk 쌀 5kg 17,900 = 86% of list, 33-45 a day), we priced them at the
+# market median (64%). C: an A·B grade of a CORE_PRICE kind is quoted at the list price x CORE_STEPS[step] (never under
+# its floor); the step goes up after CORE_MOVE sales at it and down after CORE_MOVE noes (a checkout issued at it and not
+# paid within CORE_MISS_AFTER: a no or no answer). D: those kinds lead the forum post; a clearance line is its last one.
+CORE_WORDS = ('쌀', '계란', '배추김치', '총각김치', '김치', '취나물', '둥굴레차', '고등어', '시금치', '부추', '쌈채소', '실큰두부',
+              '두부', '삼겹살')
+CORE_PRICE_WORDS = ('쌀', '계란', '배추김치', '총각김치', '김치', '취나물', '둥굴레차')
+CORE_STEPS = (0.70, 0.75, 0.80)
+CORE_GRADES = ('A', 'B')
+CORE_FILE = 'core-price.json'      # logs/: {sku: {'step', 'since'}}
+CORE_MISS_AFTER = 1800
+CORE_MOVE = 2
+CORE_TAIL = 2 << 20                # bytes of checkouts.jsonl / sales.jsonl read for the step
+
+
+def core_kind(name):
+    w = dn_word(name or '')
+    return w if w in CORE_WORDS else None
+
+
+def core_price_kind(name):
+    w = dn_word(name or '')
+    return w if w in CORE_PRICE_WORDS else None
+
+
+def core_steps(state, inv, issued, settled, now):
+    """Move each held CORE_PRICE SKU's step (pure; returns [(sku, old, new, sold, missed)] of the moves). issued: rows
+    {'order', 'sku', 'grade', 'ts'} of checkouts we issued; settled: the orders paid."""
+    moves = []
+    held = {u.get('sku') for u in inv.get('units') or [] if isinstance(u, dict) and u.get('sku')
+            and core_price_kind(u.get('name'))}
+    for sku in sorted(held):
+        st = state.get(sku) if isinstance(state.get(sku), dict) else None
+        if st is None or type(st.get('step')) is not int or not 0 <= st['step'] < len(CORE_STEPS):
+            st = state[sku] = {'step': 0, 'since': now}
+        mine = [r for r in issued if r.get('sku') == sku and r.get('grade') in CORE_GRADES
+                and isinstance(r.get('ts'), (int, float)) and r['ts'] >= _num0(st.get('since'))]
+        sold = sum(1 for r in mine if r.get('order') in settled)
+        missed = sum(1 for r in mine if r.get('order') not in settled and now - r['ts'] >= CORE_MISS_AFTER)
+        old = st['step']
+        new = max(0, old - 1) if missed >= CORE_MOVE else min(len(CORE_STEPS) - 1, old + 1) if sold >= CORE_MOVE else old
+        if new == old:                               # no move; at 70% or 80% already the count starts again
+            if missed >= CORE_MOVE or sold >= CORE_MOVE:
+                st['since'] = now
+            continue
+        st['step'], st['since'] = new, now
+        moves.append((sku, old, st['step'], sold, missed))
+    return moves
+
+
+def core_prices(state, inv):
+    """{sku: list price x its step's share} for the held CORE_PRICE SKUs with a list price."""
+    out = {}
+    for u in inv.get('units') or []:
+        if not isinstance(u, dict) or not u.get('sku') or not core_price_kind(u.get('name')):
+            continue
+        lp = u.get('list_price')
+        if isinstance(lp, bool) or not isinstance(lp, (int, float)) or lp <= 0:
+            continue
+        st = state.get(u['sku']) if isinstance(state.get(u['sku']), dict) else {}
+        k = st.get('step') if type(st.get('step')) is int and 0 <= st.get('step') < len(CORE_STEPS) else 0
+        out[u['sku']] = int(round(lp * CORE_STEPS[k])) // 10 * 10
+    return out
+
+
+def _num0(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+
+
+def requote_plan(qb, inv, quotes, settles, now, on=True, core=None):
     """{sku: {grade: new price}} for the grades we hold whose quote is missing or above max(floor, 24 h median).
     Cash-out (11/27): when that grade's soonest unit has CASH_HOURS or less left and the 24 h median (none: the
     CASH_SPAN2 one) is under the floor but at least CASH_SHARE of it, the entry is {'price': p, 'floor': p} with p
@@ -663,6 +733,14 @@ def requote_plan(qb, inv, quotes, settles, now, on=True):
             fl = int(st['floors'][g])
             ev = int((st.get('even') or st['floors']).get(g, fl))   # break-even: cash-out starts under it, not under the profit floor
             old = qb['quote_floor'](quotes, sku, g, now) if 'quote_floor' in qb else None
+            lp = core.get(sku) if isinstance(core, dict) and g in CORE_GRADES and old is None else None
+            if lp is not None:                       # 주력품 A·B (12/1 C): the list price share, never under the floor
+                target = max(fl, lp)
+                fit = qb['quote_fit'](work, sku, g, target, fl, now)
+                if have is None or fit != have:
+                    plan.setdefault(sku, {})[g] = target
+                    work[f'{sku}|{g}'] = {'price': fit, 'ts': now, 'by': 'forum_menu'}
+                continue
             if med is None and cmed is None:
                 if old is not None:                  # a cash-out quote with no median behind it any more: taken back
                     plan.setdefault(sku, {})[g] = {'price': fl, 'revoke': True}
@@ -842,6 +920,13 @@ grade's shown price for every unit of it, so it names no unit (unit, until None)
                 lead.append(it)
     order = lead + [it for it in order if all(it is not x for x in lead)]
     low = lambda it: it[0][0] == -1 or it[7] not in LEAD_GRADES
+    # 12/1 D (benchmark-1201 4·5절): a customer reads the first 160 characters. 주력품 A·B lines first, then the other
+    # A·B lines, then one clearance line as the last item (room kept for it), then C lines (LOW_MAX still one).
+    is_core = lambda it: bool(core_kind(it[5]) or core_kind(it[4]))
+    order = ([it for it in order if not low(it) and is_core(it)] + [it for it in order if not low(it) and not is_core(it)]
+             + [it for it in order if it[0][0] == -1] + [it for it in order if low(it) and it[0][0] != -1])
+    clr = next((it for it in order if it[0][0] == -1), None)
+    keep = len(' · ' + clr[4]) if clr is not None and len(clr[4]) + 1 + len(TAIL) <= room else 0
     lows = 0
     for it in order:
         if it[5] in seen:                          # one line per name (r3 I2: by the shown name, never a cut of it)
@@ -851,7 +936,7 @@ grade's shown price for every unit of it, so it names no unit (unit, until None)
             if it is None:
                 continue
         add = (' ' if not chosen else ' · ') + it[4]
-        if len(text) + len(add) + len(TAIL) > room:
+        if len(text) + len(add) + len(TAIL) + (keep if not low(it) else 0) > room:
             continue
         text += add
         chosen.append(it[3])
@@ -1150,7 +1235,8 @@ class Menu:
         self.refresh_settles(now)
         qpath = self.dir / 'logs' / 'quotes.json'
         quotes = self.qb['quotes_load'](str(qpath))
-        plan = requote_plan(self.qb, inv, quotes, self.settles, now, cash_on(self.qb, str(self.dir / CASH_OFF)))
+        core = self.core_update(inv, now)
+        plan = requote_plan(self.qb, inv, quotes, self.settles, now, cash_on(self.qb, str(self.dir / CASH_OFF)), core)
         changed = apply_plan(self.qb, qpath, inv, plan, now) if plan else {}
         quotes = self.qb['quotes_load'](str(qpath))
         failed, posted = {}, []
@@ -1182,6 +1268,48 @@ class Menu:
                'post': (body.get('id') or body.get('post')) if isinstance(body, dict) else None}
         self._write(row)
         return row
+
+    def _tail_rows(self, name):
+        try:
+            with open(self.dir / 'logs' / name, 'rb') as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - CORE_TAIL))
+                data = f.read().decode('utf-8', 'replace')
+        except OSError:
+            return []
+        out = []
+        for line in data.splitlines():
+            try:
+                r = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(r, dict):
+                out.append(r)
+        return out
+
+    def core_update(self, inv, now):
+        """12/1 C: move the core steps from our own checkouts and sales, save them, return {sku: price}. {} when the
+        step file cannot be written (prices then stay on the median rule)."""
+        path = self.dir / 'logs' / CORE_FILE
+        try:
+            state = json.loads(path.read_text(encoding='utf-8'))
+            state = state if isinstance(state, dict) else {}
+        except (OSError, ValueError):
+            state = {}
+        issued = [r for r in self._tail_rows('checkouts.jsonl') if r.get('event') == 'issued']
+        settled = {r.get('checkout_order') for r in self._tail_rows('sales.jsonl') if r.get('checkout_order')}
+        moves = core_steps(state, inv, issued, settled, now)
+        try:
+            tmp = f'{path}.{os.getpid()}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(state, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            return {}
+        for sku, old, new, sold, missed in moves:
+            self._write({'ts': now, 'core_step': sku, 'from': CORE_STEPS[old], 'to': CORE_STEPS[new], 'sold': sold,
+                         'missed': missed})
+        return core_prices(state, inv)
 
     def loop(self, stop):
         stop.wait(60)                              # let the kit finish starting

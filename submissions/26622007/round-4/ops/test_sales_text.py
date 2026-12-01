@@ -90,7 +90,7 @@ class Replies(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('rs_logic', HERE / 'restock_shoutout' / 'logic.py')
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        self.assertTrue(m.ASK_CONTACT.startswith('지금은 이 물건이 없어요. 들어오면 먼저 알려 드릴게요.'))
+        self.assertTrue(m.ASK_CONTACT.startswith('지금은 이 물건이 없어요. 들어오면 먼저 알려 드려도 될까요?'))
         src = (HERE / 'restock_shoutout' / 'logic.py').read_text(encoding='utf-8')
         import re
         says = re.findall(r"(?:say=|'say': )f?'([^']*)'", src) + [m.ASK_CONTACT]
@@ -98,7 +98,8 @@ class Replies(unittest.TestCase):
         for say in says:                                     # review s3 I1/M7: no restock promise, one voice
             for s in ('들여놓', '입고 때', '연락드릴게요', '재고가 없어요'):
                 self.assertNotIn(s, say)
-        self.assertIn('포럼에서 쓰시는 이름', m.ASK_CONTACT)        # a market contact, as op contact accepts
+        self.assertNotIn('포럼에서 쓰시는 이름', m.ASK_CONTACT)     # 12/1: their own name is the forum name; consent only
+        self.assertIn("'그만'", m.ASK_CONTACT)
         self.assertNotIn('연락처(', m.ASK_CONTACT)
 
     def test_tool_notes_carry_no_banned_words(self):          # review s3 I3: tool text the model reads each call

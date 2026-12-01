@@ -12,13 +12,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 NAME = 'restock_shoutout'
 DESCRIPTION = ('품절로 못 산 손님·단골을 기억했다가 실제로 입고되면 포럼 입고 공지(공급 창당 1개)와 다음 방문 때 한 줄 안내를 만듭니다. '
-               'want의 say는 연락처를 묻고, 손님이 준 연락처(포럼 이름)는 op contact로 대기 명단에 저장해 입고 때 먼저 알린 뒤 지웁니다. '
-               'args {op: want|contact|bought|opt_out|restocked|announce|notice, customer, sku, name, qty, price, prices({등급: 가격}), contact, last_message, order, force, dry_run}. '
+               'want의 say는 알림 동의를 묻고(이름은 다시 묻지 않음) 손님 답은 op consent {customer, answer: yes|no}로 저장합니다. '
+               'bought는 정산 뒤 붙일 동의 한 줄(consent_ask, 7일에 한 번)을 줍니다. due는 동의한 손님 중 N시간 안에 다시 살 차례인 품목(손님 1명당 1개), '
+               'stats는 예측 매입 결과입니다. declined는 손님이 물건을 거절했을 때 한 번만 다시 권할 사실(하한 이상 가격·기한·개당 값·대안)을 주고, 두 번째 거절이면 끝맺음과 동의 한 줄을 줍니다. '
+               'args {op: want|contact|consent|ask|bought|opt_out|restocked|announce|notice|due|stats|declined, customer, sku, unit, name, qty, price, prices({등급: 가격}), contact, answer, reason, last_message, order, force, dry_run}. '
                'restocked는 등급별 안내가(check_item_inventory의 price)가 있으면 그 값으로 알리고, 없는 등급만 준 가격을 안내가로 정합니다. '
                'price는 모든 등급에 같은 숫자 하나, 등급마다 다르면 prices {등급: 가격}. prices에 없는 등급은 다른 등급 가격을 물려받지 않고 unpriced로 돌려줍니다.')
 PERMISSION = {'network': ['market.ourolabs.ai'], 'write': ['shoutout.json', 'shoutout.json.tmp', 'shoutout.test.json', 'shoutout.test.json.tmp',
                         'waitlist.json', 'waitlist.json.tmp', 'waitlist.test.json', 'waitlist.test.json.tmp', 'logs/lost_deals.jsonl', 'logs/lost_deals.test.jsonl',
-                        'logs/quotes.json', 'logs/quotes.json.tmp', 'logs/quotes.test.json', 'logs/quotes.test.json.tmp'],
+                        'logs/quotes.json', 'logs/quotes.json.tmp', 'logs/quotes.test.json', 'logs/quotes.test.json.tmp',
+                        'logs/persuade.jsonl', 'logs/persuade.test.jsonl'],
               'identity': ['shop'], 'timeout': 30}
 
 

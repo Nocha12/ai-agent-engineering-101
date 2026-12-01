@@ -18,7 +18,7 @@ def test(run, kit):
     try:
         assert run({'op': 'want', 'customer': 'a person in your app', 'sku': 'MILK', '_inventory': empty}, kit)['anonymous']
         r = run({'op': 'want', 'customer': jin, 'sku': 'MILK', 'qty': 2, 'price': 15000, '_inventory': empty, '_now': t0}, kit)
-        assert r['ok'] and r['ask_contact'] and '포럼에서 쓰시는 이름' in r['say'] and '들어오면 먼저 알려 드릴게요' in r['say'] and '연락처(' not in r['say'], r
+        assert r['ok'] and r['ask_contact'] and '포럼에서 쓰시는 이름' not in r['say'] and '들어오면 먼저 알려 드려도 될까요' in r['say'] and '연락처(' not in r['say'], r
         bad = run({'op': 'contact', 'customer': jin, 'sku': 'MILK', 'contact': '010-1234-5678', '_inventory': empty, '_now': t0}, kit)
         assert not bad['ok'] and not bad['saved'] and '010' not in str(bad), bad      # out-of-market contact: not stored, not echoed
         r = run({'op': 'contact', 'customer': jin, 'sku': 'MILK', 'contact': '@우유사랑-1a2b', '_inventory': empty, '_now': t0}, kit)
@@ -231,6 +231,19 @@ def test(run, kit):
         for asked, name, ok in (('그릭요거트 450g', '후디스 그릭요거트 플레인 450g 2개', False), ('그릭요거트', '후디스 그릭요거트 플레인 450g 2개', True),
                                 ('무', '무농약 콩나물 500g', False), ('쌀', '백진주쌀 20kg', True), ('계란', '[크기실패없는] 감자 5kg(대/계란크기)', True)):
             assert same(asked, 'GX', name) is ok, (asked, name)
+        # 12/1 contact book: consent, then one unit per consented customer due to buy again; nothing for the others
+        for f in ('shoutout.test.json', 'waitlist.test.json'):
+            if os.path.exists(f):
+                os.remove(f)
+        last = t0 - 30 * 3600
+        book = {'buys': {n: {'MILK': [[last, 'o-' + n]]} for n in ('가씨', '나씨', '다씨')}}
+        assert run({'op': 'consent', 'customer': '가씨', 'answer': 'yes', '_now': t0}, kit)['consent']
+        assert run({'op': 'consent', 'customer': '나씨', 'answer': 'yes', '_now': t0}, kit)['consent']
+        assert run({'op': 'consent', 'customer': '나씨', 'answer': 'no', '_now': t0}, kit)['opt_out']
+        d = run({'op': 'due', '_book': book, '_inventory': empty, '_now': t0}, kit)
+        assert [(b['sku'], b['qty']) for b in d['buy']] == [('MILK', 1)], d          # 나씨 stopped, 다씨 never agreed
+        r = run({'op': 'bought', 'customer': '다씨', 'sku': 'MILK', 'order': 'o1', '_sales': sales, '_now': t0}, kit)
+        assert '알려 드려도 될까요' in r['consent_ask'], r
         return 'ok'
     finally:
         for f in ('shoutout.test.json', 'waitlist.test.json', 'logs/quotes.test.json'):

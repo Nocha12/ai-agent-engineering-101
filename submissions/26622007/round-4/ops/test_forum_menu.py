@@ -1065,8 +1065,8 @@ class Clearance(unittest.TestCase):
         finally:
             fm.clear_item = real
         self.assertEqual(skus[:2], [RICE, TEA])           # 30 h and 300 h first (in the old order between them)
-        self.assertEqual(skus[2], 'G5c96ee78')             # the 4 h clearance line is still in the post, right after
         self.assertIn(EGG, skus)                           # the 9 h line is not long: it keeps its old place
+        self.assertEqual(skus[-1], 'G5c96ee78')            # 12/1 D: the 4 h clearance line is the last one of the post
         self.assertTrue(text.startswith('[노차네 구멍가게(nocha12) 지금 재고]'), text)   # 11/27 12:40: rice B leads
         cl = fm.clearance(inv['units'][0], None, NOW)
         self.assertIn(f"C{cl['price']:,}(~", text)         # clearance price unchanged
@@ -1078,7 +1078,7 @@ class Clearance(unittest.TestCase):
                          unit('r1', RICE, '2026년 햅쌀 국산 백미 쌀 2kg', 'B', 3000, exp=NOW + 8 * 3600)]}
         q = {f'{RICE}|B': {'price': 4700, 'ts': NOW, 'by': 'x'}}
         text, skus = fm.build_text(QB, inv, q, settles(MARKET_SETTLES), NOW, 0)
-        self.assertEqual(skus, [EGG, RICE])                # nothing 10 h+: clearance first as before
+        self.assertEqual(skus, [RICE, EGG])                # 12/1 D: the core B rice first, the clearance egg last
 
     def test_no_clearance_keeps_the_old_header(self):
         text, _ = fm.build_text(QB, INV, Text.QUOTES, settles(MARKET_SETTLES), NOW, 0)
@@ -1138,11 +1138,11 @@ class Lead(unittest.TestCase):
             unit('e1', EGG, '한계란 난각번호 1번 계란 무항생제 유정란 20구', 'C', 5000, exp=NOW + 300 * 3600)]}
         q = {f'{RICE}|B': {'price': 4700, 'ts': NOW, 'by': 'x'}, f'{EGG}|C': {'price': 7000, 'ts': NOW, 'by': 'x'}}
         text, skus = fm.build_text(QB, inv, q, settles(MARKET_SETTLES), NOW, 0)
-        # no A·B 24 h+ line: the 06:40 rule as before (clearance 15 h and 20 h first), header as before
-        self.assertEqual(skus[:2], [self.CITR, RICE])      # 11/27 18:10: one C·떨이 line (citrus), then the B rice
+        # 12/1 D: the B rice (core) first; one C·떨이 line (citrus) as the post's last item; header follows the rice
+        self.assertEqual(skus[:2], [RICE, self.CITR])
         self.assertNotIn(self.MACK, skus)
         self.assertNotIn(EGG, skus)
-        self.assertTrue(text.startswith('[노차네 구멍가게(nocha12) 떨이·기한 임박]'), text)
+        self.assertTrue(text.startswith('[노차네 구멍가게(nocha12) 지금 재고]'), text)
 
     def test_undated_ab_line_leads(self):
         inv = {'units': self.clear_units() + [dict(unit('t1', TEA, '동서 둥굴레차 50T 60g', 'A', 1800), expires_at=None)]}
@@ -1307,6 +1307,81 @@ class ForumUnits(unittest.TestCase):
             r = FakeMenu(d, inv=self.inv()).once()
             self.assertTrue(r['ok'], r)
             self.assertEqual(list(Path(d, 'logs').glob('*.tmp')), [])
+
+
+class Core(unittest.TestCase):
+    """12/1 브리프 C·D (benchmark-1201 3-1·4·5절): 주력품 A·B are quoted at the list price x 70/75/80% (never under the
+    floor), the step moves on our own sales and noes, and core lines lead the post with one clearance line last."""
+    LP = {'list_price': 20900}
+
+    def rice(self, u='r1', grade='B', cost=9000, hours=300):
+        return dict(unit(u, RICE, '2026년 햅쌀 국산 백미 쌀 5kg', grade, cost, exp=NOW + hours * 3600), **self.LP)
+
+    def test_kinds(self):
+        self.assertEqual(fm.core_price_kind('2026년 햅쌀 국산 백미 쌀 5kg'), '쌀')
+        self.assertEqual(fm.core_price_kind('동서 둥굴레차 50T 60g'), '둥굴레차')
+        self.assertIsNone(fm.core_price_kind('쌀국수12개'))
+        self.assertIsNone(fm.core_price_kind('신선 고등어 2마리'))          # core for the post order, not for C prices
+        self.assertEqual(fm.core_kind('신선 고등어 2마리'), '고등어')
+
+    def test_steps_up_on_two_sales_down_on_two_noes(self):
+        inv = {'units': [self.rice()]}
+        st = {}
+        self.assertEqual(fm.core_steps(st, inv, [], set(), NOW), [])
+        self.assertEqual(st[RICE], {'step': 0, 'since': NOW})
+        self.assertEqual(fm.core_prices(st, inv), {RICE: 14630})              # 20,900 x 0.70
+        sold = [{'order': f'o{i}', 'sku': RICE, 'grade': 'B', 'ts': NOW + i} for i in range(2)]
+        self.assertEqual(fm.core_steps(st, inv, sold, {'o0', 'o1'}, NOW + 60), [(RICE, 0, 1, 2, 0)])
+        self.assertEqual(fm.core_prices(st, inv), {RICE: 15670})              # x 0.75
+        late = [{'order': 'n1', 'sku': RICE, 'grade': 'B', 'ts': NOW + 100}, {'order': 'n2', 'sku': RICE, 'grade': 'B', 'ts': NOW + 200}]
+        self.assertEqual(fm.core_steps(st, inv, sold + late, {'o0', 'o1'}, NOW + 300), [])   # not 30 min yet
+        self.assertEqual(fm.core_steps(st, inv, sold + late, {'o0', 'o1'}, NOW + 200 + fm.CORE_MISS_AFTER),
+                         [(RICE, 1, 0, 0, 2)])                                 # two noes since the step: down
+        st[RICE] = {'step': 2, 'since': NOW}
+        more = [{'order': f'm{i}', 'sku': RICE, 'grade': 'B', 'ts': NOW + i} for i in range(3)]
+        self.assertEqual(fm.core_steps(st, inv, more, {'m0', 'm1', 'm2'}, NOW + 9), [])   # 80% is the top
+        self.assertEqual(st[RICE], {'step': 2, 'since': NOW + 9})      # ... and the count starts again
+        st[RICE] = {'step': 0, 'since': NOW}
+        noes = [{'order': f'q{i}', 'sku': RICE, 'grade': 'B', 'ts': NOW + i} for i in range(2)]
+        self.assertEqual(fm.core_steps(st, inv, noes, set(), NOW + 9999), [])   # 70% is the bottom
+        yes = [{'order': f'y{i}', 'sku': RICE, 'grade': 'B', 'ts': NOW + 10000 + i} for i in range(2)]
+        self.assertEqual(fm.core_steps(st, inv, noes + yes, {'y0', 'y1'}, NOW + 10009), [(RICE, 0, 1, 2, 0)])   # not stuck
+        c = [{'order': 'c1', 'sku': RICE, 'grade': 'C', 'ts': NOW}, {'order': 'c2', 'sku': RICE, 'grade': 'C', 'ts': NOW}]
+        self.assertEqual(fm.core_steps({}, inv, c, set(), NOW + 9999), [])     # C checkouts do not move it
+
+    def test_requote_list_share_never_under_the_floor_and_c_keeps_the_median_rule(self):
+        inv = {'units': [self.rice(), self.rice('r2', 'C', 9000)]}
+        quotes = {f'{RICE}|B': {'price': 13351, 'ts': NOW, 'by': 'x'}}
+        plan = fm.requote_plan(QB, inv, quotes, settles([(RICE, 'B', 11917)] * 3 + [(RICE, 'C', 9900)] * 3), NOW, True,
+                               {RICE: 14630})
+        self.assertEqual(plan[RICE]['B'], 14630)                              # not the 11,917 median
+        self.assertNotEqual(plan[RICE].get('C'), 14630)
+        dear = {'units': [self.rice(cost=16000)]}
+        floor = QB['stock'](dear, RICE, NOW)['floors']['B']
+        plan = fm.requote_plan(QB, dear, {}, settles([]), NOW, True, {RICE: 14630})
+        self.assertEqual(plan[RICE]['B'], floor)                              # 70% under the floor: the floor
+        self.assertGreater(floor, 16000)
+        plan = fm.requote_plan(QB, inv, {}, settles([(RICE, 'B', 11917)] * 3), NOW, True, None)
+        self.assertEqual(plan[RICE]['B'], max(11917, QB['stock'](inv, RICE, NOW)['floors']['B']))   # no core map: as before
+
+    def test_post_leads_with_core_and_keeps_room_for_one_clearance_line_last(self):
+        tofu = {'category': '식품>야채/과일>신선야채(부패주의)', 'list_price': 3000}
+        names = ['꿀호떡 1kg', '방울토마토 500g', '감귤 4.5kg', '그릭요거트 450g', '바나나 1.2kg', '사과 3kg', '귤 2kg']
+        units = [dict(unit(f'x{i}', f'GOTH{i:05d}', n, 'B', 2000, exp=NOW + 300 * 3600)) for i, n in enumerate(names)]
+        units += [self.rice(), dict(unit('d1', 'G5c96ee78', '정식수입 사토노유키 실큰두부 300g', 'C', 1200, exp=NOW + 4 * 3600), **tofu)]
+        q = {f'GOTH{i:05d}|B': {'price': 3900 + i, 'ts': NOW, 'by': 'x'} for i in range(len(names))}
+        q[f'{RICE}|B'] = {'price': 14630, 'ts': NOW, 'by': 'x'}
+        real = fm.clear_item
+        fm.clear_item = lambda inv_, sku, shown, now, *r: real(inv_, sku, shown, now, *r) if sku == 'G5c96ee78' else None
+        try:
+            text, skus = fm.build_text(QB, {'units': units}, q, settles(MARKET_SETTLES), NOW, 0)
+        finally:
+            fm.clear_item = real
+        self.assertEqual(skus[0], RICE)                                       # the core rice leads
+        self.assertEqual(skus[-1], 'G5c96ee78')                               # the clearance line is the last one
+        self.assertLessEqual(len(text), fm.VIEW)
+        self.assertTrue(text.startswith('[노차네 구멍가게(nocha12) 지금 재고]'), text)
+        self.assertIn('14,630', text[:fm.VIEW])
 
 
 if __name__ == '__main__':

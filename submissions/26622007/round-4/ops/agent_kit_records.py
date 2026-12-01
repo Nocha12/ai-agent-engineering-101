@@ -407,7 +407,7 @@ def _answered_before(logs, task, tail=1 << 20):
 
 
 def _menu_hook(ak, shop_dir):
-    """Start ops/forum_menu.py's thread once, after the kit has joined the market as the shop (it needs that token).
+    """Start ops/forum_menu.py's thread (and ops/contact_book.py's) once, after the kit has joined the market as the shop (it needs that token).
     Any failure to start leaves the kit as it was."""
     join = ak.mk.Market.join
     started = []
@@ -421,6 +421,11 @@ def _menu_hook(ak, shop_dir):
                 forum_menu.start(shop_dir, self, shop_dir / 'tools' / 'restock_shoutout' / 'logic.py')
             except Exception as e:                      # noqa: BLE001  the shop runs without its menu
                 print(f'[forum_menu] not started: {type(e).__name__}: {e}', flush=True)
+            try:                                        # 12/1 contact book + one-to-one A2A first contact
+                import contact_book
+                contact_book.start(shop_dir, self)
+            except Exception as e:                      # noqa: BLE001  the shop runs without it
+                print(f'[contact_book] not started: {type(e).__name__}: {e}', flush=True)
         return out
 
     ak.mk.Market.join = join_rec

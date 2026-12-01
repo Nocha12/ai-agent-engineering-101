@@ -680,6 +680,7 @@ def stock_line(stock,inv,lim=1400,now=None,qpath=None):
             if isinstance(p,bool) or not isinstance(p,(int,float)) or not math.isfinite(p) or p<floor: return None,f'{sku} {g}등급: 가격이 하한 {floor:,}보다 낮습니다'
             bits.append(f'{g}{int(p):,}')
         parts.append(shown.get(sku,str(sku))+' '+'·'.join(bits))
+    parts.sort(key=core_rank)   # stable: core items first (D)
     text=''; shown=0
     for part in parts:
         longer=(text+' / ' if text else '')+part
@@ -688,6 +689,10 @@ def stock_line(stock,inv,lim=1400,now=None,qpath=None):
     if parts and not shown: return None,'품목 한 줄이 너무 깁니다'
     left=len(parts)-shown
     return (text+'크레딧'+(f' 외 {left}종(문의 주세요)' if left else ''),shown,left),None
+CORE_WORDS=('쌀','계란','김치','취나물','둥굴레차','고등어','시금치','부추','쌈채소','두부','삼겹살')   # D (12/01): core items first on the card
+def core_rank(name):
+    n=str(name)
+    return next((i for i,w in enumerate(CORE_WORDS) if w in n),len(CORE_WORDS))
 def run(args,kit):
     desc=DESC; note=None; shown=left=0; stock=args.get('stock')
     if stock and not isinstance(stock,dict): return {'written':False,'error':'stock은 {sku: {등급: 가격}} 형태로 주세요'}
@@ -698,12 +703,12 @@ def run(args,kit):
     if not isinstance(inv,dict): inv={}
     now=float(args.get('_now') or time.time()) if kit.testing else time.time()
     clear=clear_card([u for u in (inv.get('units') or []) if isinstance(u,dict)], now, 'logs/quotes.test.json' if kit.testing else QUOTES)
-    if clear: desc=DESC+' '+clear
     if stock:
         line,err=stock_line(stock,inv,1400-len(clear),now,'logs/quotes.test.json' if kit.testing else QUOTES)
         if err: return {'written':False,'error':err}
         text,shown,left=line
         desc=desc+' 지금 재고(등급별 가격): '+text; note=text
+    if clear: desc=desc+' '+clear   # D: clearance after the stock
     card={'name':NAME,'description':desc,'version':'4.0.0','provider':{'organization':NAME},'supportedInterfaces':[{'url':kit.shop_url,'protocolBinding':'A2A','protocolVersion':'1.0'}],'defaultInputModes':['text/plain','application/json'],'defaultOutputModes':['text/plain','application/json'],'skills':[{'id':'product_inquiry','name':'상품 문의','description':'생수·우유·쌀·계란·면·과일 등 먹을거리의 실제 재고, 유통기한, 현재 등급 및 가격을 확인해 정직하게 안내합니다.','tags':['shop','food','inventory','sales'],'examples':[],'inputModes':['text/plain'],'outputModes':['text/plain']}]}
     with open('card.test.json' if kit.testing else 'card.json','w',encoding='utf-8') as f: json.dump(card,f,ensure_ascii=False)
     return {'written':True,'name':NAME,'stock':note,'shown':shown,'left_out':left,'clearance':clear or None}

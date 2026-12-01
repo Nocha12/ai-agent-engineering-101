@@ -658,6 +658,10 @@ def clear_card(units, now, qpath, limit=300):
         return ''
 
 
+CORE_WORDS=('쌀','계란','김치','취나물','둥굴레차','고등어','시금치','부추','쌈채소','두부','삼겹살')   # D (12/01): core items first on the card
+def core_rank(name):
+    n=str(name)
+    return next((i for i,w in enumerate(CORE_WORDS) if w in n),len(CORE_WORDS))
 def run(args,kit):
     if kit.testing:
         inv=args.get('_inventory',{})
@@ -681,6 +685,7 @@ def run(args,kit):
             if isinstance(sku,str) and sku in MARKDOWN: floor=MARKDOWN[sku][0]   # markdown (11/30 18:5x review I1)
             quotes.append(f'{grade}{floor:,}')
         parts.append(name+' '+'·'.join(quotes))
+    parts.sort(key=core_rank)   # stable: core items first, the rest as before
     now=float(args.get('_now') or time.time()) if kit.testing else time.time()
     clear=clear_card(units, now, 'logs/quotes.test.json' if kit.testing else QUOTES)
     stock=''; shown=0
@@ -689,7 +694,7 @@ def run(args,kit):
         if len(candidate)>1400-len(clear): break
         stock=candidate; shown+=1
     left=len(parts)-shown
-    description=DESC+(' '+clear if clear else '')+' 지금 재고(등급별 가격): '+stock+'크레딧'+(f' 외 {left}종(문의 주세요)' if left else '')
+    description=DESC+' 지금 재고(등급별 가격): '+stock+'크레딧'+(f' 외 {left}종(문의 주세요)' if left else '')+(' '+clear if clear else '')   # D: clearance after the stock
     card={'name':NAME,'description':description,'version':'4.0.0','provider':{'organization':NAME},'supportedInterfaces':[{'url':kit.shop_url,'protocolBinding':'A2A','protocolVersion':'1.0'}],'defaultInputModes':['text/plain','application/json'],'defaultOutputModes':['text/plain','application/json'],'skills':[{'id':'product_inquiry','name':'상품 문의','description':'먹을거리의 실제 재고, 유통기한, 현재 등급 및 가격을 확인해 정직하게 안내합니다.','tags':['shop','food','inventory','sales'],'examples':[],'inputModes':['text/plain'],'outputModes':['text/plain']}]}
     with open('card.test.json' if kit.testing else 'card.json','w',encoding='utf-8') as f: json.dump(card,f,ensure_ascii=False)
     return {'written':True,'shown':shown,'left_out':left,'stock':stock,'clearance':clear or None}
