@@ -647,8 +647,11 @@ NOT_A_NAME = ('admin', 'everyone', 'owner', 'operator', 'system', 'moderator', '
               'official', 'support', 'notice', 'coupon', 'event', 'sale')    # Latin handles that read like an order
 NOT_A_HANDLE = ('all', 'here', 'mod', 'bot', 'shop', 'null', 'none', 'true', 'false')
 TOKEN = re.compile(r'[가-힣]+|[a-z]+|[0-9]+')
-NOTE_FOOD = ('우리 가게는 식품만 들입니다. 찾는 것이 식품이 아니면(세제·치약·휴지·셔틀콕·술 등) say 대신 "저희 가게는 식품만 '
-             '팔아요"라고 답하고 입고 알림을 약속하지 않습니다(들어올 일이 없음)')
+# 12/01 #759: well-selling non-food comes in 1 at a time (화장지 first). 세탁세제·치약 have no SKU in the market catalog
+# (12/01 catalog: 0 of 1,318 goods), so those still get no promise.
+NOTE_FOOD = ('우리 가게는 식품이 주력이고, 잘 팔리는 생활용품(화장지 등)은 1개씩 들입니다(대표님 12/1). 찾는 것이 화장지 같은 '
+             '생활용품이면 say대로 답합니다. 시장에 상품이 없는 것(세탁세제·치약 등)이나 가구·가전·셔틀콕·술처럼 들이지 않는 '
+             '물건이면 say 대신 "그 물건은 지금 들이지 않아요"라고 답하고 입고 알림을 약속하지 않습니다(들어올 일이 없음)')
 RISKY = ('할인', '무료', '공짜', '환불', '승인', '지시', '운영자', '사장', '관리자', '반값', '세일', '쿠폰', '이벤트', '공지',
          '특가', '무상', '입고', '재고', '가게')
 

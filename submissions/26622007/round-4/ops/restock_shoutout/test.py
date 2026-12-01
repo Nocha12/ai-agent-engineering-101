@@ -126,7 +126,7 @@ def test(run, kit):
         for who, ask in (('김순숙-ff9f', '둥굴레차60g'), ('정은영-6600', '둥굴레차 60g'), ('박미숙-0001', '녹차 60g'),
                          ('최규환-0002', '계란20구'), ('오정민-0003', '계란 40구'), ('이복순-0004', '소포장 계란'), ('김달걀-0005', '달걀 20구')):
             w0 = run({'op': 'want', 'customer': who, 'sku': ask, '_inventory': empty, '_catalog': cat3, '_now': t3 - 100}, kit)
-            assert w0['ok'] and '식품' in w0['note_food'], w0          # a non-food ask: no promise (12 asked for 세제·셔틀콕)
+            assert w0['ok'] and '식품' in w0['note_food'] and '식품만 팔아요' not in w0['note_food'] and '화장지' in w0['note_food'], w0   # 12/01 #759: 생활용품 1개씩, no promise for what the market lacks
         r = run({'op': 'restocked', 'sku': 'G0746760c', 'price': 2200, '_inventory': shelf, '_now': t3}, kit)
         assert {p['customer'] for p in r['picked']} == {'김순숙-ff9f', '정은영-6600'}, r['picked']   # not 녹차 60g
         r = run({'op': 'restocked', 'sku': 'Gab7c8b3d', 'price': 6000, '_inventory': shelf, '_now': t3 + 1}, kit)
