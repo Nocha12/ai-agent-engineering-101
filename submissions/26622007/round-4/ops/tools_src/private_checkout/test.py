@@ -203,6 +203,16 @@ def test(run, kit):
         mv = run(dict(kq, order='o-kd1', inquiry_task='t-kd1', task='t-kd1'), kit)
         assert mv['ok'] and mv['payload']['unit'] == 'u-kc' and mv['payload']['price'] == 8452, mv   # was u-kd at 9,105
         assert mv['quote'] == 8452 and mv['unit_floor']['unit'] == 'u-kd' and 'quote_note' not in mv, mv
+        # review floor-r1 M1: a stand-in with under 12 h left goes after one with more (both fit; soonest otherwise)
+        ks = dict(kc, unit='u-ks', sku='GKS', expires_at=time.time() + 5 * 3600, cert={'unit': 'u-ks', 'grade': 'B'})
+        kg = dict(kc, unit='u-kg', sku='GKS', expires_at=time.time() + 300 * 3600, cert={'unit': 'u-kg', 'grade': 'B'})
+        kn = dict(kc, unit='u-kn', sku='GKS', expires_at=None, cert={'unit': 'u-kn', 'grade': 'B'})
+        kx = dict(kd, unit='u-kx', sku='GKS', cert={'unit': 'u-kx', 'grade': 'B'})
+        qq = json.load(open(FILES[3], encoding='utf-8'))
+        qq['GKS|B'] = {'price': 8452, 'ts': qq['G1|B']['ts'], 'by': 'forum_menu'}
+        json.dump(qq, open(FILES[3], 'w', encoding='utf-8'))
+        sh = run(dict(kq, unit='u-kx', order='o-ks1', inquiry_task='t-ks1', task='t-ks1', _inventory=dict(qi, units=[ks, kn, kg, kx])), kit)
+        assert sh['ok'] and sh['payload']['unit'] == 'u-kg', sh
         mx = run(dict(kq, order='o-kd2', inquiry_task='t-kd1', task='t-kd1', price=8500), kit)   # u-kc: t-kd1 holds it
         assert mx['ok'] and mx['payload']['unit'] == 'u-kc' and mx['payload']['price'] == 8500, mx   # a given price too
         ka = dict(kc, cert={'unit': 'u-kc', 'grade': 'A'})                     # the cheap one cannot stand in
@@ -294,6 +304,16 @@ def test(run, kit):
             sy = run(dict(sq, unit='u-sx', order='o-sx2', inquiry_task='t-sx2', task='t-sx2'), kit)
             fy = 8197                                                             # ceil((7000 + 205 + 210 + 700) / 0.99)
             assert sy['ok'] and sy['payload']['unit'] == 'u-sy' and sy['payload']['price'] == fy, sy   # was 6,000
+            # review floor-r2 I1: with Z free (listed after Y), Z clears the shown price and is the stand-in at 6,000
+            xx2, yy2, zz2 = (dict(v, unit=v['unit'] + '2', sku='GS2', cert={'unit': v['unit'] + '2', 'grade': None})
+                             for v in (xx, yy, zz))
+            qd = json.load(open(FILES[3]))
+            qd['GS2|C'] = {'price': 6000, 'ts': T - 60, 'by': 'forum_menu'}
+            json.dump(qd, open(FILES[3], 'w'))
+            s2 = dict(k, _inventory=dict(ki, units=[xx2, yy2, zz2]))
+            assert run(dict(s2, unit='u-sx2', order='o-s2a', inquiry_task='t-s2a', task='t-s2a'), kit)['ok']
+            sz = run(dict(s2, unit='u-sx2', order='o-s2b', inquiry_task='t-s2b', task='t-s2b'), kit)
+            assert sz['ok'] and sz['payload']['unit'] == 'u-sz2' and sz['payload']['price'] == 6000, sz
             with open(FILES[3]) as f:
                 assert 'G7|C' not in f.read()                                    # a clearance price is not the shown price
             lo = run(dict(k, unit='u-k1', order='o-k2', inquiry_task='t-k2', task='t-k2', price=2900), kit)

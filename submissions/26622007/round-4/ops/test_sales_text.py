@@ -271,6 +271,11 @@ class QuoteNote(unittest.TestCase):                      # owner-0910 D2: 41bd74
         self.assertEqual(rec.quote_note(78675, 80000, {}),
                          '이 품목·등급 안내가는 78,675입니다. 이번 결제서는 합의한 80,000로 냈습니다. 다음 안내는 78,675로 합니다')
         self.assertIn('합의한 80,000', rec.quote_note(78675, 80000, None))   # an agreed price: as before
+        both = rec.quote_note(11790, 12000, {'reissue': {'price': 12000}, 'cashout': {'floor': 11000}})
+        self.assertIn('앞서 낸 결제서와 같은 12,000', both)                      # review floor-r1 M2: reissue first
+        for note in (cl, both, rec.quote_note(8452, 9105, {'unit_floor': {'raised_from': 8452}})):
+            for word in ('떨이', 'floor', '하한', 'clearance'):                 # never words the model must not say
+                self.assertNotIn(word, note)
 
 
 class GradeAnswer(unittest.TestCase):

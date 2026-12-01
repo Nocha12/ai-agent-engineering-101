@@ -675,11 +675,26 @@ def create(args, kit):
         return {'ok': False, 'code': 'reissue_wait', 'held_until': int(held['ts'] + HOLD),
                 'error': '이 문의에서 같은 단위를 15분 넘게 다시 발급해 잠시 멈췄습니다. 이미 보낸 결제서는 그대로 쓸 수 있습니다'}
     if held:                                         # another unit of the same SKU and grade, not held, at its own floor
-        alt = next((x for x in inv.get('units') or [] if isinstance(x, dict) and x.get('unit') != unit_id
-                    and unit_now(inv, x.get('unit')) and x.get('sku') == u.get('sku') and x.get('grade') == grade
-                    and (cert_grade(x.get('cert')) in (None, grade))
-                    and price >= unit_floor(x, bool(args.get('endgame')), now, shown, unit_cash(qs, x, now))
-                    and not open_hold(kit, x.get('unit'), order, now, holder, rows)), None)
+        cands = [x for x in inv.get('units') or [] if isinstance(x, dict) and x.get('unit') != unit_id
+                 and unit_now(inv, x.get('unit')) and x.get('sku') == u.get('sku') and x.get('grade') == grade
+                 and (cert_grade(x.get('cert')) in (None, grade))
+                 and price >= unit_floor(x, bool(args.get('endgame')), now, shown, unit_cash(qs, x, now))
+                 and not open_hold(kit, x.get('unit'), order, now, holder, rows)]
+        # review floor-r2 I1: the shown price clears only the grade's cheapest unit now, so a stand-in is picked by the
+        # price it is signed at (its clearance price, else the shown price, when the price was left out) clearing its
+        # own floor first, then as the D1 stand-ins (12 h or more left first, soonest to expire); none: as before
+        # (the final floor check raises it to that unit's floor)
+        def signed(x):
+            if not auto_clear:
+                return price
+            try:
+                c = cash_clear(clearance(x, shown, now), shown, unit_cash(qs, x, now))
+            except Exception:
+                c = None
+            return c['price'] if c else (shown if shown is not None else price)
+        fit = [x for x in cands if signed(x) >= unit_floor(x, bool(args.get('endgame')), now, shown, unit_cash(qs, x, now))]
+        alt = min(fit or cands, key=lambda x: (_short(x, now), _hours_left(x, now) is None, _hours_left(x, now) or 0,
+                                               str(x.get('unit'))), default=None)
         if not alt:
             alts = free_alternatives(kit, inv, u, order, now, holder, bool(args.get('endgame')), rows)
             return {'ok': False, 'code': 'unit_held',
