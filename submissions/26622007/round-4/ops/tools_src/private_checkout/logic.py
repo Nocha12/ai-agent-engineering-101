@@ -663,7 +663,13 @@ def create(args, kit):
         evidence['clearance'] = dict(cl, note=f"떨이·기한 임박({cl['hours_left']}시간 남음): {price:,}크레딧. 기한이 지나면 버리게 되어 값을 낮췄습니다")
     if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear:
         try:                                         # the first price used becomes the shown price; never blocks
-            shown = quote_set(_quotes_path(kit), sku, {grade: price}, gfloors, 'private_checkout', now).get(grade)
+            # owner-0910 (12/1 01:54 단팥빵 G78043c87 B 8,175 stored as 7,573 under a stale A 7,464): a price that
+            # quote_fit would cut to a higher grade's stored quote is not stored; this checkout keeps the agreed price
+            if quote_fit(quotes_load(_quotes_path(kit)), sku, grade, price, int(gfloors.get(grade, 0)), now) < price:
+                evidence['quote_note'] = (f'{grade} {price:,}은 위 등급의 저장된 안내가보다 높아 {grade} 안내가로 저장하지 않았습니다. '
+                                          f'이번 결제서는 합의한 {price:,}로 냈습니다')
+            else:
+                shown = quote_set(_quotes_path(kit), sku, {grade: price}, gfloors, 'private_checkout', now).get(grade)
         except Exception:
             pass
     if shown is not None:

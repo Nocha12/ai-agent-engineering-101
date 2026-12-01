@@ -169,7 +169,28 @@ def test(run, kit):
         assert p2['ok'] and p2['payload']['price'] == 80000, p2                  # a differing price is not refused
         assert p2['quote'] == 78675 and '78,675' in p2['quote_note'], p2
         p3 = run(dict(q, unit='u-q3', claim='C', order='o-q3', inquiry_task='t-q3', task='t-q3', price=90000), kit)
-        assert p3['ok'] and p3['quote'] == 78675 and 'quote_note' in p3, p3      # C never shown above B
+        # owner-0910 (12/1 01:54 단팥빵 G78043c87): B checkout at 8,175 stored as B 7,573 because a stale A 7,464 sat
+        # above it (quote_fit cuts to a higher grade's quote). A first price over a higher grade's stored quote is not
+        # stored (C still never shown above B); the checkout keeps the agreed price and the answer says it was not stored.
+        assert p3['ok'] and p3['payload']['price'] == 90000 and 'quote' not in p3, p3
+        assert '저장하지 않았' in p3['quote_note'], p3
+        with open(FILES[3], encoding='utf-8') as f:
+            assert 'G1|C' not in json.load(f)
+        with open(FILES[3], encoding='utf-8') as f:
+            qq = json.load(f)
+        qq['G5|A'] = {'price': 7464, 'ts': qq['G1|B']['ts'], 'by': 'restock_shoutout'}
+        with open(FILES[3], 'w', encoding='utf-8') as f:
+            json.dump(qq, f)
+        ub5 = dict(unit, unit='u-q5', sku='G5', cost=4455, cert={'unit': 'u-q5', 'grade': 'B'})
+        ub6 = dict(unit, unit='u-q6', sku='G5', cost=4455, cert={'unit': 'u-q6', 'grade': 'B'})
+        b5 = run(dict(q, unit='u-q5', order='o-q5', inquiry_task='t-q5', task='t-q5', price=8175,
+                      _inventory=dict(qi, units=[ub5, ub6])), kit)
+        assert b5['ok'] and b5['payload']['price'] == 8175 and 'quote' not in b5 and '저장하지 않았' in b5['quote_note'], b5
+        with open(FILES[3], encoding='utf-8') as f:
+            assert 'G5|B' not in json.load(f)                                  # not cut to 7,573 / 7,464
+        b6 = run(dict(q, unit='u-q6', order='o-q6', inquiry_task='t-q6', task='t-q6', price=7000,
+                      _inventory=dict(qi, units=[ub5, ub6])), kit)
+        assert b6['ok'] and b6['quote'] == 7000 and 'quote_note' not in b6, b6   # under the cap: stored as before
         clock = run.__globals__['time']                                        # clearance (떨이 11/26 19:05)
         run.__globals__['time'] = type('T', (), {'time': staticmethod(lambda: 1795650000.0)})
         try:
