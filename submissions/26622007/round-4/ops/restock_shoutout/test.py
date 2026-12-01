@@ -77,7 +77,7 @@ def test(run, kit):
         r = run({'op': 'restocked', 'sku': 'COFFEE', 'prices': {'C': 5500, 'A': 9000}, '_inventory': cup, '_now': t1 + 1}, kit)
         assert r['ok'] and [p['customer'] for p in r['picked']] == ['이씨'], r
         t = run({'op': 'restocked', 'sku': 'TEA', 'prices': {'A': 3481, 'C': 2000}, '_inventory': cup, '_now': t1 + 2}, kit)
-        assert not t['ok'] and t['floors'] == {'A': 3789, 'C': 2036}, t           # the dearest unit of a grade sets its floor
+        assert not t['ok'] and t['floors'] == {'A': 3326, 'C': 2036}, t           # owner-0910 D1: the cheapest unit of a grade
         assert run({'op': 'restocked', 'sku': 'TEA', 'price': 2036, 'prices': {'A': 3789, 'C': 2036}, '_inventory': cup,
                     '_now': t1 + 3}, kit)['ok']
         # one shown price per grade (operator 11/26 12:40): a later restock keeps the price customers were already told
@@ -94,7 +94,11 @@ def test(run, kit):
         assert 'A 9,000·C 5,500크레딧' in n, n
         dear = dict(cup, units=cup['units'] + [dict(coffee, unit='u14', cost=8000, grade='C')])   # a dearer C unit came in
         up = run({'op': 'restocked', 'sku': 'COFFEE', '_inventory': dear, '_now': t1 + 30}, kit)
-        assert up['ok'] and up['prices'] == {'A': 9309, 'C': 9309}, up            # stored C raised to today's floor (r1 I5), A kept at or over C
+        # owner-0910 D1 (김치 Gee21123c): a dearer C unit no longer lifts the C shown price to its floor (was 9,309 for
+        # both); the grade floor is its cheapest unit (4,359) and private_checkout keeps u14 at its own floor 9,309
+        assert up['ok'] and up['prices'] == {'A': 9000, 'C': 5500}, up
+        st = run.__globals__['stock'](dear, 'COFFEE', t1 + 30)                # forum_menu's input (max(floor, median))
+        assert st['floors'] == {'A': 7920, 'C': 4359} and st['floor'] == 9309, st   # grade: cheapest; one '개당': dearest
         # cash-out (11/27): a cash-out C quote under the C floor (14,015; break-even 12,778) does not block a B restock (review I3)
         t2 = t1 + 40
         gm = {'unit': 'u20', 'sku': 'GM', 'name': '서울우유 멸균우유 190ml 24팩', 'kind': 'food', 'cost': 12235, 'grade': 'C',

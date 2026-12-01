@@ -137,7 +137,8 @@ def test(run, kit):
         ok = run({'sku': 'BUN', 'quote': {'C': 6400}, '_inventory': bun, '_now': now}, kit)
         assert 'quote_error' not in ok and ok['quoted_sku'] == 'BUN', ok
         assert {i['price'] for i in ok['items']} == {6400}, ok
-        assert '5,170~7,463' in hi['quote_error'], hi                         # r1 M1: the range to ask again
+        assert '3,604~7,463' in hi['quote_error'], hi                         # r1 M1: the range to ask again (owner-0910 D1:
+                                                                              # from the cheapest C unit's floor)
         rq = run({'sku': 'BUN', 'quote': {'C': 9000}, 'requote': True, '_inventory': bun, '_now': now}, kit)
         assert '기존 C 6,400 유지' in rq['quote_error'] and {i['price'] for i in rq['items']} == {6400}, rq   # r1 M3
         # review r1 I1: a floor at or over the cap cannot go under it; the old path stores the floor, nothing refused

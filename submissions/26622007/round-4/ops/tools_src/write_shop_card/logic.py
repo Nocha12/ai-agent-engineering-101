@@ -633,7 +633,8 @@ def clear_card(units, now, qpath, limit=300):
             if isinstance(u, dict) and u.get('sku') and (e is None or e > now):   # live units, as private_checkout (M8)
                 k = (u['sku'], str(u.get('grade') or '?')[:1])
                 c = _clear_num(u.get('cost')) or 0      # the checkout's floor, with the profit (margin-2040, review 571b376b I3)
-                gf[k] = max(gf.get(k, 0), math.ceil((c + CLEAR_GAS + CLEAR_FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99))
+                f = math.ceil((c + CLEAR_GAS + CLEAR_FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99)
+                gf[k] = min(gf.get(k, f), f)          # owner-0910 D1: the cheapest unit of the grade (checkout keeps each unit's own floor)
         best = {}
         for u in units:
             if not (isinstance(u, dict) and u.get('sku')):

@@ -965,7 +965,8 @@ def clear_lines(units, now, qpath):
     gf = {}
     for u in units:
         k = (u['sku'], str(u.get('grade') or '?')[:8])
-        gf[k] = max(gf.get(k, 0), floor(u.get('cost')))
+        f = floor(u.get('cost'))
+        gf[k] = min(gf.get(k, f), f)              # owner-0910 D1: the cheapest unit of the grade (checkout keeps each unit's own floor)
     best = {}
     for u in units:
         k = (u['sku'], str(u.get('grade') or '?')[:8])
@@ -1090,7 +1091,8 @@ def answer(args, kit):
         gf = {}
         for u in mine:
             k = (u['sku'], str(u.get('grade') or '?')[:8])
-            gf[k] = max(gf.get(k, 0), floor(u.get('cost')))
+            f = floor(u.get('cost'))
+            gf[k] = min(gf.get(k, f), f)          # owner-0910 D1: the cheapest unit of the grade (checkout keeps each unit's own floor)
         set_note, quoted = None, None
         if isinstance(args.get('quote'), dict) and mine:
             skus = {u['sku'] for u in mine}

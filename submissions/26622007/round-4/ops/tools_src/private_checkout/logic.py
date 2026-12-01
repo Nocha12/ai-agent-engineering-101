@@ -426,6 +426,25 @@ def unit_floor(x, endgame, now, base=None, cash=None):
     return min(low, cl['floor']) if cl else low
 
 
+def _on_clear(x, base, now):
+    try:
+        return clearance(x, base, now) is not None
+    except Exception:
+        return True                                  # unsure: not a stand-in unit
+
+
+def _last_price(rows, holder, sku, grade, now):
+    """owner-0910 D2: {'price', 'order'} of this inquiry's latest checkout for the SKU and grade issued in the last
+    REISSUE_SPAN seconds and not settled; None when there is none."""
+    paid = {r.get('digest_hex') for r in rows if r.get('event') == 'settled'}
+    for r in reversed(rows):
+        if r.get('event') == 'issued' and r.get('holder') == holder and r.get('sku') == sku and r.get('grade') == grade \
+                and 0 <= now - (r.get('ts') or 0) < REISSUE_SPAN and r.get('digest_hex') not in paid \
+                and type(r.get('price')) is int and r['price'] > 0:
+            return {'price': r['price'], 'order': str(r.get('order'))}
+    return None
+
+
 def digest(jwt):
     d = hashlib.sha256(jwt.encode()).digest()
     return d.hex(), base64.urlsafe_b64encode(d).decode().rstrip('=')
@@ -563,7 +582,8 @@ def create(args, kit):
     for x in inv.get('units') or []:
         if isinstance(x, dict) and x.get('sku') == sku and x.get('grade') and unit_now(inv, x.get('unit')):
             g = str(x.get('grade'))
-            gfloors[g] = max(gfloors.get(g, 0), floor_price(_cost(x.get('cost')), False))
+            f = floor_price(_cost(x.get('cost')), False)
+            gfloors[g] = min(gfloors.get(g, f), f)   # owner-0910 D1: the grade's cheapest unit (each unit keeps its own)
     gfloors.setdefault(grade, floor_price(_cost(u.get('cost')), False))
     qs = quotes_load(_quotes_path(kit))
     shown = quote_prices(qs, sku, gfloors, now).get(grade)
@@ -573,6 +593,19 @@ def create(args, kit):
     except Exception:
         cl = None
     cl0 = cl                                         # the unit asked for was on clearance: no quote from it (re-review I1)
+    low = floor_price(float(u.get('cost') or 0), bool(args.get('endgame')))
+    if cl:
+        low = min(low, cl['floor'])
+    if cash is not None:
+        low = min(low, cash)
+    asked = price                                    # None: the price comes from here (kept, clearance or shown)
+    # owner-0910 D2 (12/1 08:31 41bd7404, 사과 2kg C u-5570a013eba1): the customer refused the signed 5,394 checkout and
+    # the reissue without price went out at the clearance price 4,180 (1,214 less). A reissue for the same inquiry, SKU
+    # and grade within REISSUE_SPAN, with no price, keeps that inquiry's last unsettled price when this unit's floor
+    # allows it; otherwise the price is worked out as before.
+    kept = _last_price(_lines(_p(kit, LOG)), str(holder), sku, grade, now) if asked is None and holder else None
+    if kept is not None and kept['price'] >= low:
+        price = kept['price']
     auto_clear = price is None and cl is not None      # the price is the clearance price, never a quote (review I1)
     if auto_clear:
         price = cl['price']
@@ -581,11 +614,28 @@ def create(args, kit):
             return {'ok': False, 'code': 'no_quote',
                     'error': '이 품목·등급 안내가가 아직 없습니다. 가격을 정해 price로 넘기거나 check_item_inventory {sku, quote}로 먼저 정합니다'}
         price = shown
-    low = floor_price(float(u.get('cost') or 0), bool(args.get('endgame')))
-    if cl:
-        low = min(low, cl['floor'])
-    if cash is not None:
-        low = min(low, cash)
+    kept = kept if kept is not None and price == kept['price'] and asked is None else None
+    moved = None
+    if price < low and not cl and cash is None:
+        # owner-0910 D1 (김치 Gee21123c B: one unit at cost 7,816 lifted the whole grade to 9,105 and none sold): the
+        # shown price now clears the grade's cheapest unit only. Under this unit's own floor, another unit of the same
+        # SKU and grade whose own floor it clears (not on clearance or cash-out, not held by another inquiry) takes the
+        # checkout, soonest to expire first; none: a price left out rises to this unit's floor (not a cash-out quote's,
+        # which names its short units below), a given one is refused.
+        fits = sorted((x for x in inv.get('units') or [] if isinstance(x, dict) and x.get('unit') != unit_id
+                       and x.get('sku') == sku and x.get('grade') == grade and unit_now(inv, x.get('unit'))
+                       and cert_grade(x.get('cert')) in (None, grade) and unit_cash(qs, x, now) is None
+                       and floor_price(_cost(x.get('cost')), bool(args.get('endgame'))) <= price
+                       and not _on_clear(x, shown, now)
+                       and not open_hold(kit, x.get('unit'), order, now, holder and str(holder))),
+                      key=lambda x: (_hours_left(x, now) is None, _hours_left(x, now) or 0, str(x.get('unit'))))
+        if fits:
+            moved = {'unit': unit_id, 'floor': low}
+            u, unit_id = fits[0], fits[0].get('unit')
+            low = floor_price(_cost(u.get('cost')), bool(args.get('endgame')))
+        elif asked is None and kept is None and quote_floor(qs, sku, grade, now) is None:   # cash-out: cashout_unit below
+            moved = {'unit': unit_id, 'floor': low, 'raised_from': price}
+            price = low
     if price < low:
         short = [{'unit': x.get('unit'), 'hours_left': _hours_left(x, now), 'floor': unit_cash(qs, x, now)}
                  for x in inv.get('units') or [] if isinstance(x, dict) and x.get('unit') != unit_id
@@ -659,8 +709,16 @@ def create(args, kit):
     if cash is not None and not cl and price < even_price(_cost(u.get('cost'))):   # under cost only (M4)
         evidence['cashout'] = {'floor': cash, 'note': '재고 정리 가격입니다(원가보다 낮음, 정상 발급)' if isinstance(u.get('sku'), str)
                                and u.get('sku') in MARKDOWN else '기한 안에 팔리도록 시세에 맞춘 가격입니다(원가보다 낮을 수 있음)'}
-    if cl:
+    if cl and kept is None:
         evidence['clearance'] = dict(cl, note=f"떨이·기한 임박({cl['hours_left']}시간 남음): {price:,}크레딧. 기한이 지나면 버리게 되어 값을 낮췄습니다")
+    if kept is not None:                             # owner-0910 D2
+        evidence['reissue'] = {'price': price, 'order': kept['order'],
+                               'note': f'같은 문의에 낸 직전 결제서({kept["order"]})와 같은 {price:,}로 다시 냈습니다'}
+    if moved is not None:                            # owner-0910 D1
+        evidence['unit_floor'] = dict(moved, note=(
+            f'요청한 단위({moved["unit"]})는 원가가 높아 이 가격으로 낼 수 없어 같은 품목·등급의 {unit_id}로 냈습니다'
+            if 'raised_from' not in moved else
+            f'이 단위는 원가가 높아 안내가 {moved["raised_from"]:,}로 낼 수 없어 이 단위 하한 {price:,}로 냈습니다'))
     if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear:
         try:                                         # the first price used becomes the shown price; never blocks
             # owner-0910 (12/1 01:54 단팥빵 G78043c87 B 8,175 stored as 7,573 under a stale A 7,464): a price that
@@ -674,7 +732,7 @@ def create(args, kit):
             pass
     if shown is not None:
         evidence['quote'] = shown
-        if shown != price and not cl and not cl0 and not auto_clear:
+        if shown != price and not cl and not cl0 and not auto_clear and kept is None and moved is None:
             evidence['quote_note'] = f'이 품목 {grade}등급 안내가는 {shown:,}입니다. 이번 결제서는 합의한 {price:,}로 냈고, 다음 안내는 {shown:,}로 합니다'
     if same:
         return dict({'ok': True, 'order': str(same.get('order')), 'checkout_jwt': jwt, 'checkout_hash': b64,

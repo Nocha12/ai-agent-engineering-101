@@ -494,6 +494,26 @@ def issued_terms(payload, ev, now):
     return out
 
 
+def quote_note(q, price, r):
+    """The note beside a checkout issued at a price other than the shown one q. owner-0910 D2 (12/1 08:31 41bd7404):
+    a reissue without price went out at the clearance price 4,180 and the note called it '합의한 4,180', a price no
+    one agreed. The checkout's own reason (clearance, cash-out, the inquiry's last price, this unit's own floor) is said
+    instead; only a price given by the model is the agreed one, as before."""
+    r = r if isinstance(r, dict) else {}
+    uf = r.get('unit_floor') if isinstance(r.get('unit_floor'), dict) else {}
+    if isinstance(r.get('clearance'), dict):
+        why = f'기한이 얼마 남지 않아 낮춘 가격 {price:,}로 냈습니다(흥정해 합의한 값이 아님)'
+    elif isinstance(r.get('cashout'), dict):
+        why = f'기한 안에 팔리도록 낮춘 가격 {price:,}로 냈습니다(흥정해 합의한 값이 아님)'
+    elif isinstance(r.get('reissue'), dict):
+        why = f'이 문의에 앞서 낸 결제서와 같은 {price:,}로 다시 냈습니다'
+    elif 'raised_from' in uf:
+        why = f'이 단위 가격 {price:,}로 냈습니다(이 단위는 원가가 높아 안내가로는 낼 수 없음)'
+    else:
+        why = f'합의한 {price:,}로 냈습니다'
+    return f'이 품목·등급 안내가는 {q:,}입니다. 이번 결제서는 {why}. 다음 안내는 {q:,}로 합니다'
+
+
 def food_reply_note(claim, cert, until):
     """reply_note for a food checkout whose certificate has no grade (check-0340 후보 1, 11/28 00:25~03:40: asked whether
     the certificate shows the grade, the model said 'the certificate shows it' (b6fd1f23, false), 'cannot confirm it'
@@ -1268,8 +1288,7 @@ def install(ak, logs, checkout=False):
             if type(q) is int and 0 < q < 10 ** 9:      # the shown price for this SKU and grade (operator 11/26 12:40)
                 res['quote'] = q
                 if type(payload.get('price')) is int and payload['price'] != q:
-                    res['quote_note'] = (f'이 품목·등급 안내가는 {q:,}입니다. 이번 결제서는 합의한 {payload["price"]:,}로 냈고, '
-                                         f'다음 안내는 {q:,}로 합니다')
+                    res['quote_note'] = quote_note(q, payload['price'], r)
             # last: the notes above keep their place. The expiry only when the reply's data part carries the certificate
             # line (grade_note checked it; review 1 M1), so the model is never told of a signed time the customer cannot see
             res.update(issued_terms(payload, no_grade if no_grade is not None else

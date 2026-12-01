@@ -259,6 +259,20 @@ class IssuedTerms(unittest.TestCase):
         self.assertNotIn('소비기한', only['reply_note'])
 
 
+class QuoteNote(unittest.TestCase):                      # owner-0910 D2: 41bd7404 '합의한 4,180' on a clearance reissue
+    def test_reason_follows_the_checkout(self):
+        import agent_kit_records as rec
+        cl = rec.quote_note(5394, 4180, {'clearance': {'price': 4180, 'floor': 2945}})
+        self.assertNotIn('합의한 4,180', cl)
+        self.assertIn('기한이 얼마 남지 않아 낮춘 가격 4,180', cl)
+        self.assertIn('흥정해 합의한 값이 아님', rec.quote_note(11790, 11000, {'cashout': {'floor': 11000}}))
+        self.assertIn('앞서 낸 결제서와 같은 9,000', rec.quote_note(8452, 9000, {'reissue': {'price': 9000}}))
+        self.assertIn('이 단위 가격 9,105', rec.quote_note(8452, 9105, {'unit_floor': {'raised_from': 8452}}))
+        self.assertEqual(rec.quote_note(78675, 80000, {}),
+                         '이 품목·등급 안내가는 78,675입니다. 이번 결제서는 합의한 80,000로 냈습니다. 다음 안내는 78,675로 합니다')
+        self.assertIn('합의한 80,000', rec.quote_note(78675, 80000, None))   # an agreed price: as before
+
+
 class GradeAnswer(unittest.TestCase):
     """check-0340 후보 1 (11/28 00:25~03:40): asked whether the certificate shows the grade, the model said three
     different things: b6fd1f23 'the signed certificate shows the grade' (false, food cert grade is empty by design),

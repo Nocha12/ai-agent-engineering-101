@@ -992,13 +992,17 @@ def stock(inv, sku, now=None):
     units = [u for u in inv.get('units') or [] if isinstance(u, dict) and u.get('sku') == sku and _fresh(u, now)]
     if not units:
         return None
-    floors, even = {}, {}                               # grade -> its dearest unit's cost + gas + fee + profit (write_shop_card's floor)
+    # grade -> its cheapest unit's cost + gas + fee + profit (write_shop_card's floor). owner-0910 D1 (김치 Gee21123c B:
+    # one unit at cost 7,816 lifted the B shown price to 9,105 and none of the 5 B sold for 3 h): the shown price clears
+    # the cheapest unit; private_checkout keeps each unit's own floor and moves a checkout to a unit the price clears.
+    floors, even, top = {}, {}, 0
     for u in units:
         g, c = str(u.get('grade') or '?'), _num(u.get('cost'))
-        floors[g] = max(floors.get(g, 0), math.ceil((c + GAS + FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99))
-        even[g] = max(even.get(g, 0), math.ceil((c + GAS + FEE) / 0.99))   # break-even: forum_menu's cash-out trigger
+        f = math.ceil((c + GAS + FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99)
+        floors[g], top = min(floors.get(g, f), f), max(top, f)
+        even[g] = max(even.get(g, 0), math.ceil((c + GAS + FEE) / 0.99))   # break-even: forum_menu's cash-out trigger (dearest, as before)
     return {'count': len(units), 'name': units[0].get('name') or sku, 'grades': sorted(floors), 'floors': floors,
-            'even': even, 'floor': max(floors.values())}             # what one '개당' price for every grade has to clear
+            'even': even, 'floor': top}             # what one '개당' price for every unit has to clear (dearest, as before)
 
 
 def find_stock(inv, asked, now):
@@ -1136,7 +1140,8 @@ def unit_prices(kit, inv, sku, now):
     floors = {}
     for x in units:                                     # create's gfloors
         g = str(x.get('grade'))
-        floors[g] = max(floors.get(g, 0), pc['floor_price'](pc['_cost'](x.get('cost')), False))
+        f = pc['floor_price'](pc['_cost'](x.get('cost')), False)
+        floors[g] = min(floors.get(g, f), f)            # owner-0910 D1, as create's gfloors
     shown = pc['quote_prices'](q, sku, floors, now)
     out = {}
     for x in units:
