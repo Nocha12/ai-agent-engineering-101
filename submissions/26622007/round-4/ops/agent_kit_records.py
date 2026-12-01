@@ -968,6 +968,26 @@ def install(ak, logs, checkout=False):
         mine = [sku for who, sku in list(getattr(par, 'sold_out', None) or ()) if key and who == key]
         return mine[-1] if mine else None
 
+    def _marks_here(attr, ev):
+        """par marks (customer or None, conversation, value) for this message's own customer: named by name, anonymous by
+        its conversation (12/02 first_no, survey_meta)."""
+        if ev is None:
+            return []
+        key = survey_trigger.customer_key(getattr(ev, 'frm', None))
+        conv = survey_trigger.conversation(getattr(ev, 'task', None))
+        return [v for who, c, v in list(getattr(par, attr, None) or ())
+                if (key and who == key) or (not key and not who and conv and c == conv)]
+
+    def first_no_here(ev):
+        """12/02 (3): the SKU of a first no (restock_shoutout op declined that re-offers) in this run for this message's
+        customer, not yet followed by a reply that went, else None."""
+        mine = _marks_here('first_no', ev)
+        return mine[-1] if mine else None
+
+    def meta_here(ev):
+        mine = _marks_here('survey_meta', ev)
+        return mine[-1] if mine else None
+
     def mine_only():
         try:                                    # a copy: other threads add and answer messages meanwhile (r2 M1)
             ids = [e.id for e in list(par.mind.pending.values())
@@ -1143,7 +1163,20 @@ def install(ak, logs, checkout=False):
         try:                                    # 12/01 survey trigger: never stops a reply; never in a checkout reply
             plan = getattr(ev, 'checkout_plan', None) if issued else None
             live = bool(plan and set(c.order for c in plan[0]) - set(plan[1]))   # a checkout that goes with this reply
-            if (survey_trigger is not None and ev is not None and getattr(ev, 'kind', None) == 'a2a'
+            text0 = str((effective or {}).get('text') or '')
+            if (survey_trigger is not None and survey_trigger.SURVEY_Q in text0):
+                # 12/02 (01:06 강순옥): the model wrote the line (restock_shoutout survey_ask). Recorded only once this
+                # reply went (commit below); taken out when it may not be asked now (a2a, open message, limits)
+                if (ev is not None and getattr(ev, 'kind', None) == 'a2a' and not ev.done.is_set()
+                        and (args or {}).get('state') != 'failed'):
+                    asked = survey_trigger.take_model(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
+                                                      text0, getattr(ev, 'text', ''), meta=meta_here(ev),
+                                                      checkout_now=live)
+                # one line at the very end (review survey3 M1: say and survey_ask both pasted), or none
+                effective = dict(effective, text=survey_trigger.strip_q(text0)
+                                 + ('\n\n' + survey_trigger.SURVEY_Q if asked is not None else ''))
+            # review survey3 r2 I-A: a model line taken out does not cost the kit its own moments below
+            if (asked is None and survey_trigger is not None and ev is not None and getattr(ev, 'kind', None) == 'a2a'
                     and not ev.done.is_set() and (args or {}).get('state') != 'failed'):
                 # the checkout always first (review I2): after a checkout in this reply (compose puts its terms before
                 # the text), after one earlier in this conversation, or in the conversation the survey is about
@@ -1156,23 +1189,43 @@ def install(ak, logs, checkout=False):
                     asked = got[1]
                 elif not live and not issued:
                     # 12/02 owner 1202 (1): the reply right after the one that carried this conversation's checkout;
-                    # (4): this run found the item asked for sold out and no checkout goes. Same limits (take_now).
+                    # (3): the reply to a first no (op declined re-offered) with no checkout in it; (4): this run found
+                    # the item asked for sold out and no checkout goes. Same limits (take_now).
                     got = survey_trigger.take_now(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
                                                   str((effective or {}).get('text') or ''), getattr(ev, 'text', ''),
                                                   'auto', checkout_now=live, sku=sold_out_here(ev),
-                                                  ev_id=getattr(ev, 'id', None))
+                                                  ev_id=getattr(ev, 'id', None), first_no=first_no_here(ev))
                     if got:
                         effective = dict(effective, text=str(effective.get('text') or '').rstrip() + got[0])
                         asked = got[1]
         except Exception:
+            if asked is not None:
+                try:
+                    survey_trigger.commit(logs.parent, asked, False)
+                except Exception:
+                    pass
             asked = None
+            try:                                # a line we could not check never goes unrecorded
+                if survey_trigger is not None and survey_trigger.SURVEY_Q in str((effective or {}).get('text') or ''):
+                    effective = dict(effective, text=survey_trigger.strip_q(str(effective.get('text') or '')))
+            except Exception:
+                pass
         out = None
         try:
             out = reply(self, effective)
-        finally:                                # review r1 M2: a reply that raised did not go either
-            if asked is not None and out != 'sent':
+        finally:                                # 12/02: the ask row only once the reply went ('sent'); else nothing
+            if asked is not None:
                 try:
-                    survey_trigger.withdraw(logs.parent, asked)
+                    survey_trigger.commit(logs.parent, asked, out == 'sent')
+                except Exception:
+                    pass
+            if out == 'sent' and survey_trigger is not None:
+                try:                            # a first no is answered once: a later reply does not take it
+                    key = survey_trigger.customer_key(getattr(ev, 'frm', None)) if ev is not None else None
+                    conv = survey_trigger.conversation(getattr(ev, 'task', None)) if ev is not None else ''
+                    if isinstance(getattr(par, 'first_no', None), list):
+                        par.first_no = [m for m in par.first_no
+                                        if not ((key and m[0] == key) or (not key and not m[0] and conv and m[1] == conv))]
                 except Exception:
                     pass
         if checkout and out != 'sent' and ev is not None:
@@ -1213,6 +1266,7 @@ def install(ak, logs, checkout=False):
         seen.mind, seen.taken, seen.readded = self, list(events or []), set()   # the run's first prompt is cut too (r5 M2)
         par.stock_at, par.told, par.asked, par.calls = 0, {}, set(), 0
         par.sold_out = []                       # 12/02 (4): (customer or None, sku) sold out in this run
+        par.first_no, par.survey_meta = [], []  # 12/02 (3), model lines: (customer or None, conversation, value)
         par.events, par.slept_back = list(events or []), False
         par.deadline = time.time() + 60 * float((getattr(self, 'agent', None) or {}).get('run_minutes') or 8)   # as the kit's run (r3 M2)
         # every run that serves a customer starts with a live stock lookup
@@ -1527,6 +1581,15 @@ def install(ak, logs, checkout=False):
             so = survey_trigger.sold_out(name, args, out) if survey_trigger is not None else None
             if so and isinstance(getattr(par, 'sold_out', None), list):
                 par.sold_out.append(so)
+        except Exception:
+            pass
+        try:                                    # 12/02 (3) a first no; the meta of a survey_ask the model may paste
+            fn = survey_trigger.first_no(name, args, out) if survey_trigger is not None else None
+            if fn and isinstance(getattr(par, 'first_no', None), list):
+                par.first_no.append(fn)
+            sm = survey_trigger.survey_meta(name, args, out) if survey_trigger is not None else None
+            if sm and isinstance(getattr(par, 'survey_meta', None), list):
+                par.survey_meta.append(sm)
         except Exception:
             pass
         try:                                    # what the model reads of the stock in this run (the reply check's base)

@@ -154,6 +154,30 @@ def complete(self, messages, max_tokens=4000, timeout=180):
         plan = [('check_item_inventory', {'sku': 'G9'}),
                 ('restock_shoutout', {'op': 'want', 'customer': 'buyer', 'sku': 'G9', 'name': '강아지 간식'}),
                 ('reply', {'to': mid, 'text': '찾으시는 강아지 간식은 지금 없어요.', 'state': 'input_required'})]
+    elif '첫거절시험' in text:                               # 12/02 (3): a first no re-offered, no checkout
+        plan = [('restock_shoutout', {'op': 'declined', 'customer': 'buyer', 'sku': 'G1', 'n': 1}),
+                ('reply', {'to': mid, 'text': '알겠습니다. 한 팩당 1,522크레딧꼴입니다.', 'state': 'input_required'})]
+    elif '마감거절시험' in text:                             # 12/02 01:06:40 강순옥: the close's line in a refused reply
+        import survey_trigger as st
+        plan = [('restock_shoutout', {'op': 'declined', 'customer': 'buyer', 'sku': 'G1', 'n': 2}),
+                ('reply', {'to': mid, 'text': '알겠습니다. 한 팩당 1,522크레딧꼴입니다.', 'state': 'input_required'}),
+                ('reply', {'to': mid, 'text': '알겠습니다. 무리해서 권하지 않을게요. ' + st.SURVEY_Q})]
+        if done == 3:
+            SEEN['after_refused'] = messages[-1]['content']
+    elif '결제후혼자시험' in text:                          # review survey3 r2 I-A: the model adds a line itself on
+        import survey_trigger as st                         # the reply right after a checkout: the kit's own (1) still goes
+        plan = [('reply', {'to': mid, 'text': '네, 천천히 보세요. ' + st.SURVEY_Q})]
+    elif '혼자설문시험' in text:                            # review survey3 I1: no tool line, the model adds one itself
+        import survey_trigger as st
+        plan = [('reply', {'to': mid, 'text': '안녕하세요, 두부 있어요. ' + st.SURVEY_Q})]
+    elif '마감이중시험' in text:                            # review survey3 M1: say and survey_ask both pasted
+        import survey_trigger as st
+        plan = [('restock_shoutout', {'op': 'declined', 'customer': 'buyer', 'sku': 'G1', 'n': 2}),
+                ('reply', {'to': mid, 'text': '알겠습니다. ' + st.SURVEY_Q + ' ' + st.SURVEY_Q})]
+    elif '마감시험' in text:                                 # the close's line in a reply that goes: recorded after it
+        import survey_trigger as st
+        plan = [('restock_shoutout', {'op': 'declined', 'customer': 'buyer', 'sku': 'G1', 'n': 2}),
+                ('reply', {'to': mid, 'text': '알겠습니다. 무리해서 권하지 않을게요. ' + st.SURVEY_Q})]
     elif '재검색시험' in text:                               # review r1 C1: a zero search, then found: in stock, no survey
         plan = [('check_item_inventory', {'sku': 'G9'}), ('check_item_inventory', {'sku': 'G1'}),
                 ('reply', {'to': mid, 'text': '배추김치 2kg B등급 8,534크레딧 있어요. 결제서 드릴까요?',
@@ -189,6 +213,13 @@ class Tools(ak.Toolbox):
         if name == 'check_item_inventory':
             return {'ok': True, 'result': {'ok': True, 'units': 1, 'skus': [{'sku': 'G1', 'name': '배추김치2kg', 'count': 1,
                                                                              'grades': {'B': {'n': 1, 'floor': 8000, 'price': 8534}}}]}}
+        if name == 'restock_shoutout' and (args or {}).get('op') == 'declined':   # 12/02 (3) a re-offer, then the close
+            import survey_trigger as st
+            if args.get('n') == 1:
+                return {'ok': True, 'result': {'ok': True, 'persuade': True, 'say_hint': '한 팩당 1,522크레딧꼴이에요.'}}
+            return {'ok': True, 'result': {'ok': True, 'persuade': False, 'close': True, 'say': '알겠습니다. ' + st.SURVEY_Q,
+                                           'survey_ask': st.SURVEY_Q,
+                                           'survey_meta': {'kind': '안 산', 'sku': args.get('sku'), 'lost_deal': 'last_refusal'}}}
         if name == 'restock_shoutout' and (args or {}).get('op') == 'want':   # 12/02 (4): the tool's sold-out answer
             return {'ok': True, 'result': {'ok': True, 'customer': args.get('customer'), 'want': args.get('sku'),
                                            'lost_deal_recorded': True}}
@@ -591,6 +622,69 @@ class CustomerFlow(unittest.TestCase):
             self.assertIn('8,534', rs['agent_says'])
             self.assertNotIn(st.SURVEY_Q, rs['agent_says'])                 # review r1 C1: in stock, no checkout yet
             self.assertEqual(rows(), [])
+        finally:
+            if log.exists():
+                log.unlink()
+
+    def test_survey_recorded_only_when_the_reply_went(self):   # 12/02 owner 1202 (#14834) A, B
+        import survey_trigger as st
+        log, msgs = ROOT / 'logs' / 'survey.jsonl', ROOT / 'logs' / 'messages.jsonl'
+
+        def rows():
+            return [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+        def talk(text):
+            async def go():
+                async with self.client() as c:
+                    return await Customer(c).talk('nocha12', text, new_conversation=True)
+            return run(go())
+
+        def sent_with_q():
+            return [m for m in (json.loads(l) for l in msgs.read_text(encoding='utf-8').splitlines())
+                    if m.get('dir') == 'out' and st.SURVEY_Q in str(m.get('text') or '')]
+        try:
+            n0 = len(sent_with_q())
+            # A, 01:06:40: the close gave the model the line, its reply to the same message was refused: nothing asked
+            SEEN.pop('after_refused', None)
+            r = talk('연두부 마감거절시험 안 살게요')
+            self.assertNotIn(st.SURVEY_Q, r['agent_says'])
+            self.assertIn('error', SEEN.get('after_refused', ''))           # the second reply did reach the kit
+            self.assertEqual(rows(), [])
+            self.assertEqual(len(sent_with_q()), n0)
+            # the line in a reply that goes: one row, after it went, the tool's meta
+            r = talk('연두부 마감시험 안 살게요')
+            self.assertEqual(1, r['agent_says'].count(st.SURVEY_Q), r['agent_says'])
+            self.assertEqual([(x['status'], x['path'], x['kind'], x['sku'], x['lost_deal']) for x in rows()],
+                             [('asked', 'model', '안 산', 'G1', 'last_refusal')])
+            self.assertEqual(len(sent_with_q()), n0 + 1)                     # one ask row, one reply that carried it
+            r = talk('연두부 마감시험 안 살게요')                              # the same day: the line comes out
+            self.assertNotIn(st.SURVEY_Q, r['agent_says'])
+            self.assertTrue(r['agent_says'].strip().endswith('권하지 않을게요.'), r['agent_says'])
+            self.assertEqual(len(rows()), 1)
+            log.unlink()
+            async def after():
+                async with self.client() as c:
+                    cu = Customer(c)
+                    await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
+                    return await cu.talk('nocha12', '결제후혼자시험 고민해 볼게요')
+            r = run(after())
+            self.assertEqual(1, r['agent_says'].count(st.SURVEY_Q), r['agent_says'])
+            self.assertEqual([x['path'] for x in rows()], ['after_checkout'])
+            log.unlink()
+            r = talk('두부 혼자설문시험 있어요?')                             # review I1: a line no tool gave comes out
+            self.assertNotIn(st.SURVEY_Q, r['agent_says'])
+            self.assertEqual(rows(), [])
+            r = talk('연두부 마감이중시험 안 살게요')                          # review M1: one line, at the end
+            self.assertEqual(1, r['agent_says'].count(st.SURVEY_Q), r['agent_says'])
+            self.assertTrue(r['agent_says'].rstrip().endswith(st.SURVEY_Q))
+            self.assertEqual(len(rows()), 1)
+            log.unlink()
+            # B (대표님 ③): a first no that re-offers without a checkout: the kit puts the line at the end, then records
+            r = talk('연두부 첫거절시험 비싸요')
+            self.assertTrue(r['agent_says'].rstrip().endswith(st.SURVEY_Q), r['agent_says'])
+            self.assertEqual([(x['status'], x['path'], x['sku'], x['kind']) for x in rows()],
+                             [('asked', 'first_no', 'G1', '안 산')])
+            self.assertEqual(len(sent_with_q()), n0 + 4)                     # with the doubled close, after_checkout
         finally:
             if log.exists():
                 log.unlink()

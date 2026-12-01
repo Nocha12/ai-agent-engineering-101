@@ -196,6 +196,12 @@ class Live(unittest.TestCase):
     def shout(self):
         return json.loads(Path('shoutout.json').read_text(encoding='utf-8'))
 
+    def went(self, customer, kind, ts, conv=None, **kw):
+        """What the kit writes once a reply carrying the line went (ops/survey_trigger.py commit, 12/02)."""
+        with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps(dict({'ts': ts, 'status': 'asked', 'customer': customer, 'conversation': conv, 'kind': kind,
+                                     'channel': 'reply', 'path': 'model'}, **kw), ensure_ascii=False) + '\n')
+
     def agree(self, *names):
         for n in names:
             r = self.call(op='consent', customer=n, answer='yes')
@@ -222,7 +228,11 @@ class Live(unittest.TestCase):
         self.sale('o1')
         r = self.call(op='bought', customer='김씨', sku='MILK', name='흰우유 1L', order='o1')
         self.assertEqual(r['survey_ask'], '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?')
+        self.assertEqual((r['survey_meta']['kind'], r['survey_meta']['sku']), ('산', 'MILK'))
         self.assertNotIn('될까요', str(r))
+        self.assertEqual(self.survey_rows(), [])                     # 12/02: the tool writes no ask; the kit, once it went
+        self.assertNotIn('survey_asked', self.shout()['customers']['김씨'])
+        self.went('김씨', '산', T0)
         self.sale('o2')
         self.at(T0 + 3600)
         self.assertIsNone(self.call(op='bought', customer='김씨', sku='MILK', order='o2')['survey_ask'])   # same day
@@ -230,6 +240,7 @@ class Live(unittest.TestCase):
         self.sale('o3')
         self.at(T0 + 86400 + 60)
         self.assertIn('좋은 점', self.call(op='bought', customer='김씨', sku='MILK', order='o3')['survey_ask'])
+        self.went('김씨', '산', T0 + 86400 + 60)
         rows = self.survey_rows()
         self.assertEqual([(x['status'], x['kind']) for x in rows], [('asked', '산'), ('asked', '산')])
         a = self.call(op='survey', customer='김씨', kind='산', sku='MILK', item='흰우유 1L', good='답이 빨라요',
@@ -252,13 +263,14 @@ class Live(unittest.TestCase):
                                ensure_ascii=False) + '\n')
         self.sale('o1')
         self.assertIsNone(self.call(op='bought', customer='한씨', sku='MILK', order='o1')['survey_ask'])
-        # review M4: when the ask cannot be logged it is not asked (and not marked)
+        # review M4 / 12/02: the tool writes and marks nothing; an unwritable log is the kit's check (take_model strips
+        # the line when the ask cannot be recorded)
         self.sale('o2')
         logp = Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl')
         logp.unlink()
-        logp.mkdir()                                         # a directory: the append fails
+        logp.mkdir()                                         # a directory: nothing could be written
         try:
-            self.assertIsNone(self.call(op='bought', customer='오씨', sku='MILK', order='o2')['survey_ask'])
+            self.assertIn('좋은 점', self.call(op='bought', customer='오씨', sku='MILK', order='o2')['survey_ask'])
             self.assertNotIn('survey_asked', self.shout()['customers']['오씨'])
         finally:
             logp.rmdir()
@@ -273,6 +285,7 @@ class Live(unittest.TestCase):
         self.sale('o2')
         r = self.call(op='bought', customer='a person in your app', sku='MILK', order='o2', task='t-anon')
         self.assertIn('좋은 점', r['survey_ask'])
+        self.went('(익명)', '산', T0, conv='t-anon')
         self.sale('o3')
         self.assertIsNone(self.call(op='bought', customer='a person in your app', sku='MILK', order='o3', task='t-anon')['survey_ask'])
         # order: a checkout reply carries nothing; the survey comes only from bought (after the payment) or a last no
@@ -281,7 +294,7 @@ class Live(unittest.TestCase):
         self.assertIn('결제서 답에는 아무 줄도 붙이지 않는다', a['note'])
         self.sale('o5')
         b = self.call(op='bought', customer='정씨', sku='MILK', order='o5')
-        self.assertIn('결제서·정산 안내 뒤', b['note'])
+        self.assertIn('정산 안내 뒤', b['note'])
         import re as _re
         goal = json.loads((Path(__file__).resolve().parent.parent / 'agent.json').read_text(encoding='utf-8'))['goal']
         self.assertIn('정산 없이 결제서만 내는 답에는 설문·연락 동의를 직접 붙이지 않는다', goal)
@@ -1095,6 +1108,8 @@ class Live(unittest.TestCase):
         self.assertIn('무리해서 권하지 않을게요', c2['say'])
         self.assertNotIn('될까요', c2['say'])                              # no consent line (#14815)
         self.assertIn('좋은 점 하나랑 아쉬운 점', c2['survey_ask'])         # the survey, once
+        self.assertEqual(c2['survey_meta']['kind'], '안 산')
+        self.assertEqual(self.survey_rows(), [])                           # 12/02 01:06: nothing written before it goes
         c3 = self.decline('f92a445a', 'APPLE', 'a1', 23381)
         self.assertTrue(c3['close'])
         self.assertNotIn('survey_ask', c3)                                 # asked once
@@ -1116,6 +1131,26 @@ class Live(unittest.TestCase):
         rows = [json.loads(l) for l in Path('logs/persuade.test.jsonl' if self.kit.testing else 'logs/persuade.jsonl')
                 .read_text(encoding='utf-8').splitlines()]
         self.assertEqual({x.get('conversation') for x in rows}, {'t-gone'})   # survey_trigger finds a first no and gone
+
+    def test_an_ask_that_never_went_counts_for_nothing(self):   # 12/02 owner 1202 C: 01:06:40 강순옥-a520
+        self.sale('o1')
+        self.went('강씨-a520', '안 산', T0 - 600, lost_deal='last_refusal')     # written, its reply refused
+        self.assertIsNone(self.call(op='bought', customer='강씨-a520', sku='MILK', order='o1')['survey_ask'])
+        with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': T0 - 60, 'status': 'withdrawn', 'reason': 'not_sent', 'customer': '강씨-a520',
+                                'conversation': None, 'asked_ts': T0 - 600, 'ref': None}, ensure_ascii=False) + '\n')
+        s = self.shout()
+        s['customers']['강씨-a520']['survey_asked'] = T0 - 600              # the old tool's mark is not read any more
+        Path('shoutout.json').write_text(json.dumps(s, ensure_ascii=False), encoding='utf-8')
+        self.sale('o2')
+        r = self.call(op='bought', customer='강씨-a520', sku='MILK', order='o2')
+        self.assertIn('좋은 점', r['survey_ask'])
+        self.went('강씨-a520', '산', T0)                                    # a plain withdrawn does not free the day
+        with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': T0, 'status': 'withdrawn', 'customer': '강씨-a520', 'asked_ts': T0, 'ref': None},
+                               ensure_ascii=False) + '\n')
+        self.sale('o3')
+        self.assertIsNone(self.call(op='bought', customer='강씨-a520', sku='MILK', order='o3')['survey_ask'])
 
     def test_survey_answer_kind_from_the_ask_and_a_stop_is_an_opt_out(self):  # review N3
         with open(Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl'), 'a', encoding='utf-8') as f:

@@ -24,6 +24,15 @@ customer who says no once gets one re-offer and usually leaves, so the second no
    - sold_out: a reply to a named customer for whom this run recorded the item asked for as sold out (sold_out():
      restock_shoutout op want, lost_deal_recorded) and no checkout goes. Anonymous customers get no sold-out row.
    Neither ever goes in a reply that carries a checkout.
+2c. 12/02 (owner 1202 #14834, 01:06 강순옥 사고): an ask is written only once its reply went. take_for_reply() and
+   take_now() reserve (in this process, under LOCK) and return the row; the kit calls commit(root, row, sent) after
+   the reply and the row is written only when it went ('sent'). A reply the model wrote with SURVEY_Q in it
+   (restock_shoutout survey_ask after a last no, op bought) goes through take_model(): recorded after it went, or the
+   line taken out (strip_q) when it may not be asked now. Path first_no: the reply to a first no (op declined that
+   re-offers) gets the line from the kit, never with a checkout. A row that was written but never went is corrected
+   by a withdrawn row with reason not_sent (asked_ts and ref of the row); live_asks() leaves such asks out of every
+   limit. shoutout.json survey_asked is no longer read: logs/survey.jsonl is the one record (the tool wrote that
+   field only together with an asked row).
 3. Limits, all paths together: one ask a customer a day (an anonymous conversation once), never after a stop
    (shoutout.json opt_out, or a survey.jsonl opt_out row), never in the same reply as the customer's own stop.
 
@@ -48,6 +57,8 @@ SURVEY_TAIL = 4 << 20
 PENDING = 'logs/survey-pending.json'
 LOG = 'logs/survey.jsonl'
 TRACE = 'logs/survey-trigger.jsonl'
+VOID = 'not_sent'                # a withdrawn row with this reason: the ask never went (live_asks)
+RESERVE_TTL = 300                # a reply in flight holds its customer this long at most (commit() frees it)
 ANON = ('did not say who it is', 'a person in your app')
 NAME = re.compile(r'[가-힣]{2,6}-[0-9a-f]{4}')   # a village customer's name on a checkout (contact_book)
 APP = 'a person in your app'
@@ -66,6 +77,7 @@ SHORT_NO = re.compile(r'^\s*(?:싫어요?|싫습니다|사양(?:할게요|합니
                       r'|^\s*(?:[가-힣]+\s+)?(?:질문|설문|앙케이트)\s*(?:은|는)?\s*(?:사양|됐|괜찮|그만)[가-힣]{0,5}[\s.!~]*$')
 TEXT_ROOM = 1200                 # a longer reply gets no line (checkout terms go before it; customers read 2000)
 LOCK = threading.Lock()          # the kit's reply threads and contact_book's thread: check and append together
+_HELD = {}                       # customer ('n:'+name) or anonymous conversation ('c:'+conv) -> reserved at (in flight)
 
 
 def is_stop(text):
@@ -122,8 +134,81 @@ def _who_match(p, r):
     return bool(p.get('conversation')) and r.get('conversation') == p['conversation']
 
 
+def _ts(v):
+    return int(_num(v, -1.0))
+
+
+def live_asks(survey):
+    """The rows without the asks a withdrawn not_sent row corrects (same customer, asked_ts and ref): asks that never
+    went to the customer (12/02 01:06 강순옥: the tool wrote the row, the reply was refused)."""
+    gone = {(r.get('customer'), _ts(r.get('asked_ts')), r.get('ref')) for r in survey or []
+            if r.get('status') == 'withdrawn' and r.get('reason') == VOID}
+    if not gone:
+        return list(survey or [])
+    return [r for r in survey if not (r.get('status') == 'asked' and (r.get('customer'), _ts(r.get('ts')), r.get('ref')) in gone)]
+
+
+def _held_key(name, conv):
+    return ('n:' + name) if name else ('c:' + str(conv or ''))
+
+
+def _held(name, conv, now):
+    t = _HELD.get(_held_key(name, conv))
+    return t is not None and abs(now - t) < RESERVE_TTL
+
+
+def _hold(row, name, conv, now):
+    k = _held_key(name, conv)
+    _HELD[k] = now
+    row['_held'] = k                                     # commit() frees it; never written to the log
+    return row
+
+
+def _writable(root):
+    try:
+        with open(os.path.join(str(root), LOG), 'a', encoding='utf-8'):
+            return True
+    except OSError:
+        return False
+
+
+def commit(root, row, sent, now=None):
+    """After the reply that carried the line: write the ask row only when it went (sent). Frees the customer either
+    way. True when written."""
+    if not isinstance(row, dict):
+        return False
+    with LOCK:
+        k = row.get('_held')
+        if k is not None:
+            _HELD.pop(k, None)
+        if not sent:
+            return False
+        out = {k2: v for k2, v in row.items() if k2 != '_held'}
+        t = int(time.time() if now is None else now)
+        if out.get('ts') != t:
+            out['decided_ts'], out['ts'] = out.get('ts'), t
+        try:
+            with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
+                f.write(json.dumps(out, ensure_ascii=False) + '\n')
+        except OSError:                                 # review survey3 M3: it went but could not be counted: say so
+            try:
+                with open(os.path.join(str(root), TRACE), 'a', encoding='utf-8') as f:
+                    f.write(json.dumps({'ts': t, 'event': 'sent_unlogged', 'row': out},   # the row, to add later
+                                       ensure_ascii=False) + '\n')
+            except OSError:
+                pass
+            return False
+    return True
+
+
+def strip_q(text):
+    """The reply without the survey line (a model-written one that may not be asked now)."""
+    t = re.sub(r'[ \t]*\n*[ \t]*' + re.escape(SURVEY_Q), '', str(text or ''))
+    return t.rstrip() if t != str(text or '') else t
+
+
 def consumed(p, survey):
-    for r in survey:
+    for r in live_asks(survey):
         if r.get('status') != 'asked':
             continue
         if p.get('ref') and r.get('ref') == p['ref']:
@@ -144,17 +229,12 @@ def opted_out(name, survey, shout, conv=None):
 
 
 def asked_today(name, conv, survey, shout, now):
-    """An ask within SURVEY_GAP for this customer (named) or this conversation (anonymous), by any path."""
-    custs = (shout or {}).get('customers') if isinstance(shout, dict) else None
-    if name:
-        c = custs.get(name) if isinstance(custs, dict) and isinstance(custs.get(name), dict) else {}
-        if now - _num(c.get('survey_asked')) < SURVEY_GAP:
-            return True
-    else:
-        anon = (shout or {}).get('anon_survey') if isinstance(shout, dict) else None
-        if conv and isinstance(anon, dict) and now - _num(anon.get(conv)) < SURVEY_GAP:
-            return True
-    for r in survey:
+    """An ask within SURVEY_GAP for this customer (named) or this conversation (anonymous), by any path, or one in
+    flight (a reply carrying the line not yet back). Only asks that went count (live_asks); shoutout.json
+    survey_asked / anon_survey are not read (12/02: the tool wrote them before the reply went)."""
+    if _held(name, conv, now):
+        return True
+    for r in live_asks(survey):
         if r.get('status') != 'asked' or now - _num(r.get('ts')) >= SURVEY_GAP:
             continue
         if (name and r.get('customer') == name) or (not name and conv and r.get('conversation') == conv):
@@ -346,15 +426,13 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
         for k in ('lost_order', 'lost_deal', 'order'):
             if p.get(k):
                 row[k] = p[k]
-        try:
-            with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
-                f.write(json.dumps(row, ensure_ascii=False) + '\n')
-        except OSError:
-            return None                                 # not counted anywhere: not asked
+        if not _writable(root):
+            return None                                 # could not be counted: not asked
+        _hold(row, name, conv, now)                     # written by commit() once the reply went (12/02)
     return '\n\n' + SURVEY_Q, row
 
 
-NOW_PATHS = ('after_checkout', 'sold_out')
+NOW_PATHS = ('after_checkout', 'first_no', 'sold_out')
 
 
 def checkout_reply_before(root, task, ev_id, now=None):
@@ -412,11 +490,11 @@ def _paid(root, conv):
                for r in _tail_rows(os.path.join(str(root), 'logs/sales.jsonl'), SALES_TAIL))
 
 
-def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sku=None, ev_id=None):
-    """(line, ask row) for the two moments of 12/02 (path: after_checkout, sold_out, or auto: after_checkout when
-    checkout_reply_before(task, ev_id), else sold_out when sku, decided after the cheap checks) under the same limits as
-    take_for_reply(); else None. Never in a reply that carries a checkout (checkout_now). The ask row is written first
-    (under LOCK): a reply that then fails is withdrawn()."""
+def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sku=None, ev_id=None, first_no=None):
+    """(line, ask row) for the moments of 12/02 (path: after_checkout, first_no, sold_out, or auto: after_checkout when
+    checkout_reply_before(task, ev_id), else first_no when this reply answers a first no (first_no: its sku), else
+    sold_out when sku, decided after the cheap checks) under the same limits as take_for_reply(); else None. Never in a
+    reply that carries a checkout (checkout_now). Nothing is written here: commit() writes the row once the reply went."""
     now = time.time() if now is None else now
     if (path not in NOW_PATHS and path != 'auto') or checkout_now:
         return None
@@ -433,13 +511,15 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
     survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
     if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
         return None                                     # the cheap checks before the log reads below (review r1 M1)
-    if path == 'auto':                                  # (1) first, then (4)
+    if path == 'auto':                                  # (1) first, then (3) a first no, then (4)
         path = ('after_checkout' if checkout_reply_before(root, task, ev_id, now)
-                else 'sold_out' if sku and name else None)
+                else 'first_no' if first_no else 'sold_out' if sku and name else None)
         if path is None:
             return None
     if path == 'sold_out' and not name:
         return None
+    if path == 'first_no':
+        sku = first_no if isinstance(first_no, str) else sku
     with LOCK:
         survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
         if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
@@ -448,17 +528,76 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
         row = {'ts': int(now), 'status': 'asked', 'customer': name or '(익명)', 'conversation': None if name else conv,
                'kind': kind, 'sku': sku, 'item': None, 'channel': 'next_reply', 'path': path,
                'ref': '%s:%s:%d' % (path, name or conv, int(now))}
-        try:
-            with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
-                f.write(json.dumps(row, ensure_ascii=False) + '\n')
-        except OSError:
+        if path == 'first_no':
+            row['lost_deal'] = 'first_no'
+        if not _writable(root):
             return None
+        _hold(row, name, conv, now)                     # written by commit() once the reply went (12/02)
     return '\n\n' + SURVEY_Q, row
 
 
+def take_model(root, frm, task, text, said, meta=None, now=None, checkout_now=False):
+    """The model wrote SURVEY_Q into its reply (restock_shoutout survey_ask: a last no, op bought). The ask row to
+    commit() once the reply went, or None: then the line must come out of the reply (strip_q), it may not be asked
+    now (a checkout goes with this reply: the survey never with a checkout, app guest, the customer's own stop, opted
+    out, asked today or in flight, opt_out unreadable). meta: the
+    tool's survey_meta for this customer (kind, sku, item, lost_deal)."""
+    now = time.time() if now is None else now
+    if (SURVEY_Q not in str(text or '') or checkout_now or APP in str(frm or '') or is_stop(said)
+            or not isinstance(meta, dict)):
+        return None                                     # review survey3 I1: only a line the tool gave this customer
+    name, conv = customer_key(frm), conversation(task)
+    if not name and not conv:
+        return None
+    shout = _shoutout(root)
+    if shout is None:
+        return None
+    m = meta if isinstance(meta, dict) else {}
+    with LOCK:
+        survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
+        if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
+            return None
+        kind = m.get('kind') if m.get('kind') in ('산', '안 산') else ('산' if conv and _paid(root, conv) else '안 산')
+        row = {'ts': int(now), 'status': 'asked', 'customer': name or '(익명)', 'conversation': None if name else conv,
+               'kind': kind, 'sku': m.get('sku'), 'item': m.get('item'), 'channel': 'reply', 'path': 'model',
+               'ref': 'model:%s:%d' % (name or conv, int(now))}
+        if m.get('lost_deal'):
+            row['lost_deal'] = m['lost_deal']
+        if not _writable(root):
+            return None
+        _hold(row, name, conv, now)
+    return row
+
+
+def first_no(name, args, out):
+    """(customer or None, conversation, sku) when this tool answer is a first no that re-offers (restock_shoutout op
+    declined, persuade true): the reply to it may end with the survey (path first_no, 대표님 ③), else None."""
+    if name != 'restock_shoutout' or not isinstance(args, dict) or args.get('op') != 'declined':
+        return None
+    res = out.get('result') if isinstance(out, dict) and out.get('ok') else None
+    if not isinstance(res, dict) or res.get('ok') is not True or res.get('persuade') is not True:
+        return None
+    sku = args.get('sku') if isinstance(args.get('sku'), str) and args.get('sku').strip() else None
+    if not sku:
+        return None
+    return (customer_key(args.get('customer')), conversation(args.get('task') or args.get('conversation')), sku.strip()[:40])
+
+
+def survey_meta(name, args, out):
+    """(customer or None, conversation, meta) when this restock_shoutout answer gave the model a survey_ask."""
+    if name != 'restock_shoutout' or not isinstance(args, dict):
+        return None
+    res = out.get('result') if isinstance(out, dict) and out.get('ok') else None
+    if not isinstance(res, dict) or not res.get('survey_ask'):
+        return None
+    m = res.get('survey_meta') if isinstance(res.get('survey_meta'), dict) else {}
+    return (customer_key(args.get('customer')), conversation(args.get('task') or args.get('conversation')),
+            {k: m.get(k) for k in ('kind', 'sku', 'item', 'lost_deal') if m.get(k)})
+
+
 def withdraw(root, row):
-    """The reply with the survey did not go: the ask is withdrawn (survey_harness counts it neither as an ask nor as
-    무응답). It still counts for the day's limit, on the safe side."""
+    """An old path (before 12/02 commit()): the reply with the survey did not go: the ask is withdrawn (survey_harness
+    counts it neither as an ask nor as 무응답). Without reason not_sent it still counts for the day's limit."""
     try:
         with open(os.path.join(str(root), LOG), 'a', encoding='utf-8') as f:
             f.write(json.dumps({'ts': int(time.time()), 'status': 'withdrawn', 'ref': row.get('ref'),
