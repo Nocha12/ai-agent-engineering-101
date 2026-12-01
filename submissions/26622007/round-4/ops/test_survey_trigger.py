@@ -400,6 +400,7 @@ class SentOnly(unittest.TestCase):
         self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't1', '네.', '', None, T0))         # no line
         self.assertIsNone(st.take_model(self.d, 'a person in your app', 't1', q, '', None, T0))
         self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't1', q, '그만 보내세요', None, T0))
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't1', q, '', None, T0, checkout_now=True))   # never with a checkout
         self.put({'ts': T0 - 9 * 86400, 'status': 'opt_out', 'customer': '최씨-0002'})
         self.assertIsNone(st.take_model(self.d, FROM % '최씨-0002', 't1', q, '', None, T0))
         a = st.take_model(self.d, FROM % '김씨-0001', 't1', q, '', None, T0)

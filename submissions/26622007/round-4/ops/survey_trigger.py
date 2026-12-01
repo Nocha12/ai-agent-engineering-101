@@ -530,13 +530,14 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
     return '\n\n' + SURVEY_Q, row
 
 
-def take_model(root, frm, task, text, said, meta=None, now=None):
+def take_model(root, frm, task, text, said, meta=None, now=None, checkout_now=False):
     """The model wrote SURVEY_Q into its reply (restock_shoutout survey_ask: a last no, op bought). The ask row to
     commit() once the reply went, or None: then the line must come out of the reply (strip_q), it may not be asked
-    now (app guest, the customer's own stop, opted out, asked today or in flight, opt_out unreadable). meta: the
+    now (a checkout goes with this reply: the survey never with a checkout, app guest, the customer's own stop, opted
+    out, asked today or in flight, opt_out unreadable). meta: the
     tool's survey_meta for this customer (kind, sku, item, lost_deal)."""
     now = time.time() if now is None else now
-    if SURVEY_Q not in str(text or '') or APP in str(frm or '') or is_stop(said):
+    if SURVEY_Q not in str(text or '') or checkout_now or APP in str(frm or '') or is_stop(said):
         return None
     name, conv = customer_key(frm), conversation(task)
     if not name and not conv:

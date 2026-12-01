@@ -1170,7 +1170,8 @@ def install(ak, logs, checkout=False):
                 if (ev is not None and getattr(ev, 'kind', None) == 'a2a' and not ev.done.is_set()
                         and (args or {}).get('state') != 'failed'):
                     asked = survey_trigger.take_model(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
-                                                      text0, getattr(ev, 'text', ''), meta=meta_here(ev))
+                                                      text0, getattr(ev, 'text', ''), meta=meta_here(ev),
+                                                      checkout_now=live)
                 if asked is None:
                     effective = dict(effective, text=survey_trigger.strip_q(text0))
             elif (survey_trigger is not None and ev is not None and getattr(ev, 'kind', None) == 'a2a'
