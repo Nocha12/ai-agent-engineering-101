@@ -48,4 +48,11 @@ def test(run,kit):
   assert not alike(d), d                         # r5 I1: never two alike
  finally:
   if os.path.exists('card.test.json'): os.remove('card.test.json')
+ # owner-1202 nonfood3: a goods unit (Kleenex B, 24 h held) on the card at the goal (3) floor (16,020 x 1.12 + 210) / 0.87
+ gd={'units':[{'sku':'Ge7c7a1f6','name':'크리넥스 3겹 데코&소프트 와이드 35mX24롤','kind':'goods','grade':'B','cost':16020,'supplied_at':now-24*3600,'expires_at':None}]}
+ try:
+  out=run({'_inventory':gd,'_now':now},kit)
+  assert 'B20,865' in out['stock'], out
+ finally:
+  if os.path.exists('card.test.json'): os.remove('card.test.json')
  return 'ok'
