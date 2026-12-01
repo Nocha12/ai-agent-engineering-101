@@ -962,11 +962,12 @@ def install(ak, logs, checkout=False):
         return str(getattr(ev, 'task', None) or getattr(ev, 'id', ''))
 
     def sold_out_here(ev):
-        """12/02 (4): the SKU this run recorded sold out for this message's own named customer (restock_shoutout want,
-        review r1 C1), else None."""
-        key = survey_trigger.customer_key(getattr(ev, 'frm', None)) if ev is not None else None
-        mine = [sku for who, sku in list(getattr(par, 'sold_out', None) or ()) if key and who == key]
-        return mine[-1] if mine else None
+        """12/02 (4): the SKU recorded sold out (restock_shoutout want, review r1 C1) while this very message of its
+        named customer was waiting (review survey2 N1: by message, not by run), else None."""
+        if ev is None:
+            return None
+        return survey_trigger.sold_out_for(getattr(par, 'sold_out', None), getattr(ev, 'frm', None),
+                                           getattr(ev, 'id', None))
 
     def _marks_here(attr, ev):
         """par marks (customer or None, conversation, value) for this message's own customer: named by name, anonymous by
@@ -1265,7 +1266,7 @@ def install(ak, logs, checkout=False):
     def run_seen(self, events):
         seen.mind, seen.taken, seen.readded = self, list(events or []), set()   # the run's first prompt is cut too (r5 M2)
         par.stock_at, par.told, par.asked, par.calls = 0, {}, set(), 0
-        par.sold_out = []                       # 12/02 (4): (customer or None, sku) sold out in this run
+        par.sold_out = []                       # 12/02 (4): (customer, sku, open message ids) sold out
         par.first_no, par.survey_meta = [], []  # 12/02 (3), model lines: (customer or None, conversation, value)
         par.events, par.slept_back = list(events or []), False
         par.deadline = time.time() + 60 * float((getattr(self, 'agent', None) or {}).get('run_minutes') or 8)   # as the kit's run (r3 M2)
@@ -1580,7 +1581,7 @@ def install(ak, logs, checkout=False):
         try:                                    # 12/02 (4): the item asked for has no stock (survey_trigger.sold_out)
             so = survey_trigger.sold_out(name, args, out) if survey_trigger is not None else None
             if so and isinstance(getattr(par, 'sold_out', None), list):
-                par.sold_out.append(so)
+                par.sold_out.append(survey_trigger.sold_out_mark(so, getattr(par, 'events', None)))   # review N1
         except Exception:
             pass
         try:                                    # 12/02 (3) a first no; the meta of a survey_ask the model may paste

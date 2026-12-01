@@ -21,8 +21,10 @@ customer who says no once gets one re-offer and usually leaves, so the second no
    - after_checkout: the reply right after the one that carried a checkout in the same conversation
      (checkout_reply_before(): its delivery_bound row in logs/checkouts.jsonl, that reply out in logs/messages.jsonl,
      and no other reply of the conversation since);
-   - sold_out: a reply to a named customer for whom this run recorded the item asked for as sold out (sold_out():
-     restock_shoutout op want, lost_deal_recorded) and no checkout goes. Anonymous customers get no sold-out row.
+   - sold_out: the reply to the very message of a named customer during which the item asked for was recorded sold
+     out (sold_out(): restock_shoutout op want, lost_deal_recorded; sold_out_mark()/sold_out_for(), review survey2
+     N1: by message, not by run), no checkout goes and the reply offers no other item or substitute with a price
+     (offers_other(): a sale may still follow, 12/02 66ba8fc5). Anonymous customers get no sold-out row.
    Neither ever goes in a reply that carries a checkout.
 2c. 12/02 (owner 1202 #14834, 01:06 강순옥 사고): an ask is written only once its reply went. take_for_reply() and
    take_now() reserve (in this process, under LOCK) and return the row; the kit calls commit(root, row, sent) after
@@ -70,11 +72,17 @@ STOP = re.compile(r'그만\s*(?:보내|하세요|해\s*주|받|좀|두세요|할
                   r'|^\s*그만(?![큼하한두둔])'
                   r'|보내지\s*(?:마|말)|원치\s*않|받지\s*않(?:을게|겠|고\s*싶)|수신\s*거부'
                   r'|연락\s*(?:하지|주지)\s*(?:마|말)'
-                  r'|(?<![\w-])stop(?![\w-])|unsubscribe|\bno\s+thanks?\b', re.I)
+                  r'|(?<![\w-])stop(?![\w-])|unsubscribe|^\s*no\s+thank(?:s|\s+you)?[\s.!~]*$', re.I)
+# review 1201 r3 m1: '(안|못) 받' only after 알림·연락·안내·질문·설문·이런 거·이제·앞으로 (never 결제서를 못 받겠어요), and
+# 설문 안 할게요 / 안내는 사양할게요 / 설문 같은 건 사양 as a whole short reply.
 SHORT_NO = re.compile(r'^\s*(?:싫어요?|싫습니다|사양(?:할게요|합니다|하겠습니다)?|거절(?:할게요|합니다)?'
                       r'|필요\s*없(?:어요|습니다|음)|됐어요|됐습니다)[\s.!~]*$'
-                      r'|^\s*(?:[가-힣]+\s+){0,2}(?:안|못)\s*받(?:을게요?|겠습니다|겠어요)[\s.!~]*$'
-                      r'|^\s*(?:[가-힣]+\s+)?(?:질문|설문|앙케이트)\s*(?:은|는)?\s*(?:사양|됐|괜찮|그만)[가-힣]{0,5}[\s.!~]*$')
+                      r'|^\s*(?:(?:알림|연락|안내|질문|설문|앙케이트|이런\s*(?:거|것|연락|안내|질문|설문)|이제|앞으로)'
+                      r'(?:은|는|도|을|를|이|가)?\s*){0,3}(?:안|못)\s*받(?:을게요?|겠습니다|겠어요|을래요)[\s.!~]*$'
+                      r'|^\s*(?:[가-힣]+\s+){0,2}(?:질문|설문|앙케이트|답)(?:은|는|도|을|를)?\s*안\s*할(?:게요|래요)[\s.!~]*$'
+                      r'|^\s*(?:[가-힣]+\s+)?안내\s*(?:은|는)?\s*사양(?:할게요|합니다|하겠습니다)[\s.!~]*$'
+                      r'|^\s*(?:[가-힣]+\s+)?(?:질문|설문|앙케이트)\s*(?:은|는)?(?:\s*같은\s*(?:건|거|것은?))?\s*'
+                      r'(?:사양|됐|괜찮|그만)[가-힣]{0,5}[\s.!~]*$')
 TEXT_ROOM = 1200                 # a longer reply gets no line (checkout terms go before it; customers read 2000)
 LOCK = threading.Lock()          # the kit's reply threads and contact_book's thread: check and append together
 _HELD = {}                       # customer ('n:'+name) or anonymous conversation ('c:'+conv) -> reserved at (in flight)
@@ -485,6 +493,43 @@ def sold_out(name, args, out):
     return None
 
 
+# review survey2 N1 (12/02 66ba8fc5 02:32:42): a reply that says the item is gone and then offers another item or a
+# substitute with its price is still selling (a checkout may follow it), not the end of a sold-out: no (4) there
+OFFER = re.compile(r'\d[\d,.]*\s*만?\s*(?:원|크레딧|credits?(?![a-z])|cr(?![a-z]))|대체\s*(?:품|상품|제품)', re.I)
+
+
+def offers_other(text):
+    return bool(OFFER.search(str(text or '')))
+
+
+def _open(e):
+    try:
+        return not e.done.is_set()
+    except Exception:
+        return False
+
+
+def sold_out_mark(so, events):
+    """review survey2 N1: the sold-out mark (customer, sku, message ids) for the customer messages this tool answer
+    can be about: the run's a2a messages of that customer still waiting when it came. A later message of the same run
+    (and the reply to it) never takes it."""
+    who, sku = so[0], so[1]
+    ids = tuple(str(getattr(e, 'id', '')) for e in list(events or ())
+                if getattr(e, 'kind', None) == 'a2a' and _open(e) and who
+                and customer_key(getattr(e, 'frm', None)) == who and getattr(e, 'id', None) is not None)
+    return (who, sku, ids)
+
+
+def sold_out_for(marks, frm, ev_id):
+    """The SKU of the newest sold-out mark made while this very message (ev_id) of this customer was waiting."""
+    key = customer_key(frm)
+    if not key or ev_id is None:
+        return None
+    mine = [m[1] for m in list(marks or ()) if isinstance(m, tuple) and len(m) == 3 and m[0] == key
+            and str(ev_id) in m[2]]
+    return mine[-1] if mine else None
+
+
 def _paid(root, conv):
     return any(isinstance(r.get('checkout_order'), str) and conversation(r['checkout_order']) == conv and r.get('tx_hash')
                for r in _tail_rows(os.path.join(str(root), 'logs/sales.jsonl'), SALES_TAIL))
@@ -516,8 +561,8 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
                 else 'first_no' if first_no else 'sold_out' if sku and name else None)
         if path is None:
             return None
-    if path == 'sold_out' and not name:
-        return None
+    if path == 'sold_out' and (not name or offers_other(text)):
+        return None                                     # review survey2 N1: a priced offer is not an end
     if path == 'first_no':
         sku = first_no if isinstance(first_no, str) else sku
     with LOCK:

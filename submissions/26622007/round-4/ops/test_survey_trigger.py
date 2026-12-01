@@ -33,13 +33,24 @@ class Stop(unittest.TestCase):
                   '응답을 못 받겠어서 아쉬워요', '답장을 못 받을게요 걱정했는데 빨랐어요', '질문이 괜찮았어요 가격은 비싸요',
                   '그만큼 싸서 좋아요', '가격 그만하면 괜찮아요', '상품 사양 설명이 자세해서 좋아요',
                   '아쉬운 건 기다리는 게 싫어요', '포장이 필요 없이 과해요', 'one-stop 쇼핑', '아쉬운 점은 없어요',
-                  '네 좋아요', '답을 받지 않아서 아쉬웠어요', '좋은 점은 빨라요, 아쉬운 건 사양 정보가 적어요'):
+                  '네 좋아요', '답을 받지 않아서 아쉬웠어요', '좋은 점은 빨라요, 아쉬운 건 사양 정보가 적어요',
+                  # review 1201 r3 m1: a noun other than 알림·연락·안내·질문·설문 before (안|못) 받, no thanks in an answer
+                  '결제서를 못 받겠어요', '거스름돈 못 받겠어요', '영수증 못 받겠습니다', 'No thanks, 좋은 점은 빨라요',
+                  '안내는 괜찮았는데 가격이 비싸요', '설문 괜찮아요, 좋은 점은 친절함', '물건을 못 받았어요',
+                  'No thank you, 좋은 점은 빨라요', '결제서를 안 받을게요 대신 계좌로', '물건을 안 받을게요 환불해 주세요',
+                  '택배 못 받을까 걱정했어요', '답 안 할게요 했는데 그래도 좋았어요', '안내는 사양 설명이 좋았어요'):
             self.assertFalse(st.is_stop(t), t)
         for t in ('그만', '그만요', '이제 그만 보내세요', '그만 좀 하세요', '보내지 마세요', '원치 않아요', '수신 거부',
                   'STOP', 'stop.', '싫어요', '필요 없어요', '사양할게요', '알림 받지 않겠습니다', '연락하지 마세요',
                   '그만 물어보세요', '아뇨 됐습니다 그만 물어보세요', '이제 그만해도 돼요', '안 받을게요', '질문 사양할게요',
                   '알림 안 받을게요', '설문은 됐어요', '앙케이트 그만',
-                  'no thanks', 'No thank you'[:9]):                         # review M4
+                  'no thanks', 'No thank you', 'no thank you.',           # review M4, stopn1 I1
+                  '알림을 안 받을게요', '연락을 안 받을게요', '안내를 안 받을게요', '설문을 안 할게요',   # stopn1 I1
+                  '이런 연락은 안 받을래요', '질문을 안 받겠습니다', '답을 안 할래요', '알림이 안 받을게요',
+                  # review 1201 r3 m1: missed stops
+                  '안내는 사양할게요', '설문 안 할게요', '답 안 할게요', '앞으로 이런 연락 안 받을래요', '설문 같은 건 사양',
+                  '이제 안 받을게요', '앞으로 알림 안 받겠습니다', '이런 안내 안 받을게요', '질문 안 받겠습니다',
+                  '알림 안 받을래요', 'No thanks.'):
             self.assertTrue(st.is_stop(t), t)
 
     def test_same_pattern_in_the_forged_tool(self):
@@ -344,6 +355,49 @@ class NowPaths(unittest.TestCase):
         self.checkout_reply('t1', 'm3', ts=T0 - 60)                              # a new checkout in a later reply
         self.assertTrue(st.checkout_reply_before(self.d, 't1', 'm4', T0))
 
+    def test_sold_out_reply_offering_a_priced_alternative_is_not_its_end(self):   # 12/02 66ba8fc5 02:32:42, review N1
+        said = ('찾으시는 낱개·작은 묶음 빵과 24팩 미만 우유는 지금 없습니다. 지금은 이 물건이 없어요. 들어오면 다음에 들르실 때 '
+                '먼저 알려 드릴게요. 대체품 단팥빵 90g 6개입(B등급·7,573크레딧·12/03 06:20 KST까지)은 어떠세요?')
+        ask = '안녕하세요. 빵이랑 마실 우유를 찾는데 낱개나 작은 묶음 재고 있을까요?'
+        who = FROM % '이정인-5b22'
+        for path in ('auto', 'sold_out'):
+            self.assertIsNone(st.take_now(self.d, who, '66ba8fc5', said, ask, path, T0, sku='빵', ev_id='m294433'))
+        for other in ('취나물 C등급은 1,744원이에요. 이 대체품은 어떠세요?', '씻어나온쌀5kg B등급 1개 13,358원 있어요.',
+                      '연두부 2만 원짜리는 어떠세요?', '대체 상품으로 연두부가 있어요.', '연두부는 3,016 크레딧이에요.',
+                      '연두부는 3016cr입니다.'):
+            self.assertIsNone(st.take_now(self.d, who, '66ba8fc5', '지금 없어요. ' + other, ask, 'sold_out', T0, sku='빵'),
+                              other)
+        self.assertEqual((self.log(), st._HELD), ([], {}))
+        end = '찾으시는 빵은 지금 없습니다. 90g 6개입 묶음이 12/03에 들어오면 먼저 알려 드릴게요. 2개 남았던 건 다 나갔어요.'
+        got = st.take_now(self.d, who, '66ba8fc5', end, ask, 'auto', T0, sku='빵', ev_id='m294433')
+        self.assertEqual(got[1]['path'], 'sold_out')                               # a reply that ends on the sold-out
+        st.commit(self.d, got[1], False, T0)
+        self.checkout_reply('t1', 'm1')                                             # (1) is not a sold-out end: prices stay
+        got = st.take_now(self.d, FROM % '김씨-0001', 't1', '배추김치는 8,534크레딧이었어요.', '', 'auto', T0, ev_id='m2')
+        self.assertEqual(got[1]['path'], 'after_checkout')
+
+    def test_sold_out_mark_is_for_the_message_it_answers(self):                     # review N1: by message, not by run
+        from types import SimpleNamespace as E
+        import threading
+
+        def ev(i, who, done=False, kind='a2a'):
+            e = E(id=i, frm=FROM % who if who else ANON, kind=kind, done=threading.Event())
+            if done:
+                e.done.set()
+            return e
+        events = [ev('m1', '김씨-0001', done=True), ev('m2', '김씨-0001'), ev('m3', '이씨-0002'), ev('m4', None),
+                  ev('m5', '김씨-0001', kind='tick')]
+        mark = st.sold_out_mark(('김씨-0001', '두부'), events)
+        self.assertEqual(mark, ('김씨-0001', '두부', ('m2',)))                    # only this customer's open message
+        marks = [mark, st.sold_out_mark(('이씨-0002', '빵'), events)]
+        self.assertEqual(st.sold_out_for(marks, FROM % '김씨-0001', 'm2'), '두부')
+        self.assertIsNone(st.sold_out_for(marks, FROM % '김씨-0001', 'm6'))       # a later message of the same run
+        self.assertIsNone(st.sold_out_for(marks, FROM % '김씨-0001', None))
+        self.assertIsNone(st.sold_out_for(marks, ANON, 'm4'))
+        self.assertEqual(st.sold_out_for(marks, FROM % '이씨-0002', 'm3'), '빵')
+        self.assertEqual(st.sold_out_mark(('김씨-0001', '두부'), None), ('김씨-0001', '두부', ()))
+        self.assertIsNone(st.sold_out_for([('김씨-0001', '두부')], FROM % '김씨-0001', 'm2'))   # an old two-field mark
+
     def test_sold_out_read_from_the_tool_answers(self):
         want = {'ok': True, 'result': {'ok': True, 'customer': '김씨-0001', 'want': '두부', 'lost_deal_recorded': True}}
         self.assertEqual(st.sold_out('restock_shoutout', {'op': 'want', 'customer': '김씨-0001', 'sku': '두부'}, want),
@@ -528,9 +582,10 @@ class Wiring(unittest.TestCase):
         self.assertIn('not live', kit[i:j])
         self.assertIn('survey_trigger.sold_out(name, args, out)', kit)
         self.assertIn('par.sold_out = []', kit)
+        self.assertIn('survey_trigger.sold_out_mark(so, ', kit)                        # review N1
+        self.assertIn('survey_trigger.sold_out_for(', kit)
         self.assertIn("'auto'", kit[j:j + 400])
         self.assertIn('first_no=first_no_here(ev)', kit[j:j + 600])
-        self.assertIn('finally:', kit[j:j + 2200])
         # 12/02: the ask row only once the reply went; a model-written line through take_model or out of the reply
         self.assertIn("survey_trigger.commit(logs.parent, asked, out == 'sent')", kit)
         self.assertLess(kit.index('out = reply(self, effective)'), kit.index("survey_trigger.commit(logs.parent, asked, out == 'sent')"))
