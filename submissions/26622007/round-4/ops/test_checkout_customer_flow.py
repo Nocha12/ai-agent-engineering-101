@@ -467,6 +467,7 @@ class CustomerFlow(unittest.TestCase):
         self.assertLess(again['agent_says'].index(rec.PAY_LINE), cd.VISIBLE, again['agent_says'])
         self.assertNotIn(rec.PAY_LINE, first['agent_says'])
         self.assertIs(SEEN['args'].get('fresh'), None, SEEN)            # 오류 is not a refusal: no fresh flag
+        self.assertIs(SEEN['args'].get('said_error'), True, SEEN)
 
     def test_refused_checkout_asks_the_tool_for_a_fresh_one(self):
         async def go():
@@ -476,6 +477,7 @@ class CustomerFlow(unittest.TestCase):
                 return await cu.talk('nocha12', '결제서 서명이 가게 지갑과 맞지 않아 거절됐어요. 결제서 다시 주세요')
         run(go())
         self.assertIs(SEEN['args'].get('fresh'), True, SEEN)
+        self.assertIsNone(SEEN['args'].get('said_error'), SEEN)
 
     def test_error_with_payment_pending_issues_nothing_and_says_the_pay_line(self):
         async def go():

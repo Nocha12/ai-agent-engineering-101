@@ -775,6 +775,11 @@ def sold_already(d, e):
             continue
         if (unit and r.get("unit") == unit) or (dg and str(r.get("checkout_digest_hex") or "").lower() == dg):
             return r
+    for _, r in jsonl(d / "logs" / "checkouts.jsonl"):   # r2 M5: sales private_checkout settled itself (no unit there)
+        if r.get("event") != "settled" or str(r.get("tx_hash") or "").lower() == tx:
+            continue
+        if (unit and r.get("unit") == unit) or (dg and str(r.get("digest_hex") or "").lower() == dg):
+            return {"ts": r.get("ts"), "order": r.get("order"), "checkout_order": None, "tx_hash": r.get("tx_hash")}
     return None
 
 
@@ -847,7 +852,10 @@ def alerts(d, lines, new, rec, now=None, pending=()):
                                     f"{sold.get('order')}, checkout {sold.get('checkout_order')}, payment {sold.get('tx_hash')}"
                                     + ("" if not (sold.get('payer') and e.get('payer')) else ", to the same payer"
                                        if str(sold['payer']).lower() == str(e['payer']).lower()
-                                       else ", to another payer: a late payment after it sold") +
+                                       else ", to another payer" + (": a late payment after it sold"
+                                                                    if type(sold.get("ts")) in (int, float)
+                                                                    and type(e.get("ts")) in (int, float)
+                                                                    and e["ts"] > sold["ts"] else "")) +
                                     "): the market cannot settle this one, so it is owed back once to the payer (an operator "
                                     "sends it; check logs/refunds.jsonl first)"})
             else:

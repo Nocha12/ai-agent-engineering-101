@@ -545,6 +545,9 @@ def test(run, kit):
         sold = run(dict(pa, unit='u-pp2', order='t-pp-5', price=80000, _inventory=dict(pinv, units=[up2]),
                         _chain_paid=[{'input': dg1, 'ok': True, 'tx': '0x' + '5' * 64}]), kit)
         assert sold['ok'] and sold['order'] == 't-pp-5', sold
+        # r2 M1: the first checkout sold (its unit left the inventory) and the customer says 오류: no sibling unit
+        sib = run(dict(pa, unit='u-pp2', order='t-pp-7', price=80000, said_error=True, _inventory=dict(pinv, units=[up2])), kit)
+        assert sib.get('code') == 'payment_pending' and sib.get('reason') == 'sold', sib
         # r1 M2: the ledger's paid_unsettled line names the checkout: paid, whatever the chain read says
         ow = run(dict(pa, order='t-pp-6', _payments=[{'kind': 'paid_unsettled', 'checkout_order': 't-pp',
                                                       'tx_hash': '0x' + '8' * 64}]), kit)
@@ -625,7 +628,8 @@ def test(run, kit):
         finally:
             g['_rpc'] = rpc0
         def fake_http(pages):
-            def h(kit_, method, path, body=None, auth=True):
+            def h(kit_, method, path, body=None, auth=True, timeout=None):
+                assert timeout is not None and 0 < timeout <= 8, timeout
                 return pages.get(path, (0, None))
             return h
         nowt = 1796095200.0

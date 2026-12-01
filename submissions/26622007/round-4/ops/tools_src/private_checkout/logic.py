@@ -1,6 +1,6 @@
 """private_checkout - a sealed (private) checkout for one unit we really hold, and the settle that follows it.
 
-op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?, fresh?}
+op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?, fresh?, said_error?}
   W-20261201-1250: an inquiry with a checkout for the same SKU from the last 15 min gets no new one while money with
   that checkout's digest came in or the buyer (the name the A2A message claims, set by the wrapper) has an open market
   order since it (code payment_pending; payment_check_unavailable when that cannot be read); else the same checkout
@@ -64,10 +64,12 @@ LOG = 'logs/checkouts.jsonl'
 # (payment_check_unavailable). Neither, and the last one still has RESEND_SPAN of its hold, the same unit and terms:
 # that same checkout again (reused), never a second one the customer could also pay.
 PAY_SCAN_MAX = 600           # blocks (about one a second) read back from the head
+LEDGER_BUDGET = 10           # s: the market ledger read before a reissue (r2 M4)
 PAY_SCAN_BUDGET = 15         # s for the whole chain read (live 12/1: 60 s back 2.0 s, 300 s 5.9 s, 600 s 13 s)
 PAY_SCAN_WINDOW = 420        # s: the chain is read back this far at most (a payment comes seconds after its market
                              # order and an order lives 600 s: older ones are the open-order check's)
 RESEND_SPAN = 120            # s: an earlier checkout handed back again only with 3 of its 5 min of hold left (r1 M5)
+SOLD_SPAN = 600              # s: r2 M1, a customer saying 오류 this long after their checkout sold hears it sold
 ORDER_FRESH = 120            # s: an open market order counts only this young (r1 M1: orders name no shop; a payment
                              # comes seconds after its order, and the chain read covers one already paid)
 PAY_TEXT = ('이 문의에 앞서 낸 결제서({order})로 {what}. 새 결제서를 내지 않습니다. 손님께 결제를 확인하고 있다고 답하고, '
@@ -303,13 +305,13 @@ def _p(kit, path):
     return path.replace('.jsonl', '.test.jsonl') if kit.testing else path
 
 
-def _http(kit, method, path, body=None, auth=True):
+def _http(kit, method, path, body=None, auth=True, timeout=None):
     req = urllib.request.Request(BASE + path, method=method,
                                  data=json.dumps(body).encode() if body is not None else None,
                                  headers=dict({'content-type': 'application/json'},
                                               **({'authorization': 'Bearer ' + kit.token('shop')} if auth else {})))
     try:
-        with urllib.request.urlopen(req, timeout=40 if method == 'POST' else 8) as r:
+        with urllib.request.urlopen(req, timeout=timeout or (40 if method == 'POST' else 8)) as r:
             return r.status, json.loads(r.read().decode() or 'null')
     except urllib.error.HTTPError as e:
         try:
@@ -563,9 +565,12 @@ def market_tail(kit, args, t0, now):
         if v is None:
             raise RuntimeError('ledger down (test)')
         return v
-    rows = {}
+    rows, t_end = {}, time.time() + LEDGER_BUDGET
     for back in (500, 1000, 1500, 2000):            # ?after=-N: the 500 rows from N rows before the head
-        st, page = _http(kit, 'GET', f'/api/ledger?after=-{back}', auth=False)
+        left = t_end - time.time()
+        if left <= 0:
+            raise RuntimeError('ledger read out of time')   # r2 M4: inside checkout_lock and the A2A wait
+        st, page = _http(kit, 'GET', f'/api/ledger?after=-{back}', auth=False, timeout=max(0.5, min(8, left)))
         if st != 200 or not isinstance(page, list) or not page or not all(isinstance(r, dict) for r in page):
             raise RuntimeError(f'ledger unreadable ({st})')
         if back == 500 and not float(page[-1].get('ts') or 0) >= now - 3600:
@@ -748,6 +753,13 @@ def create(args, kit):
     holder0 = str(holder) if holder else None
     rows0 = _lines(_p(kit, LOG)) if holder0 else []
     prior = _prior_checkouts(rows0, holder0, sku, now, inv) if holder0 else []
+    if holder0 and args.get('said_error') is True:   # r2 M1: their first checkout sold (its unit left), they say 오류
+        sold = [r for r in _prior_checkouts(rows0, holder0, sku, now) if now - r['ts'] < SOLD_SPAN
+                and not unit_now(inv, r.get('unit'))]
+        if sold:
+            o = str(sold[-1].get('order'))
+            return {'ok': False, 'code': 'payment_pending', 'reason': 'sold', 'order': o,
+                    'error': PAY_TEXT.format(order=o, what='낸 결제는 이미 결제되어 판매가 끝났습니다')}
     if prior:                                        # W-20261201-1250: see PAY_TEXT
         pend = payment_pending(kit, args, rows0, prior, now)
         if pend is not None:

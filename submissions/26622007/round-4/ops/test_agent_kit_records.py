@@ -181,7 +181,16 @@ def main():
     assert pu['code'] == 'payment_check_unavailable' and 'RAW' not in str(pu) and rec.PAY_LINE in pu['error'], pu
     assert rec.held_result({'ok': False, 'code': 'payment_pending', 'order': 'o-1; drop', 'reason': 'x'})['order'] is None
     assert rec.pay_error_line('Maroo에서 오류가 나고 아무것도 사지 못했소', '결제서 다시 보냅니다.') == rec.PAY_LINE + '\n'
-    assert rec.REFUSED.search('결제서 서명이 가게 지갑과 맞지 않아 거절됐어요') and not rec.REFUSED.search('새 서명 결제서를 보내주시오')
+    for yes in ('결제서 서명이 가게 지갑과 맞지 않아 거절됐어요', '서명 불일치라고 나와요', '서명이 안 맞아요', '서명 오류가 납니다',
+                '결제서가 유효하지 않대요', '가게 서명이 아니래요', 'checkout rejected: signature mismatch'):
+        assert rec.REFUSED.search(yes), yes
+    for no in ('새 서명 결제서를 보내주시오', '검증된 상품인가요?', '등급 검증서 있어요?', '가격이 예산에 맞지 않네요',
+               '거절할게요, 너무 비싸요', 'invalid grade?', 'Maroo에서 오류가 나고 못 샀어요. 결제서 다시 주세요'):
+        assert not rec.REFUSED.search(no), no
+    for yes in ('결제가 안 돼요', '결제가 안 됩니다', '결제했는데 안 넘어가요', '결제 오류'):
+        assert rec.PAY_ERR.search(yes), yes
+    ps = rec.held_result({'ok': False, 'code': 'payment_pending', 'reason': 'sold', 'order': 'o-1', 'error': 'RAW'})
+    assert ps['reason'] == 'sold' and '판매가 끝났습니다' in ps['error'] and 'RAW' not in str(ps), ps
     po = rec.held_result({'ok': False, 'code': 'payment_pending', 'reason': 'order_open', 'order': 'o-1', 'until': 1796095751,
                           'market_order': 'o-kk'})
     assert po['until_kst'] and po['market_order'] == 'o-kk' and '결제 진행 중' in po['error'], po
