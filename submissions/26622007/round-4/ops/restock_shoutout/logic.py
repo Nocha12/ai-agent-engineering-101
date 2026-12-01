@@ -90,6 +90,12 @@ PREDICT_ADJ_GAP = 6 * 3600   # N moves at most once per this long
 PLAN_TTL = 2 * 3600          # a due plan no restock picked up in this long is dropped
 REG_DISCOUNT = 0.05          # regular price: this much under the checkout price, never under the goal floor
 CONSENT_Q = '입고·할인·다시 살 때 알려 드려도 될까요?'
+# owner 12/01 #14815: the consent line at the end got 0 yes in 3 asks; one honest survey question instead, no contact
+SURVEY_Q = '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?'
+SURVEY_GAP = 86400            # a named customer is asked at most once a day; an anonymous one once a conversation
+SURVEY_KINDS = ('산', '안 산', '지난')
+PHONE = re.compile(r'(?<!\d)(?:0\d{1,2}[- .]?\d{3,4}[- .]?\d{4})(?!\d)')
+EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
 # --- shared quote block (same text in check_item_inventory, restock_shoutout, private_checkout, write_shop_card,
 #     refresh_full_card; ops/test_quote_block.py)
 QUOTES, QUOTE_TTL, QUOTE_RANK = 'logs/quotes.json', 24 * 3600, ('C', 'B', 'A')
@@ -1159,6 +1165,42 @@ def rep_interval(s, book, key, sku, _cache=None):
     return REP_DEFAULT_H * 3600, 'default'
 
 
+def _survey_log(kit, row):
+    path = 'logs/survey.test.jsonl' if kit.testing else 'logs/survey.jsonl'
+    try:
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
+def survey_line(kit, s, key, kind, sku, name, now, conv=None):
+    """The survey question for this customer now, or None (asked today, or in this conversation if anonymous).
+    Marks the ask and logs it (an ask with no answer is counted 무응답 by ops/survey_harness.py)."""
+    if key:
+        c = s['customers'].get(key)
+        if not isinstance(c, dict) or now - _num(c.get('survey_asked')) < SURVEY_GAP:
+            return None
+        c['survey_asked'] = now
+    else:
+        anon = s.get('anon_survey') if isinstance(s.get('anon_survey'), dict) else {}
+        s['anon_survey'] = {k: v for k, v in anon.items() if now - _num(v) < SURVEY_GAP}
+        conv = str(conv or '')[:80]
+        if not conv or conv in s['anon_survey']:
+            return None
+        s['anon_survey'][conv] = now
+    item = _short(name) if name and not SKU_ID.fullmatch(str(name)) else None
+    _survey_log(kit, {'ts': int(now), 'status': 'asked', 'customer': key or '(익명)', 'conversation': conv if not key else None,
+                      'kind': kind, 'sku': sku, 'item': item})
+    return SURVEY_Q
+
+
+def survey_mask(text, handles=()):
+    """The answer as kept: contact handles the customer gave, phone numbers and e-mails hidden."""
+    t = _hide(str(text or '')[:500], [h for h in handles if h], '[연락처]')
+    return EMAIL.sub('[연락처]', PHONE.sub('[연락처]', t))
+
+
 def consent_line(s, book, key, sku, name, now):
     """The consent line for this customer now, or None (opted out, agreed already, asked within CONSENT_REASK).
     Marks the ask."""
@@ -1618,14 +1660,16 @@ def _declined(args, kit, s, now, key, c):
     if done:                                            # the second no on this item: close, ask consent once
         first_close = not done.get('closed')
         done['closed'] = now
-        ask = consent_line(s, _book_load(kit, args), key, sku, done.get('name'), now) if (c is not None and first_close) else None
+        ask = survey_line(kit, s, key, '안 산', sku, done.get('name'), now,
+                          conv=args.get('task') or args.get('conversation')) if first_close else None
         _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'close', 'reasons': reasons})
         if first_close and not done.get('lost'):
             _lost_on_close(kit, key, sku, done.get('name'), done.get('offer') or said, reasons,
                            args.get('last_message'), now)
         return {'ok': True, 'persuade': False, 'close': True, 'say': CLOSE_SAY + (' ' + ask if ask else ''),
-                **({'consent_ask': ask} if ask else {}),
-                'note': '같은 물건은 더 권하지 않는다. 결제서는 새로 내지 않는다. 손님이 동의하면 op consent'}
+                **({'survey_ask': ask} if ask else {}),
+                'note': '같은 물건은 더 권하지 않는다. 결제서는 새로 내지 않는다. 손님이 앙케이트에 답하면 '
+                        "op survey {customer, kind: '안 산', sku, item, good, bad, answer}"}
     inv = inventory(kit, args)
     past = list(((c or {}).get('buys') or {}).keys()) if c is not None else []
     plan = persuade_plan(kit, inv, sku, str(args.get('unit') or ''), said, reasons, now, past)
@@ -1673,7 +1717,30 @@ def run(args, kit):
     return out
 
 
+def _survey(args, kit, s, now, w):
+    """op survey {customer, kind (산|안 산|지난), sku?, item?, good?, bad?, answer (the customer's words)}."""
+    key = customer_key(args.get('customer'))
+    kind = str(args.get('kind') or '').strip()
+    if kind not in SURVEY_KINDS:
+        return {'ok': False, 'error': "kind must be '산', '안 산' or '지난'"}
+    answer = str(args.get('answer') or '').strip()
+    if not answer:
+        return {'ok': False, 'error': 'answer (the customer\'s words) is required'}
+    handles = [e.get('contact') for e in (w['entries'] if w is not None else []) if e.get('customer') == key] if key else []
+    row = {'ts': int(now), 'status': 'answered', 'customer': key or '(익명)', 'kind': kind,
+           'sku': str(args.get('sku') or '')[:40] or None, 'item': str(args.get('item') or '')[:60] or None,
+           'good': survey_mask(args.get('good'), handles)[:200] or None,
+           'bad': survey_mask(args.get('bad'), handles)[:200] or None,
+           'answer': survey_mask(answer, handles)[:500],
+           'conversation': None if key else str(args.get('task') or args.get('conversation') or '')[:80] or None}
+    _survey_log(kit, row)
+    return {'ok': True, 'recorded': True, 'say': '솔직하게 말씀해 주셔서 고마워요. 더 나은 가게가 되도록 참고할게요.',
+            'note': '앙케이트 답은 이 기록에만 둔다(포럼·카드·다른 손님에게 옮기지 않는다)'}
+
+
 def _op(op, args, kit, s, now, w=None):
+    if op == 'survey':
+        return _survey(args, kit, s, now, w)
     if op == 'declined':                              # anonymous customers too (kept per conversation for ANON_PERSUADE_TTL)
         dkey = customer_key(args.get('customer'))
         return _declined(args, kit, s, now, dkey, _cust(s, dkey) if dkey else None)
@@ -1728,10 +1795,9 @@ def _op(op, args, kit, s, now, w=None):
             if r.get('saved'):
                 return dict(out, ask_contact=False, consent=True,
                             say='지금은 이 물건이 없어요. 들어오면 지금 쓰시는 이름으로 먼저 알려 드릴게요.')
-        c['consent_asked'] = now
-        return dict(out, ask_contact=True, say=ASK_CONTACT,
-                    next="손님이 '네'라고 하면 op consent {customer, answer: 'yes', sku, name}, 싫다고 하면 op consent {customer, answer: 'no'}. "
-                         '이름은 다시 묻지 않는다(보낸 이름이 곧 포럼 이름)')
+        return dict(out, ask_contact=False, say='지금은 이 물건이 없어요. 들어오면 다음에 들르실 때 먼저 알려 드릴게요.',
+                    note='연락처나 알림 동의는 묻지 않는다(대표님 12/01 #14815). 손님이 먼저 알려 달라고 하면 '
+                         "op consent {customer, answer: 'yes', sku, name}")
 
     if op == 'contact':
         if not sku:
@@ -1790,10 +1856,11 @@ def _op(op, args, kit, s, now, w=None):
         if isinstance(pz, dict) and not pz.get('sold'):   # bought after a re-offer (op declined): measured
             pz['sold'] = now
             _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'sold', 'order': order})
-        ask = consent_line(s, _book_load(kit, args), key, sku, b.get('name'), now)
+        ask = survey_line(kit, s, key, '산', sku, b.get('name'), now)
         return {'ok': True, 'customer': key, 'sku': sku, 'count': b['count'], 'regular': b['count'] >= REGULAR_MIN,
-                'consent_ask': ask,
-                **({'note': '답의 맨 끝에 consent_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 답이 오면 op consent'} if ask else {})}
+                'survey_ask': ask,
+                **({'note': '답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(결제서·정산 안내 뒤). 손님이 답하면 '
+                            "op survey {customer, kind: '산', sku, item, good, bad, answer}"} if ask else {})}
 
     if op == 'consent':
         ans = str(args.get('answer') or '').strip().lower()
@@ -1812,9 +1879,9 @@ def _op(op, args, kit, s, now, w=None):
             out['waitlist'] = bool(r.get('saved'))
         return out
 
-    if op == 'ask':
-        ask = consent_line(s, _book_load(kit, args), key, sku or None, args.get('name'), now)
-        return {'ok': True, 'customer': key, 'say': ask}
+    if op == 'ask':                                     # 12/01 #14815: nothing at a checkout; the survey follows the payment
+        return {'ok': True, 'customer': key, 'say': None,
+                'note': '결제서 답에는 아무 줄도 붙이지 않는다. 앙케이트는 결제가 확인된 뒤 op bought가 준다'}
 
     if op == 'due':
         return _due(args, kit, s, now)

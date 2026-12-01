@@ -39,7 +39,7 @@ INTENTS = {
                 'restock_shoutout {op: declined, sku, last_message} -> say its say_hint once (or its closing line) '
                 '-> on an explicit refusal of an issued checkout, pass checkout_cancel for it.'),
     'repurchase': ('The customer talks about buying again regularly, being told when stock comes, or contact.',
-                   'restock_shoutout {op: consent / ask} with their market name -> customer_memory update '
+                   'restock_shoutout {op: consent} only when they ask to be told (never ask for a contact) -> customer_memory update '
                    '(how often they buy); no phone or email.'),
     'payment': ('The customer reports a payment or checkout problem, an error, or asks about a payment or refund.',
                 'private_checkout {op: status, reply_to} -> decide from payment_info (paid, resendable, open orders) '

@@ -68,7 +68,7 @@ class Live(unittest.TestCase):
         self.m.inv = {'units': [], 'restock': {'open': False}}
         r = self.call(op='want', customer='진주댁', sku='EGG', name='계란 20구', qty=2, last_message='계란 있어요?')
         self.assertTrue(r['ok'], r)
-        self.assertIn('들어오면 먼저 알려 드려도 될까요', r['say'])
+        self.assertIn('들어오면 다음에 들르실 때 먼저 알려 드릴게요', r['say'])
         rows = [json.loads(l) for l in open('logs/lost_deals.test.jsonl' if self.kit.testing else 'logs/lost_deals.jsonl', encoding='utf-8')]
         self.assertEqual(rows[-1]['reason'], '재고없음')
         self.assertEqual(rows[-1]['sku'], 'EGG')
@@ -174,19 +174,24 @@ class Live(unittest.TestCase):
     def waitlist(self):
         return json.loads(Path('waitlist.json').read_text(encoding='utf-8')) if Path('waitlist.json').exists() else {}
 
-    def test_want_asks_for_a_contact(self):
-        # 12/1 bench 1-5: the name they write with is the forum name; only consent is asked
+    def test_want_does_not_ask_for_a_contact(self):
+        # 대표님 12/01 #14815: no contact or notice consent is asked; consent only if the customer asks for it
         r = self.call(op='want', customer='진주댁', sku='G0000000a', name='콩나물 500g')
         self.assertTrue(r['ok'], r)
         self.assertNotIn('포럼에서 쓰시는 이름', r['say'])
-        self.assertIn('들어오면 먼저 알려 드려도 될까요', r['say'])
-        self.assertTrue(r['ask_contact'])
-        self.assertIn('op consent', r['next'])
+        self.assertNotIn('될까요', r['say'])
+        self.assertIn('다음에 들르실 때 먼저 알려 드릴게요', r['say'])
+        self.assertFalse(r['ask_contact'])
+        self.assertIn('op consent', r['note'])
 
     # --- contact book, consent, repurchase (대표님 12/1 18:24 · 18:31 · 18:34)
 
     def book(self, buys):
         Path('logs/contact-book.json').write_text(json.dumps({'ts': T0, 'buys': buys, 'names': {}}), encoding='utf-8')
+
+    def survey_rows(self):
+        p = Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl')
+        return [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines() if l.startswith('{')] if p.exists() else []
 
     def shout(self):
         return json.loads(Path('shoutout.json').read_text(encoding='utf-8'))
@@ -212,24 +217,31 @@ class Live(unittest.TestCase):
         self.assertTrue(c['opt_out'] and 'consent' not in c, c)
         self.assertEqual(self.waitlist()['entries'], [])
 
-    def test_bought_asks_consent_once_a_week_after_the_sale(self):
+    def test_bought_asks_the_survey_once_a_day_after_the_sale(self):
+        # 대표님 12/01 #14815: one honest survey question after the payment, no contact, once a day a customer
         self.sale('o1')
         r = self.call(op='bought', customer='김씨', sku='MILK', name='흰우유 1L', order='o1')
-        self.assertIn('입고·할인·다시 살 때 알려 드려도 될까요?', r['consent_ask'])
-        self.assertIn('보통 31시간 뒤', r['consent_ask'])                # no interval known: 31 h
-        self.assertIn('nocha12에 먼저 오시면 단골가', r['consent_ask'])
+        self.assertEqual(r['survey_ask'], '솔직하게, 우리 가게 좋은 점 하나랑 아쉬운 점 하나만 알려 주실래요?')
+        self.assertNotIn('될까요', str(r))
         self.sale('o2')
-        self.at(T0 + 3 * 86400)
-        self.assertIsNone(self.call(op='bought', customer='김씨', sku='MILK', order='o2')['consent_ask'])   # 7 days
-        self.assertIsNone(self.call(op='ask', customer='김씨', sku='MILK')['say'])
-        self.at(T0 + 8 * 86400)
-        self.assertIn('될까요', self.call(op='ask', customer='김씨', sku='MILK', name='흰우유 1L')['say'])
-        self.at(T0 + 16 * 86400)
-        self.agree('김씨')
-        self.assertIsNone(self.call(op='ask', customer='김씨', sku='MILK')['say'])        # agreed: never asked again
+        self.at(T0 + 3600)
+        self.assertIsNone(self.call(op='bought', customer='김씨', sku='MILK', order='o2')['survey_ask'])   # same day
+        self.assertIsNone(self.call(op='ask', customer='김씨', sku='MILK')['say'])          # nothing at a checkout
+        self.sale('o3')
+        self.at(T0 + 86400 + 60)
+        self.assertIn('좋은 점', self.call(op='bought', customer='김씨', sku='MILK', order='o3')['survey_ask'])
+        rows = self.survey_rows()
+        self.assertEqual([(x['status'], x['kind']) for x in rows], [('asked', '산'), ('asked', '산')])
+        a = self.call(op='survey', customer='김씨', kind='산', sku='MILK', item='흰우유 1L', good='답이 빨라요',
+                      bad='가격이 조금 비싸요, 010-1234-5678로 연락 주세요', answer='답이 빨라요. 가격이 조금 비싸요, 010-1234-5678로 연락 주세요')
+        self.assertTrue(a['ok'], a)
+        last = self.survey_rows()[-1]
+        self.assertEqual((last['status'], last['customer'], last['good']), ('answered', '김씨', '답이 빨라요'))
+        self.assertNotIn('1234', json.dumps(last, ensure_ascii=False))              # contacts masked
+        self.assertFalse(self.call(op='survey', customer='김씨', kind='모름', answer='x')['ok'])
         self.call(op='opt_out', customer='최씨')
         self.assertIsNone(self.call(op='ask', customer='최씨')['say'])                   # stopped: never asked
-        self.assertEqual(len(self.shout()['customers']['김씨']['buys']['MILK']['ts']), 2)
+        self.assertEqual(len(self.shout()['customers']['김씨']['buys']['MILK']['ts']), 3)
 
     def quote(self, sku, grade, price):
         p = Path('logs/quotes.json')
@@ -1024,17 +1036,18 @@ class Live(unittest.TestCase):
         self.assertLess(d['offer']['price'], 23381)
         self.assertIn('1kg에', d['say_hint'])
 
-    def test_second_no_closes_with_consent_once_and_never_pushes_a_third_time(self):
+    def test_second_no_closes_with_the_survey_once_and_never_pushes_a_third_time(self):
         self.shop()
         self.assertTrue(self.decline('f92a445a', 'APPLE', 'a1', 23381)['persuade'])
         c2 = self.decline('f92a445a', 'APPLE', 'a1', 23381)
         self.assertFalse(c2['persuade'])
         self.assertTrue(c2['close'])
         self.assertIn('무리해서 권하지 않을게요', c2['say'])
-        self.assertIn('입고·할인·다시 살 때 알려 드려도 될까요?', c2['say'])   # the consent line (A2)
+        self.assertNotIn('될까요', c2['say'])                              # no consent line (#14815)
+        self.assertIn('좋은 점 하나랑 아쉬운 점', c2['survey_ask'])         # the survey, once
         c3 = self.decline('f92a445a', 'APPLE', 'a1', 23381)
         self.assertTrue(c3['close'])
-        self.assertNotIn('될까요', c3['say'])                              # asked once
+        self.assertNotIn('survey_ask', c3)                                 # asked once
         self.assertNotIn('offer', c3)
         self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['persuade'])   # another item: its own once
         self.assertTrue(self.decline('f92a445a', 'NOOD', 'n1', 27675)['close'])

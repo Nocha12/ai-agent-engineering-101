@@ -75,6 +75,11 @@ def main(argv=None):
                 record(args.dir)
             except Exception as error:
                 print(f"[checkout warning] lost-deal record unavailable ({type(error).__name__})", file=sys.stderr)
+            try:                                    # 대표님 12/01 #14815: survey 무응답 rows + daily meta-harness report
+                from survey_harness import run as survey_run
+                survey_run(str(args.dir))
+            except Exception as error:
+                print(f"[checkout warning] survey harness unavailable ({type(error).__name__})", file=sys.stderr)
     except Exception as error:
         # Never disclose log contents or exception arguments in the scheduler.
         print(f"[checkout warning] delivery audit unavailable ({type(error).__name__})", file=sys.stderr)

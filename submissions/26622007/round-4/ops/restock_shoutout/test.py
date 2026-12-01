@@ -18,7 +18,7 @@ def test(run, kit):
     try:
         assert run({'op': 'want', 'customer': 'a person in your app', 'sku': 'MILK', '_inventory': empty}, kit)['anonymous']
         r = run({'op': 'want', 'customer': jin, 'sku': 'MILK', 'qty': 2, 'price': 15000, '_inventory': empty, '_now': t0}, kit)
-        assert r['ok'] and r['ask_contact'] and '포럼에서 쓰시는 이름' not in r['say'] and '들어오면 먼저 알려 드려도 될까요' in r['say'] and '연락처(' not in r['say'], r
+        assert r['ok'] and not r['ask_contact'] and '포럼에서 쓰시는 이름' not in r['say'] and '될까요' not in r['say'] and '연락처(' not in r['say'], r
         bad = run({'op': 'contact', 'customer': jin, 'sku': 'MILK', 'contact': '010-1234-5678', '_inventory': empty, '_now': t0}, kit)
         assert not bad['ok'] and not bad['saved'] and '010' not in str(bad), bad      # out-of-market contact: not stored, not echoed
         r = run({'op': 'contact', 'customer': jin, 'sku': 'MILK', 'contact': '@우유사랑-1a2b', '_inventory': empty, '_now': t0}, kit)
@@ -243,9 +243,9 @@ def test(run, kit):
         d = run({'op': 'due', '_book': book, '_inventory': empty, '_now': t0}, kit)
         assert [(b['sku'], b['qty']) for b in d['buy']] == [('MILK', 1)], d          # 나씨 stopped, 다씨 never agreed
         r = run({'op': 'bought', 'customer': '다씨', 'sku': 'MILK', 'order': 'o1', '_sales': sales, '_now': t0}, kit)
-        assert '알려 드려도 될까요' in r['consent_ask'], r
+        assert '좋은 점 하나랑 아쉬운 점' in r['survey_ask'] and '될까요' not in str(r), r
         return 'ok'
     finally:
-        for f in ('shoutout.test.json', 'waitlist.test.json', 'logs/quotes.test.json'):
+        for f in ('shoutout.test.json', 'waitlist.test.json', 'logs/quotes.test.json', 'logs/survey.test.jsonl'):
             if os.path.exists(f):
                 os.remove(f)
