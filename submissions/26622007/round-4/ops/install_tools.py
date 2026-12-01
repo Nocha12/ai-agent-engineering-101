@@ -82,6 +82,11 @@ TOOLS = {
         '우리 재고(로그인 /api/inventory)를 품목·등급별 개수·하한가로 묶고, 공개 장부 최근 1,500줄의 같은 SKU·등급 정산가 중앙값을 붙입니다. args {}. '
         '조회가 실패하면 ok:false이고 재고 0이 아닙니다.',
         {'network': [MARKET], 'identity': ['shop'], 'timeout': 60}),
+    'customer_memory': (
+        '손님 한 명의 방문·구매·선호 및 공개 마켓 고정 정보를 조회하거나 갱신합니다. '
+        'args {op: get|update, customer: 메시지의 from 값, fields: update 시 기록할 필드}. '
+        '미니앱 손님이면 기록 없이 app_guest(앱 손님 응대 안내)를 돌려줍니다.',
+        {'write': ['customers.json', 'customers.test.json']}),
 }
 RETIRE = ['refund_order']
 
