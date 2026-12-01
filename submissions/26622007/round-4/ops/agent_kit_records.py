@@ -644,7 +644,9 @@ def sent_grade_line(c, body):
         from checkout_delivery import _payload, _ungraded_food
         pl = _payload(c.token)
         term = f"{pl.get('claim')}등급(가게 서명)" if pl.get('claim') in ('A', 'B', 'C') else ''
-        return term if term and _ungraded_food(pl) is not None and term in (body or '') else ''
+        # as compose()'s product line writes it (name · term · 재고 ID), not a quote in the model's prose (review r2 m2)
+        hit = term and re.search(r'(^|\n|· )' + re.escape(term) + r' · 재고 ID ', body or '')
+        return term if hit and _ungraded_food(pl) is not None else ''
     except Exception:
         return ''
 

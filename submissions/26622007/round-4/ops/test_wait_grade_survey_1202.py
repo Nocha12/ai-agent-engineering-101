@@ -86,6 +86,10 @@ class GradeLine(unittest.TestCase):
         n = Checkout('o3', token('C', kind='goods'), T)
         self.assertEqual(rec.sent_grade_line(n, 'x · C등급(가게 서명) · y'), '')
 
+    def test_model_quote_alone_is_not_the_line(self):              # review r2 m2: no product line (2 active)
+        c = Checkout('o1', token(), T)
+        self.assertEqual(rec.sent_grade_line(c, "결제서 답장의 'C등급(가게 서명)'이 가게가 서명한 등급이에요"), '')
+
     def test_graded_note_kept_and_none_when_absent(self):
         c = Checkout('o1', token(grade='B'), T, note='등급 근거: 시장 B')
         self.assertEqual(rec.sent_grade_line(c, 'x 등급 근거: 시장 B y'), '등급 근거: 시장 B')
@@ -166,6 +170,9 @@ class SurveyFromMessages(unittest.TestCase):
         self.assertTrue(a['good'].startswith('좋은 점은 반찬용 두부와'), a['good'])
         self.assertEqual(a['bad'], '아쉬운 점은 오늘 찾던 두부나 채소가 없다는 거네요.')
         self.assertEqual(h.split('두부 있어요? 아쉽네요'), (None, None))
+        self.assertEqual(h.split('솔직히 말씀해주신 건 고맙심더. 아쉬운 점은 한과나 떡 재고가 없다는 거고예. 또 올게예.'),
+                         (None, '아쉬운 점은 한과나 떡 재고가 없다는 거고예.'))   # 이정희-5163 (review r2 m3)
+        self.assertEqual(h.same_conv('abc-2', 'abc'), True)
         self.assertEqual(h.split('재고 없다고 솔직하게 확인해 주신 점은 좋네요. 다만 생선 재고가 계속 없는 건 아쉽습니다. 들어오면 알려 주세요.'),
                          ('재고 없다고 솔직하게 확인해 주신 점은 좋네요', '다만 생선 재고가 계속 없는 건 아쉽습니다.'))   # 양선효 md56ec7
 

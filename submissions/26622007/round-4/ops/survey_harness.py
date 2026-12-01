@@ -81,6 +81,15 @@ def messages_in(root, since):
     return sorted(out, key=lambda m: m.get('ts') or 0)
 
 
+def same_conv(task, conv):
+    """The ask's conversation is the task without its reissue suffix (survey_trigger.conversation, review r2 m4)."""
+    try:
+        from survey_trigger import conversation
+        return conversation(task) == conv
+    except Exception:
+        return task == conv
+
+
 def _closed(rs, k, t):
     """An answer or a stop after the ask ends it. A 무응답 row does not: the answer found later replaces it (review r1 I2)."""
     return any(who(b) == k and (b.get('ts') or 0) >= t and b.get('status') in ('answered', 'opt_out') for b in rs)
@@ -97,9 +106,10 @@ def split(text):
     sentence end; (None, None) when unclear (review r1 I3: an unsplit A2A answer stays out of the topic table)."""
     b = BAD_CUE.search(text)
     g = GOOD_CUE.search(text[:b.start()]) if b else None
-    if not g:
-        return None, None
-    bad = re.split(r'(?<=[.!?])\s', text[b.start():], 1)[0]
+    bad = re.split(r'(?<=[.!?])\s', text[b.start():], 1)[0] if b else ''
+    if not g:                                   # review r2 m3: '… 아쉬운 점은 …' with no good cue -> the bad part only
+        lead = b and (b.start() == 0 or re.search(r'[.!?]\s*$', text[:b.start()]))
+        return (None, bad.strip() or None) if lead and b.group(0).startswith('아쉬') else (None, None)
     start = max((m.end() for m in re.finditer(r'[.!?]\s', text[:g.start()])), default=0)   # the good cue's sentence
     return text[start:b.start()].strip(' ,.') or None, bad.strip() or None
 
@@ -126,7 +136,7 @@ def answers_from_messages(rs, msgs, now):
         cust, conv = a.get('customer'), a.get('conversation')
         named = cust not in (None, '(익명)')
         first = next((m for m in msgs if (m.get('ts') or 0) >= t and (
-            (named and f"'{cust}'" in str(m.get('from') or '')) or (not named and conv and m.get('task') == conv))), None)
+            (named and f"'{cust}'" in str(m.get('from') or '')) or (not named and conv and same_conv(m.get('task'), conv)))), None)
         if first is None or (first.get('ts') or 0) > t + ANSWER_WINDOW or first.get('id') in used:
             continue
         text = str(first.get('text') or '')[:500]
@@ -245,7 +255,8 @@ def run(root='.', now=None):
     except (OSError, ValueError):
         st = {}
     day, text, n = report(rs, now)
-    if not rs or (st.get('day') == day and n - st.get('answers', 0) < BATCH):
+    if not rs or (st.get('day') == day and n - st.get('answers', 0) < BATCH
+                  and not any(r.get('status') == 'answered' for r in add)):   # review r2 m1: a found answer rewrites
         return {'no_answer_added': sum(r['status'] == '무응답' for r in add),
                 'answer_added': sum(r['status'] == 'answered' for r in add), 'report': None}
     p = os.path.join(root, OUT, day + '.md')
