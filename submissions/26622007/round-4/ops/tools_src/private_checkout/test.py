@@ -548,6 +548,31 @@ def test(run, kit):
         assert sold_['payment_info']['checkouts'] == [], sold_                                   # I2: u-pp sold
         assert run({'op': 'status', 'inquiry_task': 't-none'}, kit)['payment_info']['checkouts'] == []
         assert not run({'op': 'status'}, kit)['ok']
+        # owner-1555 (12/1 15:14 강원영-9994, 쌀 B 13,351): the same customer came back in a new A2A task 14 s after the
+        # checkout and status said no checkout was issued (holder = task only). Their earlier checkouts are found by
+        # the name the message claims too (buyer, on the issued row); same_inquiry tells which; only the same inquiry's
+        # can be resent. The facts only widen: the one hard rule (already_paid) is the same rule.
+        with open(FILES[0]) as f:
+            assert '"buyer":"김경열-9143"' in f.read()                                    # the issued row names it
+        nb = run({'op': 'status', 'inquiry_task': 't-pp-new', 'buyer': '김경열-9143', '_inventory': pinv, '_ledger': [],
+                  '_chain_paid': [{'input': dg1, 'ok': True, 'tx': PAYTX}]}, kit)
+        c_ = nb['payment_info']['checkouts']
+        assert [c['order'] for c in c_] == ['t-pp'] and c_[0]['same_inquiry'] is False and c_[0]['paid'], nb
+        assert c_[0]['resendable'] is False and nb['payment_info']['chain_read'] == 'ok', nb
+        assert run({'op': 'status', 'inquiry_task': 't-pp-new', 'buyer': '남-1', '_inventory': pinv},
+                   kit)['payment_info']['checkouts'] == []                                  # another name: nothing
+        assert run({'op': 'status', 'inquiry_task': 't-pp-new', '_inventory': pinv},
+                   kit)['payment_info']['checkouts'] == []                                  # no name: the task only
+        own = run({'op': 'status', 'inquiry_task': 't-pp', 'buyer': '김경열-9143', '_inventory': pinv}, kit)
+        assert own['payment_info']['checkouts'][0]['same_inquiry'] is True, own
+        nbc = run(dict(pa, order='t-new', inquiry_task='t-pp-new', task='t-pp-new',
+                       _chain_paid=[{'input': dg1, 'ok': True, 'tx': PAYTX}]), kit)
+        assert nbc.get('code') == 'already_paid' and nbc['order'] == 't-pp' and nbc['tx_hash'] == PAYTX, nbc
+        keep_ = [l for l in open(FILES[0]).read().splitlines(True) if '"paid_seen"' not in l]
+        open(FILES[0], 'w').writelines(keep_)
+        nbr = run(dict(pa, order='t-new', inquiry_task='t-pp-new', task='t-pp-new', resend=True), kit)
+        assert nbr.get('code') == 'resend_unavailable', nbr                               # another task's: not resent
+        assert [c['same_inquiry'] for c in nbr['payment_info']['checkouts']] == [False], nbr
         assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # none of these issued anything
         g_ = run.__globals__
         clock0 = g_['time']

@@ -270,7 +270,8 @@ def pay_info(v):
             'age_s': num(c.get('age_s')), 'digest_hex': ok(PAY_HEX, c.get('digest_hex')), 'paid': c.get('paid') is True,
             'tx_hash': ok(PAY_TX, c.get('tx_hash')), 'settle_pending': c.get('settle_pending') is True,
             'refund_owed': c.get('refund_owed') is True,
-            'resendable': c.get('resendable') is True}
+            'resendable': c.get('resendable') is True,
+            'same_inquiry': c.get('same_inquiry') is not False}      # owner-1555: False = the customer's other task
            for c in (v.get('checkouts') if isinstance(v.get('checkouts'), list) else [])[-6:] if isinstance(c, dict)]
     oo = [{'market_order': ok(PAY_ORDER, x.get('market_order')), 'age_s': num(x.get('age_s')),
            'until_kst': held_kst(x.get('until'))}
@@ -310,10 +311,10 @@ def held_result(r, now=None, wanted=None):
         o = r.get('order')
         o = o if isinstance(o, str) and PAY_ORDER.fullmatch(o) else None
         if r['code'] == 'already_paid' and r.get('refund_owed') is True:    # review-v2 M2
-            err = (f'이 단위는 이 문의에 앞서 낸 결제서({o or "?"})로 결제가 들어왔지만 시장이 정산을 거절해 환불 대상입니다(운영자가 '
+            err = (f'이 단위는 이 손님에게 앞서 낸 결제서({o or "?"})로 결제가 들어왔지만 시장이 정산을 거절해 환불 대상입니다(운영자가 '
                    f'처리). 같은 단위의 새 결제서는 낼 수 없습니다. 손님께 그렇게 알리고, 이 문장을 그대로 넣습니다: {PAY_LINE}')
         elif r['code'] == 'already_paid':         # the one hard rule (W-20261201-1250)
-            err = (f'이 단위는 이 문의에 앞서 낸 결제서({o or "?"})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 낼 수 '
+            err = (f'이 단위는 이 손님에게 앞서 낸 결제서({o or "?"})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 낼 수 '
                    f'없습니다. 손님께 결제를 확인하고 있다고 답하고, 이 문장을 그대로 넣습니다: {PAY_LINE}')
         else:
             err = ('앞 결제서를 그대로 다시 보낼 수 없습니다(없거나, 다른 단위·가격·조건이거나, 낸 지 2분이 지났습니다). '
@@ -667,7 +668,8 @@ def install(ak, logs, checkout=False):
             "\nA further checkout in the same inquiry (operator 12/1, W-20261201-1250): before you issue another checkout "
             "to a customer who already got one (they say it failed, 오류, or ask again), call private_checkout {op: status, "
             "reply_to} and decide from its payment_info: earlier_checkouts (order, unit, price, age_s, paid = money with "
-            "that checkout came in, settle_pending, refund_owed, resendable) and the customer's open_market_orders (a "
+            "that checkout came in, settle_pending, refund_owed, resendable, same_inquiry = false when this customer got "
+            "it in another conversation of theirs: it was issued, so never say none was) and the customer's open_market_orders (a "
             "payment usually follows its order within seconds; an order names no shop). When the checkout they mean is "
             "paid, tell them the payment is in and being confirmed and issue nothing more for that purchase (no other "
             "unit either); when an order of "

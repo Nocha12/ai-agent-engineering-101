@@ -10,6 +10,10 @@ op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_
   bytes: its iat is kept) while it can be (same unit and terms, RESEND_SPAN), else code resend_unavailable.
 op status {unit?, inquiry_task, buyer?}
   W-20261201-1250: payment_info of the inquiry's checkouts (of the unit's SKU, or of every SKU), nothing signed.
+  owner-1555 (12/1 15:14 강원영-9994): a customer often comes back in a new A2A task; the issued row keeps the name the
+  message claims (buyer), and payment_info (status and create) also takes that buyer's checkouts from other tasks
+  (same_inquiry false; never resendable: the wrapper binds a digest to its task). Facts only: the one hard rule is the
+  same rule (a paid unit gets no new checkout), now seeing that customer's other tasks too.
   Before signing: the unit is in our inventory now (GET /api/inventory), not promised to another inquiry's open checkout
   (an open checkout issued for the same inquiry - the same customer - does not block that customer's reissue; the
   inquiry is inquiry_task, set only by the A2A wrapper from the live message's task; without it nothing is spared),
@@ -70,7 +74,7 @@ PAY_SCAN_BUDGET = 15         # s for the whole chain read (live 12/1: 60 s back 
 PAY_SCAN_WINDOW = 420        # s: the chain is read back this far at most (a payment comes seconds after its market
                              # order and an order lives 600 s: older ones are the open-order check's)
 RESEND_SPAN = 120            # s: an earlier checkout handed back again only with 3 of its 5 min of hold left (r1 M5)
-PAID_TEXT = ('이 단위는 이 문의에 앞서 낸 결제서({order})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 내지 않습니다. '
+PAID_TEXT = ('이 단위는 이 손님에게 앞서 낸 결제서({order})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 내지 않습니다. '
              '손님께 결제를 확인하고 있다고 답하고, 이미 보낸 결제가 체인에 있으면 다시 결제하지 마시라고 안내합니다')
 RESEND_TEXT = ('앞 결제서를 그대로 다시 보낼 수 없습니다(없거나, 다른 단위·가격·조건이거나, 낸 지 2분이 지났습니다). '
                'payment_info를 보고 정하고, 새로 내려면 resend 없이 다시 호출합니다')
@@ -475,14 +479,17 @@ def _last_price(rows, holder, sku, grade, now):
     return None
 
 
-def _prior_checkouts(rows, holder, sku, now, inv=None):
+def _prior_checkouts(rows, holder, sku, now, inv=None, buyer=None):
     """W-20261201-1250: this inquiry's checkouts for the SKU issued in the last REISSUE_SPAN seconds that the customer
     may have paid and that did not sell: their unit is still in our inventory (inv; r1 I2: a sold unit leaves it, and
     the sealed sales buyers settle with the market write no 'settled' row here), not settled, not dropped from their
-    reply (delivery_waived, or bound when the inquiry could no longer take it). Oldest first."""
+    reply (delivery_waived, or bound when the inquiry could no longer take it). Oldest first. owner-1555: with buyer
+    (the claimed name), that customer's checkouts from other inquiries (tasks) too."""
     gone = {r.get('digest_hex') for r in rows if r.get('event') in ('settled', 'delivery_waived')
             or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}
-    return [r for r in rows if r.get('event') == 'issued' and holder and r.get('holder') == holder
+    buyer = buyer if isinstance(buyer, str) and buyer else None
+    return [r for r in rows if r.get('event') == 'issued' and holder
+            and (r.get('holder') == holder or (buyer is not None and r.get('buyer') == buyer))
             and r.get('sku') == sku and r.get('digest_hex') and r.get('digest_hex') not in gone
             and type(r.get('ts')) in (int, float) and 0 <= now - r['ts'] < REISSUE_SPAN
             and (inv is None or unit_now(inv, r.get('unit')))]
@@ -631,8 +638,9 @@ def payment_info(kit, args, rows, prior, now):
                 sent[o] = True
             elif closes(r):
                 sent[o] = False
-    cks = []
-    last_of = {r.get('sku'): r.get('digest_hex') for r in prior}   # review-v2 M5: the last one of each SKU
+    cks, holder = [], str(args.get('inquiry_task') or '')
+    # review-v2 M5: the last one of each SKU; owner-1555: of this inquiry only (another task's is never resent)
+    last_of = {r.get('sku'): r.get('digest_hex') for r in prior if r.get('holder') == holder}
     for r in prior:
         d, o, age = str(r['digest_hex']), str(r.get('order')), int(now - r['ts'])
         tx = paid.get(d)
@@ -640,7 +648,7 @@ def payment_info(kit, args, rows, prior, now):
                     'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None, 'refund_owed': d in owed,
                     'settle_pending': sent.get(o) is True or (d in paid and d not in owed),
                     'resendable': last_of.get(r.get('sku')) == r.get('digest_hex') and d not in paid
-                    and age < RESEND_SPAN})
+                    and age < RESEND_SPAN, 'same_inquiry': r.get('holder') == holder})
     return {'checkouts': cks, 'chain_read': chain, 'market_read': market,
             'open_market_orders': [{'market_order': x['order'], 'age_s': int(now - x['ts']), 'until': x['expires']}
                                    for x in opened]}
@@ -659,7 +667,9 @@ def status(args, kit):
         return {'ok': False, 'error': 'status needs the inquiry (set by the wrapper)'}
     holder, now = str(holder), time.time()
     rows = _lines(_p(kit, LOG))
-    mine = [r for r in rows if r.get('event') == 'issued' and r.get('holder') == holder]
+    buyer = args.get('buyer') if isinstance(args.get('buyer'), str) and args.get('buyer') else None
+    mine = [r for r in rows if r.get('event') == 'issued'
+            and (r.get('holder') == holder or (buyer is not None and r.get('buyer') == buyer))]   # owner-1555
     try:                                             # review-v2 I2: a unit that left the inventory sold (as create)
         inv = inventory(kit, args)
     except Exception:
@@ -670,7 +680,7 @@ def status(args, kit):
     skus = skus or [r.get('sku') for r in mine if not unit or r.get('unit') == unit] or [r.get('sku') for r in mine]
     prior = []
     for s in dict.fromkeys(skus):
-        prior += _prior_checkouts(rows, holder, s, now, inv)
+        prior += _prior_checkouts(rows, holder, s, now, inv, buyer)
     prior.sort(key=lambda r: r['ts'])
     if not prior:
         return {'ok': True, 'payment_info': {'checkouts': [], 'open_market_orders': [], 'chain_read': None,
@@ -822,7 +832,7 @@ def _create(args, kit, box):
     sku = u.get('sku')
     holder0 = str(holder) if holder else None
     rows0 = _lines(_p(kit, LOG)) if holder0 else []
-    prior = _prior_checkouts(rows0, holder0, sku, now, inv) if holder0 else []
+    prior = _prior_checkouts(rows0, holder0, sku, now, inv, args.get('buyer')) if holder0 else []   # owner-1555: buyer too
     paid_units = {}
     if prior:                                        # W-20261201-1250: the facts for the model (op create)
         info = payment_info(kit, args, rows0, prior, now)
@@ -831,7 +841,8 @@ def _create(args, kit, box):
         if unit_id in paid_units:                    # the one hard rule: this unit is paid already
             return already_paid(paid_units[unit_id])
     if args.get('resend') is True:
-        again = resend(kit, args, rows0, prior, u, unit_id, grade, price, warranty, task, now) if prior else None
+        own = [r for r in prior if r.get('holder') == holder0]      # owner-1555: never another task's checkout
+        again = resend(kit, args, rows0, own, u, unit_id, grade, price, warranty, task, now) if own else None
         if again is None:
             return {'ok': False, 'code': 'resend_unavailable', 'error': RESEND_TEXT}
         return again
@@ -991,7 +1002,8 @@ def _create(args, kit, box):
         evidence['substituted_hold'] = substituted_hold   # reply metadata only, not a signed condition
     if not same:                                     # logged first: a failed create never sets the shown price (r2 M-6)
         _log(kit, {'event': 'issued', 'ts': int(now), 'order': order, 'unit': unit_id, 'sku': u.get('sku'), 'price': price,
-              'grade': grade, 'warranty_hours': warranty, 'digest_hex': hx, 'holder': holder})
+              'grade': grade, 'warranty_hours': warranty, 'digest_hex': hx, 'holder': holder,
+              **({'buyer': args['buyer'][:60]} if isinstance(args.get('buyer'), str) and args['buyer'] else {})})
     if cash is not None and not cl and price < even_price(_cost(u.get('cost'))):   # under cost only (M4)
         evidence['cashout'] = {'floor': cash, 'note': '재고 정리 가격입니다(원가보다 낮음, 정상 발급)' if isinstance(u.get('sku'), str)
                                and u.get('sku') in MARKDOWN else '기한 안에 팔리도록 시세에 맞춘 가격입니다(원가보다 낮을 수 있음)'}

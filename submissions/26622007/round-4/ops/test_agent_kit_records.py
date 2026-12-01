@@ -184,6 +184,10 @@ def main():
     assert 'RAW' not in str(pi) and pi['market_read'] is None and pi['chain_read'] == 'ok', pi
     assert pi['earlier_checkouts'][0]['paid'] is True and pi['earlier_checkouts'][0]['tx_hash'] == '0x' + '5' * 64, pi
     assert rec.pay_info(dict(info, chain_read='partial'))['chain_read'] == 'partial'
+    # owner-1555 (12/1 15:14 강원영-9994): a checkout the same customer got in another task is told as such
+    assert pi['earlier_checkouts'][0]['same_inquiry'] is True, pi                    # not said: this inquiry (older tool)
+    oth = rec.pay_info({'checkouts': [dict(info['checkouts'][0], same_inquiry=False)]})
+    assert oth['earlier_checkouts'][0]['same_inquiry'] is False, oth
     po = rec.held_result({'ok': False, 'code': 'already_paid', 'order': 't-1', 'refund_owed': True})
     assert '환불 대상' in po['error'] and rec.PAY_LINE in po['error'], po
     bad = pi['earlier_checkouts'][1]
