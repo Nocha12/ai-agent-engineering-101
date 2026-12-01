@@ -70,6 +70,11 @@ def main(argv=None):
             except BlockingIOError:
                 return 0  # independent watch already running
             checkout_delivery_alerts(args.dir)
+            try:                                    # main 12/01 #2: unpaid checkouts as lost deals
+                from lost_deal_auto import record
+                record(args.dir)
+            except Exception as error:
+                print(f"[checkout warning] lost-deal record unavailable ({type(error).__name__})", file=sys.stderr)
     except Exception as error:
         # Never disclose log contents or exception arguments in the scheduler.
         print(f"[checkout warning] delivery audit unavailable ({type(error).__name__})", file=sys.stderr)

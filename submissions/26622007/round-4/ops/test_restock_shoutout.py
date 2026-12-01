@@ -1055,6 +1055,41 @@ class Live(unittest.TestCase):
         self.assertEqual(d['item']['price'], 9000, d)
         self.assertIsNone(d.get('offer'), d)                            # its price stands: no cut under it
 
+    def test_lost_deal_written_once_at_the_last_no(self):          # main 12/01 #2
+        self.shop()
+        def lost():
+            p = Path('logs/lost_deals.jsonl')
+            return [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines()] if p.exists() else []
+        n0 = len(lost())
+        d = self.decline('f92a445a', 'APPLE', 'a1', 23381, customer='거절가-0005')
+        self.assertTrue(d['persuade'], d)
+        self.assertEqual(len(lost()), n0)                                  # a re-offer is not a loss yet
+        d2 = self.decline('f92a445a', 'APPLE', 'a1', 23381, customer='거절가-0005')
+        self.assertTrue(d2.get('close'), d2)
+        rows = lost()[n0:]
+        self.assertEqual(len(rows), 1, rows)
+        r = rows[0]
+        self.assertEqual((r['customer'], r['sku'], r['by']), ('거절가-0005', 'APPLE', 'restock_shoutout'))
+        self.assertEqual(r['reason'], '손님 거절: 가격,양')
+        self.assertIn('사과 5kg', r['last_message'])
+        for w in ('재고없음', '재고 없음', '품절'):                          # food_candidates must not read it as a buy reason
+            self.assertNotIn(w, r['reason'])
+        self.decline('f92a445a', 'APPLE', 'a1', 23381, customer='거절가-0005')
+        self.assertEqual(len(lost()), n0 + 1)                              # a third no: no second row
+
+    def test_lost_deal_when_nothing_to_offer_again(self):
+        self.m.inv = {'units': [], 'restock': {'open': False}}
+        def lost():
+            p = Path('logs/lost_deals.jsonl')
+            return [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines()] if p.exists() else []
+        n0 = len(lost())
+        d = self.call(op='declined', customer='거절나-0006', sku='NONE', last_message='그냥 안 살게요')
+        self.assertFalse(d['persuade'], d)
+        self.assertEqual([r['reason'] for r in lost()[n0:]], ['손님 거절: 기타'])
+        d2 = self.call(op='declined', customer='거절나-0006', sku='NONE', last_message='됐어요')
+        self.assertTrue(d2.get('close'), d2)
+        self.assertEqual(len(lost()), n0 + 1)
+
     def test_declined_anonymous_and_logged(self):
         self.shop()
         d = self.call(op='declined', customer='a person in your app', sku='APPLE', last_message=self.RAW['f92a445a'], task='t1')

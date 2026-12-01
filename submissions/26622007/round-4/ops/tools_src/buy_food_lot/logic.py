@@ -192,6 +192,46 @@ def pending_path(kit):
     return 'logs/supply-pending.test.jsonl' if _test_files(kit) else 'logs/supply-pending.jsonl'
 
 
+def ceiling_path(kit):
+    return 'logs/buy-ceiling.test.jsonl' if _test_files(kit) else 'logs/buy-ceiling.jsonl'
+
+
+def _window(restock):
+    """(opens_at, closes_at) of the open restock window, None when the market did not say."""
+    if not isinstance(restock, dict): return None
+    a, b = restock.get('opens_at'), restock.get('closes_at')
+    return (a, b) if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)) else None
+
+
+def asked_over(path, sku, qty, window):
+    """The ceiling refusal already logged for this SKU and qty in this restock window, None otherwise. 12/1 react 24 h:
+    228 of 346 calls were refused at the ceiling, 25 of them the same SKU and qty again in the same window, where the
+    market hands out the same quote (16:24:30/16:26:18 실큰두부 x4 1,965 a unit both times). The ceiling is the existing
+    one (break_even); this only saves asking for a quote already refused."""
+    if window is None: return None
+    try:
+        lines = open(path, encoding='utf-8').read().splitlines()[-500:]
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get('sku') == sku and row.get('qty') == qty and row.get('window') == list(window):
+            return row
+    return None
+
+
+def over_hint(goods, ceiling, qty):
+    unit, top = goods / qty, ceiling / qty
+    h = ('unit %d over the most a unit may cost (%d) in this window. The quote changes only with the next window; '
+         'another SKU or the next window, not the same ask again.' % (round(unit), round(top)))
+    if qty > 1:
+        h += ' A smaller qty spreads the fixed storage and forum fees over fewer units, so it usually costs more a unit.'
+    return h
+
+
 def sends_path(kit):
     return 'logs/sends.test.jsonl' if _test_files(kit) else 'logs/sends.jsonl'
 
@@ -508,6 +548,12 @@ def run(args, kit):
     with httpx.Client(timeout=25) as c:
         inv = getj(c, BASE + '/api/inventory', headers)
         if not inv.get('restock', {}).get('open'): return {'ok': False, 'error': 'restock window closed', 'restock': inv.get('restock')}
+        window = _window(inv.get('restock'))
+        prior = asked_over(ceiling_path(kit), sku, qty, window)
+        if prior:                               # same SKU, qty and window: the market gives the same quote (no new ask)
+            return {'ok': False, 'error': 'quote exceeds break-even ceiling', 'goods': prior.get('goods'),
+                    'max_goods': prior.get('max_goods'), 'source': 'asked at %s in this window' % time.strftime('%H:%M:%S', time.localtime(prior.get('ts', 0))),
+                    'same_window': True, 'hint': prior.get('hint')}
         catalog = getj(c, BASE + '/api/catalog')
         entry = next((x for x in records(catalog) if skuval(x) == sku), None)
         if not entry: return {'ok': False, 'error': 'SKU not found in catalog'}
@@ -537,8 +583,15 @@ def run(args, kit):
         except Exception as e:
             return {'ok': False, 'error': 'break-even check failed: ' + type(e).__name__ + ': ' + str(e)[:120]}
         basis = dict(_basis)
-        if goods > ceiling: return {'ok': False, 'error': 'quote exceeds break-even ceiling', 'goods': goods, 'max_goods': ceiling, 'source': source,
-                                    'expected': basis}
+        if goods > ceiling:
+            hint = over_hint(goods, ceiling, qty)
+            if window is not None:
+                try:
+                    append(ceiling_path(kit), {'sku': sku, 'qty': qty, 'window': list(window), 'goods': goods, 'max_goods': ceiling, 'hint': hint})
+                except Exception as e:          # the answer still goes out without the record
+                    print('WARNING buy_food_lot: could not write the ceiling record', type(e).__name__)
+            return {'ok': False, 'error': 'quote exceeds break-even ceiling', 'goods': goods, 'max_goods': ceiling, 'source': source,
+                    'expected': basis, 'hint': hint}
         if not isinstance(bal, (int, float)) or bal < total + GAS:   # a payment the wallet cannot cover would leave the quote unsettled
             return {'ok': False, 'error': 'the balance does not cover this lot and its gas', 'balance': bal, 'total': total}
         if not quote.get('quote') or not pay.get('to') or not pay.get('wei') or not pay.get('data'): return {'ok': False, 'error': 'quote/payment fields incomplete'}

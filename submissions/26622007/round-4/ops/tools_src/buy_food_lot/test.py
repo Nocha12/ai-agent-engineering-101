@@ -66,7 +66,7 @@ def test(run, kit):
     late = g['confirm_supply'](lambda body: (_ for _ in ()).throw(AssertionError('sent')), 'q', '0x1', deadline=g['_clock']() + 10)
     assert not late['confirmed'] and late['attempts'] == 0
     saved = {k: g[k] for k in ('getj', 'post', 'rpc', '_sleep', 'break_even')}
-    files = [g['pending_path'](Wallet()), g['sends_path'](Wallet())]
+    files = [g['pending_path'](Wallet()), g['sends_path'](Wallet()), g['ceiling_path'](Wallet())]
     assert all(f.endswith('.test.jsonl') for f in files)
 
     def clean():
@@ -233,7 +233,32 @@ def test(run, kit):
         g['post'] = market([(200, {'units': ['u-1', 'u-2']})])
         g['break_even'] = lambda *a: (8999, 'test')
         r = run({'sku': 'egg', 'qty': 2}, Wallet())
-        assert 'break-even' in r['error'] and r['max_goods'] == 8999, r
+        assert 'break-even' in r['error'] and r['max_goods'] == 8999 and 'next window' in r['hint'], r
+        assert not os.path.exists(files[2])             # no window in the inventory: nothing kept, every call asks
+        # 8b. 12/1: a refused SKU and qty is not asked again in the same window (same quote); another qty or window is
+        asks = []
+        def counting(answers):
+            inner = market(answers)
+            def f(c, url, obj, headers):
+                if 'sku' in obj: asks.append((obj['sku'], obj['qty']))
+                return inner(c, url, obj, headers)
+            return f
+        g['post'] = counting([(200, {'units': ['u-1', 'u-2']})])
+        INV['restock'] = {'open': True, 'opens_at': 100, 'closes_at': 280}
+        r1 = run({'sku': 'egg', 'qty': 2}, Wallet())
+        r2 = run({'sku': 'egg', 'qty': 2}, Wallet())
+        assert 'break-even' in r1['error'] and 'break-even' in r2['error'] and r2.get('same_window') and r2['max_goods'] == 8999, r2
+        assert asks == [('egg', 2)], asks
+        run({'sku': 'egg', 'qty': 1}, Wallet())
+        assert asks == [('egg', 2), ('egg', 1)], asks
+        INV['restock'] = {'open': True, 'opens_at': 400, 'closes_at': 580}
+        g['break_even'] = lambda *a: (9000, 'test')
+        w = Wallet()
+        r3 = run({'sku': 'egg', 'qty': 2}, w)
+        assert r3['ok'] and len(w.paid) == 1 and asks[-1] == ('egg', 2), r3     # a new window asks again and buys
+        INV['restock'] = {'open': True}
+        g['break_even'] = lambda *a: (8999, 'test')
+        clean()
         g['break_even'] = lambda *a: (9000, 'test')
         INV['balance'] = 9000 + 1000 - 1
         w = Wallet()

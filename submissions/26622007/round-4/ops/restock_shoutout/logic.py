@@ -1578,6 +1578,22 @@ def _persuade_log(kit, row):
         pass
 
 
+REASON_KO = {'price': '가격', 'qty': '양', 'grade': '등급·기한', 'other': '기타'}
+
+
+def _lost_on_close(kit, key, sku, name, price, reasons, last_message, now):
+    """The customer's last no on an item: one lost-deal row (main 12/01 #2). The reason never says out of stock."""
+    row = {'ts': int(now), 'customer': key or '(익명)', 'item': str(name or sku)[:60], 'sku': sku,
+           'offered_price': price if type(price) is int else None, 'grade_stock': None, 'wanted': '1개',
+           'last_message': str(last_message or '')[:200],
+           'reason': '손님 거절: ' + ','.join(REASON_KO.get(r, '기타') for r in reasons), 'by': 'restock_shoutout'}
+    try:
+        with open('logs/lost_deals.test.jsonl' if kit.testing else 'logs/lost_deals.jsonl', 'a', encoding='utf-8') as f:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
 def _declined(args, kit, s, now, key, c):
     """op declined {customer, sku, unit?, price? (the price said), reason?, last_message}: one re-offer, then a close."""
     sku = str(args.get('sku') or '').strip()
@@ -1604,6 +1620,9 @@ def _declined(args, kit, s, now, key, c):
         done['closed'] = now
         ask = consent_line(s, _book_load(kit, args), key, sku, done.get('name'), now) if (c is not None and first_close) else None
         _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'close', 'reasons': reasons})
+        if first_close and not done.get('lost'):
+            _lost_on_close(kit, key, sku, done.get('name'), done.get('offer') or said, reasons,
+                           args.get('last_message'), now)
         return {'ok': True, 'persuade': False, 'close': True, 'say': CLOSE_SAY + (' ' + ask if ask else ''),
                 **({'consent_ask': ask} if ask else {}),
                 'note': '같은 물건은 더 권하지 않는다. 결제서는 새로 내지 않는다. 손님이 동의하면 op consent'}
@@ -1617,7 +1636,10 @@ def _declined(args, kit, s, now, key, c):
     _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'reoffer' if hint else 'nothing',
                         'reasons': reasons, 'said': said, 'offer': (plan.get('offer') or {}).get('price'),
                         'alternatives': [a['sku'] for a in plan['alternatives']]})
-    if not hint:
+    if not hint:                                        # nothing to offer again: this no is the last one
+        _lost_on_close(kit, key, sku, (plan.get('item') or {}).get('name'), said, reasons,
+                       args.get('last_message'), now)
+        mem[sku]['lost'] = now                          # the next no closes without a second row
         return {'ok': True, 'persuade': False, 'reasons': reasons, 'say': CLOSE_SAY,
                 'note': '다시 권할 실제 근거(재고·가격·대안)가 없다: 정중히 끝낸다'}
     return {'ok': True, 'persuade': True, 'reasons': reasons, 'say_hint': hint, **plan,
