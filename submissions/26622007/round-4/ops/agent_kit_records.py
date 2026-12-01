@@ -269,13 +269,14 @@ def pay_info(v):
     cks = [{'order': ok(PAY_ORDER, c.get('order')), 'unit': ok(HELD_UNIT, c.get('unit')), 'price': num(c.get('price')),
             'age_s': num(c.get('age_s')), 'digest_hex': ok(PAY_HEX, c.get('digest_hex')), 'paid': c.get('paid') is True,
             'tx_hash': ok(PAY_TX, c.get('tx_hash')), 'settle_pending': c.get('settle_pending') is True,
+            'refund_owed': c.get('refund_owed') is True,
             'resendable': c.get('resendable') is True}
            for c in (v.get('checkouts') if isinstance(v.get('checkouts'), list) else [])[-6:] if isinstance(c, dict)]
     oo = [{'market_order': ok(PAY_ORDER, x.get('market_order')), 'age_s': num(x.get('age_s')),
            'until_kst': held_kst(x.get('until'))}
           for x in (v.get('open_market_orders') if isinstance(v.get('open_market_orders'), list) else [])[-3:]
           if isinstance(x, dict)]
-    rd = ('ok', 'unavailable', 'no_buyer')
+    rd = ('ok', 'partial', 'unavailable', 'no_buyer')
     return {'earlier_checkouts': cks, 'open_market_orders': oo,
             'chain_read': v.get('chain_read') if v.get('chain_read') in rd else None,
             'market_read': v.get('market_read') if v.get('market_read') in rd else None}
@@ -308,7 +309,10 @@ def held_result(r, now=None, wanted=None):
     if isinstance(r, dict) and r.get('code') in ('already_paid', 'resend_unavailable'):
         o = r.get('order')
         o = o if isinstance(o, str) and PAY_ORDER.fullmatch(o) else None
-        if r['code'] == 'already_paid':           # the one hard rule (W-20261201-1250)
+        if r['code'] == 'already_paid' and r.get('refund_owed') is True:    # review-v2 M2
+            err = (f'이 단위는 이 문의에 앞서 낸 결제서({o or "?"})로 결제가 들어왔지만 시장이 정산을 거절해 환불 대상입니다(운영자가 '
+                   f'처리). 같은 단위의 새 결제서는 낼 수 없습니다. 손님께 그렇게 알리고, 이 문장을 그대로 넣습니다: {PAY_LINE}')
+        elif r['code'] == 'already_paid':         # the one hard rule (W-20261201-1250)
             err = (f'이 단위는 이 문의에 앞서 낸 결제서({o or "?"})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 낼 수 '
                    f'없습니다. 손님께 결제를 확인하고 있다고 답하고, 이 문장을 그대로 넣습니다: {PAY_LINE}')
         else:
@@ -663,13 +667,15 @@ def install(ak, logs, checkout=False):
             "\nA further checkout in the same inquiry (operator 12/1, W-20261201-1250): before you issue another checkout "
             "to a customer who already got one (they say it failed, 오류, or ask again), call private_checkout {op: status, "
             "reply_to} and decide from its payment_info: earlier_checkouts (order, unit, price, age_s, paid = money with "
-            "that checkout came in, settle_pending, resendable) and the customer's open_market_orders (a payment usually "
-            "follows its order within seconds; an order names no shop). When one is paid or an order of theirs is open, "
-            "say the payment is being confirmed and issue nothing. When the customer only says it failed and the last one "
-            "is resendable, create with resend: true to send that same checkout again. When they say their kit refused the "
-            "checkout's signature, or want other terms, issue a new one. chain_read or market_read unavailable means that "
-            "fact is unknown, not absent. The shop itself refuses only a new checkout for a unit already paid "
-            "(already_paid); every create answer in such an inquiry carries payment_info too."
+            "that checkout came in, settle_pending, refund_owed, resendable) and the customer's open_market_orders (a "
+            "payment usually follows its order within seconds; an order names no shop). When the checkout they mean is "
+            "paid, tell them the payment is in and being confirmed and do not issue that unit again; when an order of "
+            "theirs is open and young, say the payment is probably on its way and wait for it. A further unit they clearly "
+            "ask for is a new sale. When the customer only says it failed and the last one is resendable, create with "
+            "resend: true to send that same checkout again. When they say their kit refused the checkout's signature, or "
+            "want other terms, issue a new one. chain_read or market_read unavailable means that fact is unknown, not "
+            "absent; partial means only the last 7 minutes of the chain were read. The shop itself refuses only a new "
+            "checkout for a unit already paid (already_paid); most create answers in such an inquiry carry payment_info."
             "\nCustomer replies (operator 11/27): say what you can do first. Leave out disclaimer lines nobody asked about "
             "(결제서는 발급하지 않겠습니다, 검증한다는 뜻은 아닙니다, 취소되지 않았으니 유의). When you must say no (a price below what you "
             "can take, the refund rules, a fact no tool gives you), say it in one sentence and add what you can offer instead; "
@@ -1267,6 +1273,8 @@ def install(ak, logs, checkout=False):
             wallet = {w} if isinstance(w, str) else set(w or ())       # 'pay' is not {'p', 'a', 'y'} (r2 M5)
         except Exception:
             wallet = {'pay'}                    # unknown: the safe side
+        if name == 'private_checkout' and isinstance(args, dict) and args.get('op') == 'status':
+            return call_one(self, name, args)   # review-v2 M3: reads only (and a paid_seen line), no checkout_lock
         if 'pay' in wallet or name in ('refund_send', 'buy_food_lot'):
             with pay_lock:                      # sends: their own lock, so a 180 s send never holds a checkout (r1 M1)
                 return call_one(self, name, args)
@@ -1317,6 +1325,8 @@ def install(ak, logs, checkout=False):
             # W-20261201-1250: the name the message claims (unverified) only looks for that buyer's open market
             # order before a reissue; a wrong one at most holds back that one inquiry's new checkout
             said = CLAIMED.search(str(getattr(ev, 'frm', '') or ''))
+            if 'resend' in args and args.get('resend') is not True:     # review-v2 M4: never a new one instead
+                return {'ok': False, 'error': 'resend must be true or left out'}
             args = dict({k: v for k, v in args.items()
                          if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer', 'resend')},
                         inquiry_task=ev.task, task=str(ev.task), **({'order': order} if order else {}),

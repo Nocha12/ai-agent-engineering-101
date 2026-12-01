@@ -183,6 +183,9 @@ def main():
     pi = rec.pay_info(info)
     assert 'RAW' not in str(pi) and pi['market_read'] is None and pi['chain_read'] == 'ok', pi
     assert pi['earlier_checkouts'][0]['paid'] is True and pi['earlier_checkouts'][0]['tx_hash'] == '0x' + '5' * 64, pi
+    assert rec.pay_info(dict(info, chain_read='partial'))['chain_read'] == 'partial'
+    po = rec.held_result({'ok': False, 'code': 'already_paid', 'order': 't-1', 'refund_owed': True})
+    assert '환불 대상' in po['error'] and rec.PAY_LINE in po['error'], po
     bad = pi['earlier_checkouts'][1]
     assert bad['order'] is None and bad['unit'] is None and bad['price'] is None and bad['digest_hex'] is None, bad
     assert bad['paid'] is False and pi['open_market_orders'][0]['until_kst'], pi

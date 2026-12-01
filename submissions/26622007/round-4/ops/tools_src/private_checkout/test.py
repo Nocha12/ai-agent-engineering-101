@@ -490,14 +490,28 @@ def test(run, kit):
         assert paid['tx_hash'] == PAYTX and '다시 결제하지' in paid['error'], paid
         c0 = paid['payment_info']['checkouts'][-1]
         assert c0['paid'] is True and c0['digest_hex'] == dg1 and c0['tx_hash'] == PAYTX and c0['settle_pending'], c0
-        assert c0['resendable'] is False and paid['payment_info']['chain_read'] == 'ok', paid
+        assert c0['resendable'] is False and paid['payment_info']['chain_read'] == 'ok' and not c0['refund_owed'], paid
+        # review-v2 I3: the payment seen is kept: past the chain window (chain read empty now) it still counts
+        assert sum(1 for l in open(FILES[0]) if '"paid_seen"' in l) == 1
+        kept_ = run(dict(pa, order='t-pp-2'), kit)
+        assert kept_.get('code') == 'already_paid' and kept_['tx_hash'] == PAYTX, kept_
+        assert sum(1 for l in open(FILES[0]) if '"paid_seen"' in l) == 1                    # written once
+        # review-v2 I1: a sibling under its own floor whose stand-in would be the paid unit: never the paid unit
+        cheap = dict(up, cost=1)
+        sib_inv = dict(pinv, units=[cheap, dict(up2, cost=10 ** 6)])
+        st_in = run(dict(pa, unit='u-pp2', order='t-pp-2', price=600, _inventory=sib_inv), kit)
+        assert not st_in.get('ok') and st_in.get('payload', {}).get('unit') != 'u-pp', st_in
+        assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued, st_in
+        keep_ = [l for l in open(FILES[0]).read().splitlines(True) if '"paid_seen"' not in l]
+        open(FILES[0], 'w').writelines(keep_)
         ow = run(dict(pa, order='t-pp-2', _payments=[{'kind': 'paid_unsettled', 'checkout_order': 't-pp',
                                                       'tx_hash': '0x' + '8' * 64}]), kit)
         assert ow.get('code') == 'already_paid' and ow['tx_hash'] == '0x' + '8' * 64, ow     # the ledger's line
         with open(FILES[0], 'a') as f:
-            f.write(json.dumps({'event': 'unsettled', 'digest_hex': dg1, 'order': 't-pp', 'ts': 1}) + '\n')
+            f.write(json.dumps({'event': 'unsettled', 'digest_hex': dg1, 'order': 't-pp', 'ts': 1, 'post': True}) + '\n')
         uns = run(dict(pa, order='t-pp-2'), kit)
-        assert uns.get('code') == 'already_paid', uns                                          # an unsettled row
+        assert uns.get('code') == 'already_paid' and uns['refund_owed'] is True, uns            # refused: refund owed
+        assert uns['payment_info']['checkouts'][-1]['settle_pending'] is False, uns
         lines_ = open(FILES[0]).read().splitlines(True)
         open(FILES[0], 'w').writelines(lines_[:-1])
         # facts only (no refusal): a failed tx, another checkout's payment, an open order, unreadable chain/market
@@ -523,9 +537,15 @@ def test(run, kit):
             r_ = run(dict(pa, order='t-pp-2', resend=True, _ledger=led), kit)
             assert r_['payment_info']['open_market_orders'] == [], (led, r_)
         st = run({'op': 'status', 'unit': 'u-pp', 'inquiry_task': 't-pp', 'buyer': '김경열-9143', '_ledger': [o_open],
-                  '_chain_paid': [{'input': dg1, 'ok': True, 'tx': PAYTX}]}, kit)
+                  '_inventory': pinv, '_chain_paid': [{'input': dg1, 'ok': True, 'tx': PAYTX}]}, kit)
         assert st['ok'] and st['payment_info']['checkouts'][-1]['paid'] and st['payment_info']['open_market_orders'], st
         assert 'checkout_jwt' not in json.dumps(st), st                                        # status signs nothing
+        keep_ = [l for l in open(FILES[0]).read().splitlines(True) if '"paid_seen"' not in l]
+        open(FILES[0], 'w').writelines(keep_)
+        st2 = run({'op': 'status', 'unit': 'u-pp2', 'inquiry_task': 't-pp', '_inventory': pinv}, kit)
+        assert [c['order'] for c in st2['payment_info']['checkouts']] == ['t-pp'], st2          # M1: the unit's SKU
+        sold_ = run({'op': 'status', 'inquiry_task': 't-pp', '_inventory': dict(pinv, units=[up2])}, kit)
+        assert sold_['payment_info']['checkouts'] == [], sold_                                   # I2: u-pp sold
         assert run({'op': 'status', 'inquiry_task': 't-none'}, kit)['payment_info']['checkouts'] == []
         assert not run({'op': 'status'}, kit)['ok']
         assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # none of these issued anything
@@ -558,6 +578,10 @@ def test(run, kit):
             late = run(dict(pa, order='t-pp-3', price=None, resend=True), kit)
             assert late.get('code') == 'resend_unavailable', late
             assert [c['resendable'] for c in late['payment_info']['checkouts']] == [False, False], late
+            assert late['payment_info']['chain_read'] == 'ok', late
+            g_['time'] = Clock(iat1 + 500)                                        # I3: t-pp is older than the window
+            part = run(dict(pa, order='t-pp-3', price=None, resend=True), kit)
+            assert part['payment_info']['chain_read'] == 'partial', part
         finally:
             g_['time'] = clock0
         assert run(dict(pa, unit='u-pp2', order='t-r0', inquiry_task='t-r0', task='t-r0', resend=True), kit).get('code') \

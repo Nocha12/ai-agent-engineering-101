@@ -590,20 +590,32 @@ def payment_info(kit, args, rows, prior, now):
     t0 = min(r['ts'] for r in prior)
     digests = {str(r['digest_hex']) for r in prior}
     by_order = {str(r.get('order')): str(r['digest_hex']) for r in prior}
-    paid = {}
-    for r in rows:                                   # paid on chain, the market refused the settle
-        if r.get('event') == 'unsettled' and str(r.get('digest_hex')) in digests:
+    paid, owed = {}, set()
+    for r in rows:                                   # a payment seen before (paid_seen), or one the market refused
+        if r.get('event') in ('paid_seen', 'unsettled') and str(r.get('digest_hex')) in digests:
             paid.setdefault(str(r['digest_hex']), r.get('tx_hash'))
+            if r.get('event') == 'unsettled' and r.get('post') is True:
+                owed.add(str(r['digest_hex']))       # review-v2 M2: refused by the market, a refund is owed
     pay_rows = args.get('_payments', []) if kit.testing else _lines('logs/payments.jsonl')
     for e in pay_rows:                               # the ledger's inflow scan (payment_ledger cron)
         if isinstance(e, dict) and e.get('kind') == 'paid_unsettled' and str(e.get('checkout_order')) in by_order:
             paid.setdefault(by_order[str(e['checkout_order'])], e.get('tx_hash'))
     try:
-        for x in chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW)):
-            paid.setdefault(str(x['input']), x['tx'])
-        chain = 'ok'
+        found = chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW))
+        # review-v2 I3: the chain is read back PAY_SCAN_WINDOW only; an older checkout's payment is not seen there
+        chain = 'partial' if t0 < now - PAY_SCAN_WINDOW else 'ok'
     except Exception:
-        chain = 'unavailable'
+        found, chain = [], 'unavailable'
+    by_digest = {str(r['digest_hex']): r for r in prior}
+    for x in found:
+        d = str(x['input'])
+        if d not in paid:                            # kept, so it still counts once it is past the window (I3)
+            paid[d] = x['tx']
+            try:
+                _log(kit, {'event': 'paid_seen', 'ts': int(now), 'order': by_digest[d].get('order'),
+                           'unit': by_digest[d].get('unit'), 'digest_hex': d, 'tx_hash': x['tx']})
+            except Exception:
+                pass
     buyer, opened, market = args.get('buyer'), [], 'no_buyer'
     if isinstance(buyer, str) and buyer:
         try:
@@ -620,16 +632,24 @@ def payment_info(kit, args, rows, prior, now):
             elif closes(r):
                 sent[o] = False
     cks = []
-    for i, r in enumerate(prior):
+    last_of = {r.get('sku'): r.get('digest_hex') for r in prior}   # review-v2 M5: the last one of each SKU
+    for r in prior:
         d, o, age = str(r['digest_hex']), str(r.get('order')), int(now - r['ts'])
         tx = paid.get(d)
         cks.append({'order': o, 'unit': r.get('unit'), 'price': r.get('price'), 'age_s': age, 'digest_hex': d,
-                    'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None,
-                    'settle_pending': sent.get(o) is True or d in paid,
-                    'resendable': i == len(prior) - 1 and d not in paid and age < RESEND_SPAN})
+                    'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None, 'refund_owed': d in owed,
+                    'settle_pending': sent.get(o) is True or (d in paid and d not in owed),
+                    'resendable': last_of.get(r.get('sku')) == r.get('digest_hex') and d not in paid
+                    and age < RESEND_SPAN})
     return {'checkouts': cks, 'chain_read': chain, 'market_read': market,
             'open_market_orders': [{'market_order': x['order'], 'age_s': int(now - x['ts']), 'until': x['expires']}
                                    for x in opened]}
+
+
+def already_paid(c):
+    """The one hard rule's answer (op create): c is the paid earlier checkout of the unit (payment_info)."""
+    return {'ok': False, 'code': 'already_paid', 'order': c['order'], 'tx_hash': c['tx_hash'],
+            'refund_owed': c.get('refund_owed') is True, 'error': PAID_TEXT.format(order=c['order'])}
 
 
 def status(args, kit):
@@ -640,11 +660,17 @@ def status(args, kit):
     holder, now = str(holder), time.time()
     rows = _lines(_p(kit, LOG))
     mine = [r for r in rows if r.get('event') == 'issued' and r.get('holder') == holder]
+    try:                                             # review-v2 I2: a unit that left the inventory sold (as create)
+        inv = inventory(kit, args)
+    except Exception:
+        inv = None
     unit = args.get('unit')
-    skus = [r.get('sku') for r in mine if not unit or r.get('unit') == unit]
+    x = unit_now(inv, unit) if unit and inv else None
+    skus = [x.get('sku')] if x else []               # review-v2 M1: the unit's SKU, also one not issued here yet
+    skus = skus or [r.get('sku') for r in mine if not unit or r.get('unit') == unit] or [r.get('sku') for r in mine]
     prior = []
     for s in dict.fromkeys(skus):
-        prior += _prior_checkouts(rows, holder, s, now)
+        prior += _prior_checkouts(rows, holder, s, now, inv)
     prior.sort(key=lambda r: r['ts'])
     if not prior:
         return {'ok': True, 'payment_info': {'checkouts': [], 'open_market_orders': [], 'chain_read': None,
@@ -797,13 +823,13 @@ def _create(args, kit, box):
     holder0 = str(holder) if holder else None
     rows0 = _lines(_p(kit, LOG)) if holder0 else []
     prior = _prior_checkouts(rows0, holder0, sku, now, inv) if holder0 else []
+    paid_units = {}
     if prior:                                        # W-20261201-1250: the facts for the model (op create)
         info = payment_info(kit, args, rows0, prior, now)
         box['info'] = info
-        hit = [c for c in info['checkouts'] if c['paid'] and c['unit'] == unit_id]
-        if hit:                                      # the one hard rule: this unit is paid already
-            return {'ok': False, 'code': 'already_paid', 'order': hit[-1]['order'], 'tx_hash': hit[-1]['tx_hash'],
-                    'error': PAID_TEXT.format(order=hit[-1]['order'])}
+        paid_units = {c['unit']: c for c in info['checkouts'] if c['paid']}
+        if unit_id in paid_units:                    # the one hard rule: this unit is paid already
+            return already_paid(paid_units[unit_id])
     if args.get('resend') is True:
         again = resend(kit, args, rows0, prior, u, unit_id, grade, price, warranty, task, now) if prior else None
         if again is None:
@@ -859,7 +885,7 @@ def _create(args, kit, box):
                        and x.get('sku') == sku and x.get('grade') == grade and unit_now(inv, x.get('unit'))
                        and cert_grade(x.get('cert')) in (None, grade) and unit_cash(qs, x, now) is None
                        and floor_price(_cost(x.get('cost')), bool(args.get('endgame'))) <= price
-                       and not _on_clear(x, shown, now)
+                       and not _on_clear(x, shown, now) and x.get('unit') not in paid_units   # review-v2 I1
                        and not open_hold(kit, x.get('unit'), order, now, holder and str(holder))),
                       key=lambda x: (_short(x, now), _hours_left(x, now) is None, _hours_left(x, now) or 0,
                                      str(x.get('unit'))))          # under GOOD_MIN h left only when nothing else (r1 M1)
@@ -904,6 +930,7 @@ def _create(args, kit, box):
                  and unit_now(inv, x.get('unit')) and x.get('sku') == u.get('sku') and x.get('grade') == grade
                  and (cert_grade(x.get('cert')) in (None, grade))
                  and price >= unit_floor(x, bool(args.get('endgame')), now, shown, unit_cash(qs, x, now))
+                 and x.get('unit') not in paid_units                                      # review-v2 I1
                  and not open_hold(kit, x.get('unit'), order, now, holder, rows)]
         # review floor-r2 I1: the shown price clears only the grade's cheapest unit now, so a stand-in is picked by the
         # price it is signed at (its clearance price, else the shown price, when the price was left out) clearing its
@@ -936,6 +963,8 @@ def _create(args, kit, box):
             cl = None
         if auto_clear:                               # that unit's clearance price, or the shown price when it has none
             price = cl['price'] if cl else (shown if shown is not None else price)
+    if unit_id in paid_units:                        # review-v2 I1: whatever unit it came to, never a paid one
+        return already_paid(paid_units[unit_id])
     # review r1 C1: the held branch can sign another unit at the shown price, which now clears only the grade's cheapest
     # unit. The unit signed is never under its own floor: a price left out rises to it, a given one is refused.
     last = unit_floor(u, bool(args.get('endgame')), now, shown, cash)
