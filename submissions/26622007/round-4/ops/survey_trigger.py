@@ -21,8 +21,10 @@ customer who says no once gets one re-offer and usually leaves, so the second no
    - after_checkout: the reply right after the one that carried a checkout in the same conversation
      (checkout_reply_before(): its delivery_bound row in logs/checkouts.jsonl, that reply out in logs/messages.jsonl,
      and no other reply of the conversation since);
-   - sold_out: a reply to a named customer for whom this run recorded the item asked for as sold out (sold_out():
-     restock_shoutout op want, lost_deal_recorded) and no checkout goes. Anonymous customers get no sold-out row.
+   - sold_out: the reply to the very message of a named customer during which the item asked for was recorded sold
+     out (sold_out(): restock_shoutout op want, lost_deal_recorded; sold_out_mark()/sold_out_for(), review survey2
+     N1: by message, not by run), no checkout goes and the reply offers no other item or substitute with a price
+     (offers_other(): a sale may still follow, 12/02 66ba8fc5). Anonymous customers get no sold-out row.
    Neither ever goes in a reply that carries a checkout.
 2c. 12/02 (owner 1202 #14834, 01:06 강순옥 사고): an ask is written only once its reply went. take_for_reply() and
    take_now() reserve (in this process, under LOCK) and return the row; the kit calls commit(root, row, sent) after
@@ -491,6 +493,43 @@ def sold_out(name, args, out):
     return None
 
 
+# review survey2 N1 (12/02 66ba8fc5 02:32:42): a reply that says the item is gone and then offers another item or a
+# substitute with its price is still selling (a checkout may follow it), not the end of a sold-out: no (4) there
+OFFER = re.compile(r'\d[\d,.]*\s*만?\s*(?:원|크레딧|credits?(?![a-z])|cr(?![a-z]))|대체\s*(?:품|상품|제품)', re.I)
+
+
+def offers_other(text):
+    return bool(OFFER.search(str(text or '')))
+
+
+def _open(e):
+    try:
+        return not e.done.is_set()
+    except Exception:
+        return False
+
+
+def sold_out_mark(so, events):
+    """review survey2 N1: the sold-out mark (customer, sku, message ids) for the customer messages this tool answer
+    can be about: the run's a2a messages of that customer still waiting when it came. A later message of the same run
+    (and the reply to it) never takes it."""
+    who, sku = so[0], so[1]
+    ids = tuple(str(getattr(e, 'id', '')) for e in list(events or ())
+                if getattr(e, 'kind', None) == 'a2a' and _open(e) and who
+                and customer_key(getattr(e, 'frm', None)) == who and getattr(e, 'id', None) is not None)
+    return (who, sku, ids)
+
+
+def sold_out_for(marks, frm, ev_id):
+    """The SKU of the newest sold-out mark made while this very message (ev_id) of this customer was waiting."""
+    key = customer_key(frm)
+    if not key or ev_id is None:
+        return None
+    mine = [m[1] for m in list(marks or ()) if isinstance(m, tuple) and len(m) == 3 and m[0] == key
+            and str(ev_id) in m[2]]
+    return mine[-1] if mine else None
+
+
 def _paid(root, conv):
     return any(isinstance(r.get('checkout_order'), str) and conversation(r['checkout_order']) == conv and r.get('tx_hash')
                for r in _tail_rows(os.path.join(str(root), 'logs/sales.jsonl'), SALES_TAIL))
@@ -522,8 +561,8 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
                 else 'first_no' if first_no else 'sold_out' if sku and name else None)
         if path is None:
             return None
-    if path == 'sold_out' and not name:
-        return None
+    if path == 'sold_out' and (not name or offers_other(text)):
+        return None                                     # review survey2 N1: a priced offer is not an end
     if path == 'first_no':
         sku = first_no if isinstance(first_no, str) else sku
     with LOCK:

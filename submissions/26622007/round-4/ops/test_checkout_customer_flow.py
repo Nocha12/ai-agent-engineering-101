@@ -150,6 +150,10 @@ def complete(self, messages, max_tokens=4000, timeout=180):
         else:
             step = ('sleep', {'seconds': 30})
         return json.dumps({'thought': step[0], 'action': step[0], 'args': step[1]})
+    elif '품절대체시험' in text:                             # 12/02 66ba8fc5 02:32:42: sold out, then a priced alternative
+        plan = [('restock_shoutout', {'op': 'want', 'customer': 'buyer', 'sku': 'G9', 'name': '소량 빵'}),
+                ('reply', {'to': mid, 'text': '찾으시는 소량 빵은 지금 없습니다. 대체품 단팥빵 90g 6개입(B등급·7,573크레딧·'
+                                              '12/03 06:20 KST까지)은 어떠세요?', 'state': 'input_required'})]
     elif '품절시험' in text:                                 # 12/02 (4): looks it up, none left, records it, no checkout
         plan = [('check_item_inventory', {'sku': 'G9'}),
                 ('restock_shoutout', {'op': 'want', 'customer': 'buyer', 'sku': 'G9', 'name': '강아지 간식'}),
@@ -623,6 +627,57 @@ class CustomerFlow(unittest.TestCase):
             self.assertNotIn(st.SURVEY_Q, rs['agent_says'])                 # review r1 C1: in stock, no checkout yet
             self.assertEqual(rows(), [])
         finally:
+            if log.exists():
+                log.unlink()
+
+    def test_no_survey_on_a_sold_out_reply_that_offers_a_priced_alternative(self):   # 12/02 66ba8fc5, review N1
+        import survey_trigger as st
+        log = ROOT / 'logs' / 'survey.jsonl'
+
+        async def go():
+            async with self.client() as c:
+                return await Customer(c).talk('nocha12', '소량 빵 품절대체시험 있어요?', new_conversation=True)
+        out = run(go())
+        self.assertIn('7,573크레딧', out['agent_says'])
+        self.assertNotIn(st.SURVEY_Q, out['agent_says'])                  # a sale may still follow: no survey before it
+        self.assertFalse(log.exists() and log.read_text(encoding='utf-8').strip())
+
+    def test_a_reply_that_raises_records_no_ask_and_frees_the_customer(self):   # review survey2 N2: run, not a string
+        import survey_trigger as st
+        import sys as _sys
+        log = ROOT / 'logs' / 'survey.jsonl'
+        w0, pend0 = ak.A2A_WAIT, MIND.pending
+
+        class Boom(dict):                                   # the kit's own Mind.reply fails for this one message
+            def get(self, k, d=None):
+                ev = dict.get(self, k, d)
+                f = _sys._getframe(1)
+                if (ev is not None and '전송예외시험' in str(getattr(ev, 'text', ''))
+                        and f.f_code.co_name == 'reply' and f.f_code.co_filename.endswith('agent_kit.py')):
+                    raise RuntimeError('transport down')
+                return ev
+
+        def talk(text):
+            async def go():
+                async with self.client() as c:
+                    return await Customer(c).talk('nocha12', text, new_conversation=True)
+            return run(go())
+        try:
+            ak.A2A_WAIT = 20                                # the kit's busy answer comes sooner, nothing else changes
+            MIND.pending = Boom(pend0)
+            out = talk('강아지 간식 품절시험 전송예외시험 있어요?')
+            self.assertNotIn(st.SURVEY_Q, out['agent_says'])               # the reply with the line never went
+            self.assertFalse(log.exists() and log.read_text(encoding='utf-8').strip())   # no ask row
+            self.assertNotIn('n:buyer', st._HELD)                         # the hold is given back in the finally
+            MIND.pending = dict(MIND.pending)
+            out = talk('강아지 간식 품절시험 있어요?')                    # so the day's one ask is still there
+            self.assertTrue(out['agent_says'].rstrip().endswith(st.SURVEY_Q), out['agent_says'])
+            rows = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([(r['status'], r['path']) for r in rows], [('asked', 'sold_out')])
+        finally:
+            ak.A2A_WAIT = w0
+            if isinstance(MIND.pending, Boom):
+                MIND.pending = dict(MIND.pending)
             if log.exists():
                 log.unlink()
 
