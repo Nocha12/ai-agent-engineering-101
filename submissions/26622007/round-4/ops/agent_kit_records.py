@@ -501,12 +501,12 @@ def quote_note(q, price, r):
     instead; only a price given by the model is the agreed one, as before."""
     r = r if isinstance(r, dict) else {}
     uf = r.get('unit_floor') if isinstance(r.get('unit_floor'), dict) else {}
-    if isinstance(r.get('clearance'), dict):
+    if isinstance(r.get('reissue'), dict):           # first: a kept price may sit on a cash-out unit (review r1 M2)
+        why = f'이 문의에 앞서 낸 결제서와 같은 {price:,}로 다시 냈습니다'
+    elif isinstance(r.get('clearance'), dict):
         why = f'기한이 얼마 남지 않아 낮춘 가격 {price:,}로 냈습니다(흥정해 합의한 값이 아님)'
     elif isinstance(r.get('cashout'), dict):
         why = f'기한 안에 팔리도록 낮춘 가격 {price:,}로 냈습니다(흥정해 합의한 값이 아님)'
-    elif isinstance(r.get('reissue'), dict):
-        why = f'이 문의에 앞서 낸 결제서와 같은 {price:,}로 다시 냈습니다'
     elif 'raised_from' in uf:
         why = f'이 단위 가격 {price:,}로 냈습니다(이 단위는 원가가 높아 안내가로는 낼 수 없음)'
     else:
@@ -1289,6 +1289,10 @@ def install(ak, logs, checkout=False):
                 res['quote'] = q
                 if type(payload.get('price')) is int and payload['price'] != q:
                     res['quote_note'] = quote_note(q, payload['price'], r)
+            asked_unit = args.get('unit') if isinstance(args, dict) else None
+            if isinstance(r.get('unit_floor'), dict) and isinstance(asked_unit, str) and payload.get('unit') != asked_unit:
+                res['unit_note'] = ('요청한 재고 단위 대신 같은 상품·같은 등급의 다른 단위로 결제서를 냈습니다(owner-0910). 손님께는 '
+                                    '결제서에 서명된 가격·소비기한 그대로 안내합니다')
             # last: the notes above keep their place. The expiry only when the reply's data part carries the certificate
             # line (grade_note checked it; review 1 M1), so the model is never told of a signed time the customer cannot see
             res.update(issued_terms(payload, no_grade if no_grade is not None else

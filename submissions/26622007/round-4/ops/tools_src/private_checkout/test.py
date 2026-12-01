@@ -224,10 +224,26 @@ def test(run, kit):
         assert r2['ok'] and r2['payload']['price'] == 9000 and r2['reissue']['order'] == 'o-kr1', r2   # not 8,452
         r3 = run(dict(rq, unit='u-kr2', order='o-kr3', inquiry_task='t-kr3', task='t-kr3'), kit)
         assert r3['ok'] and r3['payload']['price'] == 8452 and 'reissue' not in r3, r3   # another inquiry: shown price
+        # review r1 I1: the inquiry's last price under this unit's floor is not kept and does not stop the raise
+        kh = dict(kd, unit='u-kh', sku='GH', cert={'unit': 'u-kh', 'grade': 'B'})
+        kl = dict(kc, unit='u-kl', sku='GH', cert={'unit': 'u-kl', 'grade': 'B'})
+        qq = json.load(open(FILES[3], encoding='utf-8'))
+        qq['GH|B'] = {'price': 8452, 'ts': qq['G1|B']['ts'], 'by': 'forum_menu'}
+        json.dump(qq, open(FILES[3], 'w', encoding='utf-8'))
+        km = dict(kc, unit='u-km', sku='GH', cert={'unit': 'u-km', 'grade': 'B'})
+        hq = dict(kq, _inventory=dict(qi, units=[km, kl, kh]))
+        assert run(dict(hq, unit='u-km', order='o-kh1', inquiry_task='t-kh', task='t-kh'), kit)['payload']['price'] == 8452
+        hl = dict(hq, _inventory=dict(qi, units=[kl, kh]))                   # u-km sold; u-kl held by another inquiry
+        assert run(dict(hl, unit='u-kl', order='o-kh0', inquiry_task='t-kh0', task='t-kh0'), kit)['ok']
+        h2 = run(dict(hl, unit='u-kh', order='o-kh2', inquiry_task='t-kh', task='t-kh'), kit)
+        assert h2['ok'] and h2['payload']['price'] == 9105 and 'reissue' not in h2, h2   # was refused
+        assert h2['unit_floor']['raised_from'] == 8452, h2
         lp = run.__globals__['_last_price']
         rows = [{'event': 'issued', 'ts': 100, 'holder': 'h', 'sku': 'S', 'grade': 'B', 'price': 7000, 'order': 'o1', 'digest_hex': 'd1'}]
         assert lp(rows, 'h', 'S', 'B', 160) == {'price': 7000, 'order': 'o1'}
         assert lp(rows + [{'event': 'settled', 'digest_hex': 'd1'}], 'h', 'S', 'B', 160) is None   # paid: a new sale
+        assert lp(rows + [{'event': 'delivery_waived', 'digest_hex': 'd1'}], 'h', 'S', 'B', 160) is None   # never seen (M3)
+        assert lp(rows + [{'event': 'refused', 'digest_hex': 'd1'}], 'h', 'S', 'B', 160)['price'] == 7000   # refused: kept
         assert lp(rows, 'h', 'S', 'B', 100 + 900) is None and lp(rows, 'h', 'S', 'C', 160) is None
         clock = run.__globals__['time']                                        # clearance (떨이 11/26 19:05)
         run.__globals__['time'] = type('T', (), {'time': staticmethod(lambda: 1795650000.0)})
@@ -253,6 +269,31 @@ def test(run, kit):
             k2 = run(dict(kz, order='o-kc2', inquiry_task='t-kc', task='t-kc'), kit)
             assert k2['ok'] and k2['payload']['price'] == 6000 and 'clearance' not in k2, k2   # was 4,840
             assert k2['reissue']['order'] == 'o-kc1', k2
+            # review r1 I2: a kept clearance price is never stored as the shown price (GC has no quote)
+            gc1 = dict(uk, unit='u-gc1', sku='GC', cert={'unit': 'u-gc1', 'grade': None})
+            gc2 = dict(gc1, unit='u-gc2', cost=1000, expires_at=None, cert={'unit': 'u-gc2', 'grade': None})
+            gq = dict(k, _inventory=dict(ki, units=[gc1, gc2]))
+            g1 = run(dict(gq, unit='u-gc1', order='o-gc1', inquiry_task='t-gc', task='t-gc'), kit)
+            assert g1['ok'] and 'clearance' in g1, g1
+            g2 = run(dict(gq, unit='u-gc2', order='o-gc2', inquiry_task='t-gc', task='t-gc'), kit)
+            assert g2['ok'] and g2['payload']['price'] == g1['payload']['price'] and 'reissue' in g2, g2
+            with open(FILES[3]) as f:
+                assert 'GC|C' not in f.read()                                    # not the C shown price for 24 h
+            # review r1 C1: the held branch never signs a stand-in under its own floor (X on clearance held by
+            # another inquiry, Y the only other unit, dear and not on clearance; the shown price clears only Z's floor)
+            xx = dict(uk, unit='u-sx', sku='GS', cost=7816, list_price=20000, supplied_at=T - 100 * 3600,
+                      expires_at=T + 20 * 3600, cert={'unit': 'u-sx', 'grade': None})   # r = 20/48: break-even floor 8,315
+            yy = dict(xx, unit='u-sy', cost=7000, expires_at=None, cert={'unit': 'u-sy', 'grade': None})
+            zz = dict(yy, unit='u-sz', cost=5000, cert={'unit': 'u-sz', 'grade': None})
+            qd = json.load(open(FILES[3]))
+            qd['GS|C'] = {'price': 6000, 'ts': T - 60, 'by': 'forum_menu'}
+            json.dump(qd, open(FILES[3], 'w'))
+            sq = dict(k, _inventory=dict(ki, units=[xx, yy, zz]))
+            assert run(dict(sq, unit='u-sx', order='o-sx1', inquiry_task='t-sx1', task='t-sx1'), kit)['ok']
+            assert run(dict(sq, unit='u-sz', order='o-sz1', inquiry_task='t-sz1', task='t-sz1'), kit)['ok']   # Z held too
+            sy = run(dict(sq, unit='u-sx', order='o-sx2', inquiry_task='t-sx2', task='t-sx2'), kit)
+            fy = 8197                                                             # ceil((7000 + 205 + 210 + 700) / 0.99)
+            assert sy['ok'] and sy['payload']['unit'] == 'u-sy' and sy['payload']['price'] == fy, sy   # was 6,000
             with open(FILES[3]) as f:
                 assert 'G7|C' not in f.read()                                    # a clearance price is not the shown price
             lo = run(dict(k, unit='u-k1', order='o-k2', inquiry_task='t-k2', task='t-k2', price=2900), kit)

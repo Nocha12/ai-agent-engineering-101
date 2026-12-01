@@ -426,6 +426,11 @@ def unit_floor(x, endgame, now, base=None, cash=None):
     return min(low, cl['floor']) if cl else low
 
 
+def _short(x, now):
+    h = _hours_left(x, now)
+    return h is not None and h < GOOD_MIN
+
+
 def _on_clear(x, base, now):
     try:
         return clearance(x, base, now) is not None
@@ -436,7 +441,8 @@ def _on_clear(x, base, now):
 def _last_price(rows, holder, sku, grade, now):
     """owner-0910 D2: {'price', 'order'} of this inquiry's latest checkout for the SKU and grade issued in the last
     REISSUE_SPAN seconds and not settled; None when there is none."""
-    paid = {r.get('digest_hex') for r in rows if r.get('event') == 'settled'}
+    paid = {r.get('digest_hex') for r in rows if r.get('event') in ('settled', 'delivery_waived', 'delivery_overdue')
+            or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}   # r1 M3: not seen
     for r in reversed(rows):
         if r.get('event') == 'issued' and r.get('holder') == holder and r.get('sku') == sku and r.get('grade') == grade \
                 and 0 <= now - (r.get('ts') or 0) < REISSUE_SPAN and r.get('digest_hex') not in paid \
@@ -606,6 +612,8 @@ def create(args, kit):
     kept = _last_price(_lines(_p(kit, LOG)), str(holder), sku, grade, now) if asked is None and holder else None
     if kept is not None and kept['price'] >= low:
         price = kept['price']
+    else:
+        kept = None                                  # not applied: never named, never blocks the raise (review r1 I1)
     auto_clear = price is None and cl is not None      # the price is the clearance price, never a quote (review I1)
     if auto_clear:
         price = cl['price']
@@ -628,7 +636,8 @@ def create(args, kit):
                        and floor_price(_cost(x.get('cost')), bool(args.get('endgame'))) <= price
                        and not _on_clear(x, shown, now)
                        and not open_hold(kit, x.get('unit'), order, now, holder and str(holder))),
-                      key=lambda x: (_hours_left(x, now) is None, _hours_left(x, now) or 0, str(x.get('unit'))))
+                      key=lambda x: (_short(x, now), _hours_left(x, now) is None, _hours_left(x, now) or 0,
+                                     str(x.get('unit'))))          # under GOOD_MIN h left only when nothing else (r1 M1)
         if fits:
             moved = {'unit': unit_id, 'floor': low}
             u, unit_id = fits[0], fits[0].get('unit')
@@ -687,6 +696,14 @@ def create(args, kit):
             cl = None
         if auto_clear:                               # that unit's clearance price, or the shown price when it has none
             price = cl['price'] if cl else (shown if shown is not None else price)
+    # review r1 C1: the held branch can sign another unit at the shown price, which now clears only the grade's cheapest
+    # unit. The unit signed is never under its own floor: a price left out rises to it, a given one is refused.
+    last = unit_floor(u, bool(args.get('endgame')), now, shown, cash)
+    if price < last:
+        if asked is not None:
+            return {'ok': False, 'error': '가격이 하한보다 낮습니다', 'floor': last}
+        moved = dict(moved or {'unit': unit_id, 'floor': last}, raised_from=price)
+        price, kept = last, None
     payload = {'id': 'checkout', 'shop': kit.name, 'shop_url': kit.shop_url, 'item': u.get('sku'), 'price': price,
                'task': task, 'currency': 'credits', 'iat': int(now), 'unit': unit_id, 'claim': grade,
                'warranty_hours': warranty, 'private': True}
@@ -719,7 +736,7 @@ def create(args, kit):
             f'요청한 단위({moved["unit"]})는 원가가 높아 이 가격으로 낼 수 없어 같은 품목·등급의 {unit_id}로 냈습니다'
             if 'raised_from' not in moved else
             f'이 단위는 원가가 높아 안내가 {moved["raised_from"]:,}로 낼 수 없어 이 단위 하한 {price:,}로 냈습니다'))
-    if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear:
+    if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear and kept is None:   # r1 I2
         try:                                         # the first price used becomes the shown price; never blocks
             # owner-0910 (12/1 01:54 단팥빵 G78043c87 B 8,175 stored as 7,573 under a stale A 7,464): a price that
             # quote_fit would cut to a higher grade's stored quote is not stored; this checkout keeps the agreed price
