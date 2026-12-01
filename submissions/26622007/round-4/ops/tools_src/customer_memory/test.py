@@ -23,8 +23,9 @@ def test(run, kit):
         app=run({'op':'get','customer':'A person in your app'},K())
         assert app.get('anonymous') is True and set(app)=={'anonymous','app_guest'}
         g=app['app_guest']
-        assert 'nocha12' in g and 'market.ourolabs.ai' in g and '언어' in g and '동의' in g and '대체품' in g
-        assert '재구매 알림은 약속하지 않습니다' in g and 'customer_memory update)은 남기지 않고' in g and '품절일 때만' in g
+        assert 'nocha12' in g and 'market.ourolabs.ai' in g and '언어' in g and '대체품' in g
+        assert '재구매 알림은 약속하지 않습니다' in g and 'customer_memory update)은 남기지 않고' in g and '입고 알림을 신청할 수 있다' in g
+        assert 'op contact' not in g and '이름으로 입고 알림·손님 기록을 남기지 않습니다' in g
         assert run({'op':'get','customer':"A2A message from customer says it is 'a person in your app'"},K()).get('anonymous') is True
         assert 'app_guest' not in run({'op':'get','customer':"A2A message from customer says it is 'a person in your app'"},K())
         assert run({'op':'get','customer':'a person in your app (guest-ab12)'},K())['app_guest']==g

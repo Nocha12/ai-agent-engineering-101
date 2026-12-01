@@ -424,5 +424,29 @@ def missed_messages():
         assert q.qsize() == 1 and q.get_nowait() is late, q.qsize()
 
 
+def talk_masking():
+    """Kit v5.2+ writes each A2A message and answer to logs/talk.jsonl and posts it to the market (talk_seen): a
+    contact the customer just left for a restock notice goes there masked too; the rest of the talk is unchanged."""
+    ak = fake_kit()
+    talks = []
+    ak.talk_seen = lambda root, ctx, claim, text, reply, by: talks.append((root, ctx, claim, text, reply, by))
+    with tempfile.TemporaryDirectory() as d:
+        logs = Path(d) / 'logs'
+        names = rec.install(ak, logs)
+        assert 'talk_seen' in names, names
+        jin = "an agent that says it is '진주댁-1a2b' (unverified: anyone can claim a name), over A2A"
+        tb = ak.Toolbox({'restock_shoutout': {'perm': {}}}, {'restock_shoutout': {'ok': True, 'result': {'ok': True, 'saved': True}}})
+        ak.talk_seen('R', {'k': 1}, '진주댁-1a2b', '콩나물 있어요?', '지금은 없어요', 'mind')
+        assert talks[-1] == ('R', {'k': 1}, '진주댁-1a2b', '콩나물 있어요?', '지금은 없어요', 'mind')
+        tb.call('restock_shoutout', {'op': 'contact', 'customer': jin, 'sku': 'MILK', 'contact': '@우유사랑-9f3c'})
+        ak.talk_seen('R', {}, '진주댁-1a2b', '포럼 우유사랑-9f3c 로 불러 주세요', '네, 우유사랑-9f3c 님으로 적었어요', 'mind')
+        assert '우유사랑' not in repr(talks[-1]), talks[-1]
+        assert talks[-1][2] == '진주댁-1a2b' and talks[-1][5] == 'mind' and '로 불러 주세요' in talks[-1][3]
+        ak.talk_seen('R', {}, None, None, '', 'tool')                    # odd values pass through unchanged
+        assert talks[-1] == ('R', {}, None, None, '', 'tool')
+    print('talk masking ok')
+
+
 if __name__ == '__main__':
     main()
+    talk_masking()

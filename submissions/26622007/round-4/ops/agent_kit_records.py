@@ -1646,6 +1646,11 @@ def install(ak, logs, checkout=False):
         step_log = ak.Mind.step_log
         ak.Mind.step_log = lambda self, entry: step_log(self, safe_step(entry))
         done.append('Mind.step_log')
+    if callable(getattr(ak, 'talk_seen', None)):   # kit v5.2+: logs/talk.jsonl and the market's talk feed get
+        talk_seen = ak.talk_seen                   # the message and the answer; a contact the customer just
+                                                   # left goes there masked, as in the other logs
+        ak.talk_seen = lambda root, ctx, claim, text, reply, by: talk_seen(root, ctx, claim, safe(text), safe(reply), by)
+        done.append('talk_seen')
     if callable(getattr(ak, 'log', None)):      # logs/agent-kit.log and the terminal: "[mind] tool | thought"
         log = ak.log
         ak.log = lambda line='': log(safe(line))
