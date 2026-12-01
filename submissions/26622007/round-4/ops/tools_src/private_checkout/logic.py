@@ -968,7 +968,7 @@ def _create(args, kit, box):
                     # review owner-1555 I1: the hold is this customer's own unpaid checkout from another task (fact only)
                     **({'own_other': True, 'own_order': str(held.get('order'))}
                        if isinstance(args.get('buyer'), str) and args['buyer'] and held.get('buyer') == args['buyer'][:60]
-                       else {})}
+                       and held.get('holder') != (str(holder) if holder else None) else {})}   # r2 M1: another task only
         substituted_hold = {'unit': unit_id, 'until': int(held['ts'] + HOLD)}
         u, unit_id = alt, alt.get('unit')
         cash = unit_cash(qs, u, now)                 # and so does the cash-out note

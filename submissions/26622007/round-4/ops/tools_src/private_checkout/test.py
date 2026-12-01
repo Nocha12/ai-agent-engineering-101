@@ -579,6 +579,15 @@ def test(run, kit):
         oh2 = run(dict(pa, order='t-new', inquiry_task='t-pp-new', task='t-pp-new', buyer='남-1',
                        _inventory=dict(pinv, units=[up])), kit)
         assert oh2.get('code') == 'unit_held' and 'own_other' not in oh2, oh2                 # another name: as before
+        # r2 M1: a hold by this same task (its REISSUE_SPAN run out) is never called another conversation's
+        g_h = run.__globals__
+        span0 = g_h['REISSUE_SPAN']
+        g_h['REISSUE_SPAN'] = -1
+        try:
+            oh3 = run(dict(pa, order='t-pp-9', _inventory=dict(pinv, units=[up])), kit)
+        finally:
+            g_h['REISSUE_SPAN'] = span0
+        assert 'own_other' not in oh3, oh3
         # an older issued row without buyer is found by its task only (as before)
         lines_ = open(FILES[0]).read().splitlines(True)
         nob = [l.replace(',"buyer":"김경열-9143"', '') if '"order":"t-pp"' in l and '"issued"' in l else l for l in lines_]

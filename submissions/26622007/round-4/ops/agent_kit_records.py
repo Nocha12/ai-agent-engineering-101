@@ -301,8 +301,8 @@ def _had_checkout(logs, task, tail=1 << 22):
         return False
 
 
-HELD_OWN = ('잡고 있는 결제서({o})는 이 손님이 다른 대화에서 받은 미결제 결제서입니다(발급됨, 아직 결제 없음). 손님께 그 결제서로 '
-            '결제할 수 있다고 알리고, 새로 원하면 아래 시각 뒤에 다시 낼 수 있다고 안내합니다. ')
+HELD_OWN = ('잡고 있는 결제서({o})는 이 손님이 다른 대화에서 받은 미결제 결제서입니다(발급됨, 아직 결제 없음). 발급한 적이 없다고 '
+            '말하지 않습니다. 손님 쪽에서 그 결제서가 되면 그것으로 결제하면 되고, 안 되면 아래 시각 뒤에 새로 낼 수 있다고 안내합니다. ')
 
 
 def held_result(r, now=None, wanted=None):
@@ -679,8 +679,8 @@ def install(ak, logs, checkout=False):
             "reply_to} and decide from its payment_info: earlier_checkouts (order, unit, price, age_s, paid = money with "
             "that checkout came in, settle_pending, refund_owed, resendable, same_inquiry = false when this customer got "
             "it in another conversation of theirs: it was issued, so never say none was; it cannot be resent here, and while "
-            "unpaid it keeps its unit for 5 min after issue (unit_held with own_other), so tell them they can pay that one "
-            "or get a new one after held_until, or offer a free unit) and the customer's open_market_orders (a "
+            "unpaid it keeps its unit for 5 min after issue (unit_held with own_other): if that checkout works for them they "
+            "may pay it, else a new one after held_until, or offer a free unit) and the customer's open_market_orders (a "
             "payment usually follows its order within seconds; an order names no shop). When the checkout they mean is "
             "paid, tell them the payment is in and being confirmed and issue nothing more for that purchase (no other "
             "unit either); when an order of "
