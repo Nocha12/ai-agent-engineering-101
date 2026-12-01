@@ -15,6 +15,12 @@ import sys
 import time
 
 NO_ANSWER_AFTER = 2 * 3600
+ANSWER_WINDOW = 15 * 60        # s: a customer message this soon after the ask that reads as an answer is the answer
+ANSWER_GRACE = 5 * 60          # s: the model records it first (restock_shoutout op survey); after this, the log does
+MESSAGES = 'logs/messages.jsonl'
+MESSAGES_TAIL = 16 * 1024 * 1024
+ANSWER_CUE = re.compile(r'좋은 ?점|아쉬운 ?점|좋았|아쉬웠|아쉽|불편|만족')
+HIDE = re.compile(r'[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d -]{7,}\d')
 BATCH = 10
 LOG = 'logs/survey.jsonl'
 OUT = 'logs/survey-harness'
@@ -47,6 +53,60 @@ def rows(root):
 
 def who(r):
     return r.get('customer') if r.get('customer') not in (None, '(익명)') else ('conv:' + str(r.get('conversation')))
+
+
+def messages_in(root, since):
+    """Customer (A2A 'in') messages logged since `since`, from the tail of logs/messages.jsonl."""
+    out = []
+    try:
+        with open(os.path.join(root, MESSAGES), 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - MESSAGES_TAIL))
+            for line in f:
+                if b'"in"' not in line:
+                    continue
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get('dir') == 'in' and m.get('kind') == 'a2a' and (m.get('ts') or 0) >= since:
+                    out.append(m)
+    except OSError:
+        pass
+    return out
+
+
+def answers_from_messages(rs, msgs, now):
+    """'answered' rows to add for asks the model left unrecorded (12/02 06:02 장준호-b547: the answer 'mb6f49d 좋은 점은 ...
+    아쉬운 점은 ...' came 5 s after the ask, in a new task that did not carry the question; the model took it for a
+    consent and never called op survey, so after 2 h it would have been 무응답). For an ask older than ANSWER_GRACE with
+    no answer, stop or 무응답 yet: the first message from the same customer (the name the agent gives, or the
+    conversation) within ANSWER_WINDOW after the ask that reads as an answer (ANSWER_CUE) becomes the answer row."""
+    out, used = [], {r.get('from_message') for r in rs if r.get('from_message')}
+    for a in rs:
+        if a.get('status') != 'asked' or now - (a.get('ts') or 0) < ANSWER_GRACE:
+            continue
+        k, t = who(a), a.get('ts') or 0
+        if any(who(b) == k and (b.get('ts') or 0) >= t and b.get('status') in ('answered', '무응답', 'opt_out')
+               and (b.get('status') in ('answered', 'opt_out') or b.get('asked_ts') == t) for b in rs + out):
+            continue
+        cust, conv = a.get('customer'), a.get('conversation')
+        for m in msgs:
+            ts = m.get('ts') or 0
+            if not (t <= ts <= t + ANSWER_WINDOW) or m.get('id') in used:
+                continue
+            mine = (cust not in (None, '(익명)') and f"'{cust}'" in str(m.get('from') or '')) or (
+                cust in (None, '(익명)') and conv and m.get('task') == conv)
+            text = str(m.get('text') or '')
+            if not mine or not ANSWER_CUE.search(text):
+                continue
+            used.add(m.get('id'))
+            out.append({'ts': int(ts), 'status': 'answered', 'customer': cust or '(익명)', 'kind': a.get('kind'),
+                        'sku': a.get('sku'), 'item': a.get('item'), 'good': None, 'bad': None,
+                        'answer': HIDE.sub('[연락처]', text[:500]), 'conversation': conv,
+                        'asked_ts': t, 'from_message': m.get('id'), 'by': 'survey_harness'})
+            break
+    return out
 
 
 def no_answers(rs, now):
@@ -125,7 +185,9 @@ def without_withdrawn(rs):
 def run(root='.', now=None):
     now = time.time() if now is None else now
     rs = without_withdrawn(rows(root))
-    add = no_answers(rs, now)
+    asks = [r.get('ts') or 0 for r in rs if r.get('status') == 'asked']
+    add = answers_from_messages(rs, messages_in(root, min(asks)), now) if asks else []
+    add += no_answers(rs + add, now)
     if add:
         with open(os.path.join(root, LOG), 'a', encoding='utf-8') as f:
             for r in add:
@@ -139,7 +201,8 @@ def run(root='.', now=None):
         st = {}
     day, text, n = report(rs, now)
     if not rs or (st.get('day') == day and n - st.get('answers', 0) < BATCH):
-        return {'no_answer_added': len(add), 'report': None}
+        return {'no_answer_added': sum(r['status'] == '무응답' for r in add),
+                'answer_added': sum(r['status'] == 'answered' for r in add), 'report': None}
     p = os.path.join(root, OUT, day + '.md')
     with open(p + '.tmp', 'w', encoding='utf-8') as f:
         f.write(text)
@@ -147,7 +210,8 @@ def run(root='.', now=None):
     with open(os.path.join(root, STATE) + '.tmp', 'w', encoding='utf-8') as f:
         json.dump({'day': day, 'answers': n, 'ts': int(now)}, f)
     os.replace(os.path.join(root, STATE) + '.tmp', os.path.join(root, STATE))
-    return {'no_answer_added': len(add), 'report': p}
+    return {'no_answer_added': sum(r['status'] == '무응답' for r in add),
+            'answer_added': sum(r['status'] == 'answered' for r in add), 'report': p}
 
 
 if __name__ == '__main__':

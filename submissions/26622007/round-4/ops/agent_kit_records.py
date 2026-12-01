@@ -59,6 +59,7 @@ RECHECK_MAX = 3                 # items looked up again (each on its own, at the
 RECHECK_BUDGET = 8              # s: look-ups not back by then count as no answer (the reply goes as written)
 RECHECK_ROOM = 30               # s: a customer with less of the A2A window left than this gets the reply as written
 FIRST_ROOM = 40                 # s: a first reply goes back for its checkout only with this much of the A2A window left
+WAIT_NOTE_AT = 45               # s: a customer message of this run waiting this long is named to the model (12/02 0610)
 STOCK_EVERY = 20                # s: a parallel run's live stock (check_item_inventory) is fetched again after this long
 PAR_NOTE = ("\n\nThis run serves only the customer message(s) listed above; other customers are answered at the same "
             "time by other runs of you. Item, price and stock: say only what the 'Live stock now' list in this run (fetched "
@@ -475,6 +476,33 @@ def told_from(res, by_id=False):
     return out
 
 
+def wait_note(events, now, wait=80):
+    """12/02 06:10 check (후보 1): 8 customer messages got the kit's busy answer on 12/02 (1 a day before) after 82-107 s.
+    The runs looked items up one by one (7-12 steps before the reply; 453599c4 03:57 nine vegetable names, 462b97ce
+    05:12 six lookups) and each model step took longer from 12/01 ~23h (a step with no tool: median 3-4 s -> 5-6 s, p90
+    5-6 s -> 10-30 s), so the reply came after the 80 s. Nothing tells the model how long the customer has waited.
+    For each message of this run not answered yet that has waited WAIT_NOTE_AT s or more (and is still inside the
+    window), one line saying so, '' when none. Advice only: nothing is blocked, sent or cut."""
+    late = []
+    for e in events or ():
+        try:
+            if getattr(e, 'kind', None) != 'a2a' or e.done.is_set():
+                continue
+            age = now - float(getattr(e, 'at', now))
+        except Exception:
+            continue
+        if WAIT_NOTE_AT <= age < wait and all(e.id != i for i, _ in late):
+            late.append((e.id, int(age)))
+    if not late:
+        return ''
+    return ("\n\nTime: customer message " + ', '.join(f'{i} has waited {a} s' for i, a in late)
+            + f" of the {int(wait)} s it waits for your reply; after {int(wait)} s the customer gets a busy answer and your "
+            "reply can no longer go. Reply to it in this step with what you have already checked: no more lookups first. "
+            "If the customer asked for a checkout and you already confirmed the unit, issue it (private_checkout create) "
+            "and reply right after. Say plainly what you could not check yet. customer_memory update and restock_shoutout "
+            "want/survey come after the reply.")
+
+
 def merge_told(told, new):
     """Field by field: a whole-shop answer without names keeps the name an earlier answer gave (review r1 I1)."""
     for k, v in new.items():
@@ -607,6 +635,16 @@ def quote_note(q, price, r):
     return f'이 품목·등급 안내가는 {q:,}입니다. 이번 결제서는 {why}. 다음 안내는 {q:,}로 합니다'
 
 
+def sent_grade_line(c, body):
+    """The grade line as it went in the text (operator 11/26 12:40), '' when none: the long grade note (c.note) for a
+    graded certificate, or for food (its certificate has no grade) compose()'s signed 'X등급(가게 서명)' term. 12/02 06:10
+    check: since 11/28 every food handoff logged '' because only c.note was looked for, though the line went."""
+    if c.note and c.note in body:
+        return c.note
+    m = re.search(r'[ABC]등급\(가게 서명\)', body or '')
+    return m.group(0) if m else ''
+
+
 def food_reply_note(claim, cert, until):
     """reply_note for a food checkout whose certificate has no grade (check-0340 후보 1, 11/28 00:25~03:40: asked whether
     the certificate shows the grade, the model said 'the certificate shows it' (b6fd1f23, false), 'cannot confirm it'
@@ -616,11 +654,12 @@ def food_reply_note(claim, cert, until):
     to give. cert = _ungraded_food(payload): a dict, {} when the certificate is another unit's."""
     graded = claim in ('A', 'B', 'C')
     head = '가격' + ('·소비기한' if until else '')
-    out = [f'이 식품 결제서 답장 앞에는 {head}' + ('과 가게가 서명한 등급 줄이' if graded else ' 줄이') + ' 자동으로 붙습니다.']
+    out = [f'이 식품 결제서 답장 앞에는 {head}' + ('과 가게가 서명한 등급 줄이' if graded else ' 줄이') + ' 자동으로 붙습니다'
+           + '(첫 줄은 결제 토큰이고, 이 줄은 그 바로 아래 상품 줄입니다).']
     empty = ('시장 인증서는 설계상 식품 등급(grade)을 비워 두고 소비기한(' + until[:-4] + '까지)을 적습니다'
              if until and cert else '시장 인증서는 설계상 식품 등급(grade)을 비워 둡니다')
     if graded:
-        out.append(f"손님이 등급이나 인증서의 등급을 물으면 이렇게 답합니다: 결제서 맨 앞 줄의 '{claim}등급(가게 서명)'이 "
+        out.append(f"손님이 등급이나 인증서의 등급을 물으면 이렇게 답합니다: 결제서 답장의 상품 줄(결제 토큰 줄 아래)에 적힌 '{claim}등급(가게 서명)'이 "
                    f'가게가 이 결제서에 서명한 등급이고, {empty}.')
     else:
         out.append(f'이 결제서에는 가게가 서명한 등급이 없어 답장에 등급을 쓰지 않습니다. 손님이 등급을 물으면 이렇게 답합니다: '
@@ -902,7 +941,7 @@ def install(ak, logs, checkout=False):
                         for c in emitted:               # the grade line as sent (operator 11/26 12:40), '' when dropped
                             write('checkout-sends.jsonl', {'kind': 'checkout_asgi_handoff', 'task': task, 'message_id': msg_id,
                                                            'order': c.order, 'checkout_hash': c.digest,
-                                                           'grade_line': c.note if c.note and c.note in body else '',
+                                                           'grade_line': sent_grade_line(c, body),
                                                            'data_part': sent_data})
                         for c in waived:
                             write('checkouts.jsonl', {'event': 'delivery_waived', 'task': task, 'message_id': msg_id,
@@ -1314,6 +1353,14 @@ def install(ak, logs, checkout=False):
                                         write=lambda r: write('tool-router.jsonl', r))
                 if add:
                     messages[-1] = dict(messages[-1], content=messages[-1]['content'] + '\n\n' + add)
+        except Exception:
+            pass
+        try:                                    # 12/02 0610 후보 1: how long the customer has waited (advice only)
+            if messages and messages[-1].get('role') == 'user':
+                note = wait_note(getattr(par, 'events', None), time.time(), getattr(ak, 'A2A_WAIT', 80))
+                if note:
+                    messages[-1] = dict(messages[-1], content=messages[-1]['content'] + note)
+                    write('missed-messages.jsonl', {'kind': 'wait_note', 'note': note[:160]})
         except Exception:
             pass
         try:
