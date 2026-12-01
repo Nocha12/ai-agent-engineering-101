@@ -622,6 +622,33 @@ def shop_check(units):
 # --- end shared display name block
 
 
+# --- shared goods floor block (owner-1202 nonfood3, 대표님 #759 지시 8번 후속, review-nonfood M1)
+# goal (3): a non-food unit's sale floor is (cost x (1 + 0.005 x hours held) + 210) / 0.96 for A, / 0.87 for B (fee 1% and
+# the warranty refund 3% / 12%; C / 0.64 by the same rule with 35%). Callers keep the higher of it and the food floor, so a
+# goods unit is never offered under what it was before and the floor rises with storage held.
+GOODS_KEEP = {'A': 0.96, 'B': 0.87, 'C': 0.64}
+GOODS_STORE, GOODS_FEE = 0.005, 210
+
+
+def goods_floor(u, now):
+    """The goal (3) floor of a goods unit (a grade we do not know as B, price_ceiling's default); None for food."""
+    if not isinstance(u, dict) or u.get('kind') != 'goods':
+        return None
+    try:
+        c = max(float(u.get('cost') or 0), 0.0)
+    except (TypeError, ValueError):
+        c = 0.0
+    s = u.get('supplied_at')
+    if not isinstance(s, (int, float)) or isinstance(s, bool):
+        s = (u.get('cert') or {}).get('supplied_at') if isinstance(u.get('cert'), dict) else None
+    held = 0.0
+    if isinstance(s, (int, float)) and not isinstance(s, bool) and isinstance(now, (int, float)) and s == s:
+        held = max((float(now) - float(s)) / 3600, 0.0)
+    keep = GOODS_KEEP.get(str(u.get('grade') or 'B').upper()[:1], GOODS_KEEP['B'])
+    return math.ceil((c * (1 + GOODS_STORE * held) + GOODS_FEE) / keep)
+# --- end shared goods floor block
+
+
 def clear_card(units, now, qpath, limit=300):
     """'떨이·기한 임박: <name> <grade> <price>(~<HH:MM until>) / ...' for each SKU and grade on clearance (its soonest unit, the
     price private_checkout issues for it), soonest first, whole items within limit characters; '' when none."""
@@ -677,13 +704,15 @@ def run(args,kit):
         if not sku or grade not in ('A','B','C'): continue
         grouped.setdefault(sku,{}).setdefault(grade,[]).append(u)
     if not grouped: return {'written':False,'error':'판매 가능한 재고가 없습니다'}
-    parts=[]; shown=shop_names(units, float(args.get('_now') or time.time()) if kit.testing else time.time())   # on sale (r3 I5)
+    gnow=float(args.get('_now') or time.time()) if kit.testing else time.time()
+    parts=[]; shown=shop_names(units, gnow)   # on sale (r3 I5)
     for sku,grades in grouped.items():
         name=shown.get(sku,str(sku))
         quotes=[]
         for grade,items in grades.items():
             top=max(float(u.get('cost') or 0) for u in items)
             floor=math.ceil((top+205+210+max(PROFIT_MIN,math.ceil(max(top,0)*PROFIT_RATE)))/0.99)
+            floor=max([floor]+[g for g in (goods_floor(u,gnow) for u in items) if g is not None])   # goods: goal (3) (owner-1202 nonfood3)
             if isinstance(sku,str) and sku in MARKDOWN: floor=MARKDOWN[sku][0]   # markdown (11/30 18:5x review I1)
             quotes.append(f'{grade}{floor:,}')
         parts.append(name+' '+'·'.join(quotes))

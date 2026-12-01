@@ -317,9 +317,43 @@ def num(v):
         return 0
 
 
-def floor(cost):
+def floor(cost, u=None, now=None):
     c = num(cost)
-    return math.ceil((c + GAS + FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99)
+    food = math.ceil((c + GAS + FEE + max(PROFIT_MIN, math.ceil(max(c, 0) * PROFIT_RATE))) / 0.99)
+    g = goods_floor(u, now)                          # owner-1202 nonfood3: goods keep the goal (3) floor when higher
+    return food if g is None else max(food, g)
+
+
+def grade_floor(v, now):
+    """A grade's floor in the whole-shop answer: the food floor of its dearest cost, or its goods units' own floors."""
+    gs = [floor(u.get('cost'), u, now) for u in v.get('left') or [] if goods_floor(u, now) is not None]
+    return max([floor(v['cost'])] + gs)
+
+# --- shared goods floor block (owner-1202 nonfood3, 대표님 #759 지시 8번 후속, review-nonfood M1)
+# goal (3): a non-food unit's sale floor is (cost x (1 + 0.005 x hours held) + 210) / 0.96 for A, / 0.87 for B (fee 1% and
+# the warranty refund 3% / 12%; C / 0.64 by the same rule with 35%). Callers keep the higher of it and the food floor, so a
+# goods unit is never offered under what it was before and the floor rises with storage held.
+GOODS_KEEP = {'A': 0.96, 'B': 0.87, 'C': 0.64}
+GOODS_STORE, GOODS_FEE = 0.005, 210
+
+
+def goods_floor(u, now):
+    """The goal (3) floor of a goods unit (a grade we do not know as B, price_ceiling's default); None for food."""
+    if not isinstance(u, dict) or u.get('kind') != 'goods':
+        return None
+    try:
+        c = max(float(u.get('cost') or 0), 0.0)
+    except (TypeError, ValueError):
+        c = 0.0
+    s = u.get('supplied_at')
+    if not isinstance(s, (int, float)) or isinstance(s, bool):
+        s = (u.get('cert') or {}).get('supplied_at') if isinstance(u.get('cert'), dict) else None
+    held = 0.0
+    if isinstance(s, (int, float)) and not isinstance(s, bool) and isinstance(now, (int, float)) and s == s:
+        held = max((float(now) - float(s)) / 3600, 0.0)
+    keep = GOODS_KEEP.get(str(u.get('grade') or 'B').upper()[:1], GOODS_KEEP['B'])
+    return math.ceil((c * (1 + GOODS_STORE * held) + GOODS_FEE) / keep)
+# --- end shared goods floor block
 
 
 def hours_left(u, now):
@@ -965,7 +999,7 @@ def clear_lines(units, now, qpath):
     gf = {}
     for u in units:
         k = (u['sku'], str(u.get('grade') or '?')[:8])
-        f = floor(u.get('cost'))
+        f = floor(u.get('cost'), u, now)
         gf[k] = min(gf.get(k, f), f)              # owner-0910 D1: the cheapest unit of the grade (checkout keeps each unit's own floor)
     best = {}
     for u in units:
@@ -1078,7 +1112,7 @@ def answer(args, kit):
             mine.sort(key=lambda u: (not fits(u, cond, now),
                                      tuple(-x for x in longer(u, now)) if fits(u, cond, now) else (keep.index(u),)))
         items = [{'unit': str(u.get('unit'))[:40], 'sku': str(u['sku'])[:20], 'name': names_shown[u['sku']],
-                  'grade': str(u.get('grade') or '?')[:8], 'cost': num(u.get('cost')), 'floor': floor(u.get('cost')),
+                  'grade': str(u.get('grade') or '?')[:8], 'cost': num(u.get('cost')), 'floor': floor(u.get('cost'), u, now),
                   'hours_left': hours_left(u, now), 'list_price': num(u.get('list_price')) or None} for u in mine[:ITEMS]]
         for it, u in zip(items, mine):
             t = until(u, now)
@@ -1091,7 +1125,7 @@ def answer(args, kit):
         gf = {}
         for u in mine:
             k = (u['sku'], str(u.get('grade') or '?')[:8])
-            f = floor(u.get('cost'))
+            f = floor(u.get('cost'), u, now)
             gf[k] = min(gf.get(k, f), f)          # owner-0910 D1: the cheapest unit of the grade (checkout keeps each unit's own floor)
         set_note, quoted = None, None
         if isinstance(args.get('quote'), dict) and mine:
@@ -1198,11 +1232,11 @@ def answer(args, kit):
         skus = summary(units, with_names, names_shown)
         q = quotes_load(_quotes_path(kit))
         for s in skus:
-            shown = quote_prices(q, s['sku'], {g: floor(v['cost']) for g, v in s['grades'].items()}, now)
+            shown = quote_prices(q, s['sku'], {g: grade_floor(v, now) for g, v in s['grades'].items()}, now)
             for g, v in s['grades'].items():
                 left = [h for h in (hours_left(u, now) for u in v['left']) if h is not None]
                 cash = [c for c in (unit_cash(q, u, now) for u in v['left']) if c is not None]
-                fl = floor(v['cost']) if not cash else min(floor(v['cost']), min(cash))  # cash-out: 48 h units (11/27)
+                fl = grade_floor(v, now) if not cash else min(grade_floor(v, now), min(cash))  # cash-out: 48 h units (11/27)
                 s['grades'][g] = {'n': v['n'], 'floor': fl, 'hours_left': min(left) if left else None}
                 if shown.get(g):                        # only when set: 60 nulls would push SKUs out of the answer
                     s['grades'][g]['price'] = shown[g]

@@ -801,6 +801,15 @@ def _all_words(asked, name, shown=''):
     return True
 
 
+# owner-1202 nonfood3 (review-nonfood M5): a tissue ask (휴지·화장지·티슈·두루마리, stored before or after) meets the toilet-roll
+# goods the market lists (12/1: only 크리넥스 3겹 24롤 Ge7c7a1f6), never 휴지통 or 물티슈 (another product).
+TISSUE = re.compile(r'휴지(?!통)|화장지|(?<!물)티슈|두루마리|크리넥스')
+
+
+def tissue(text):
+    return bool(TISSUE.search(re.sub(r'\s+', '', str(text or ''))))
+
+
 def same_item(asked, sku, stock_name):
     """A want/contact key meets a SKU: the same id, or an item name (not an id, 2+ letters) inside the stock's name.
     As production (5348dc0d): the rule for waiting-list entries, the in-stock check and wants kept without skus."""
@@ -809,6 +818,8 @@ def same_item(asked, sku, stock_name):
         return True
     if SKU_ID.fullmatch(asked):
         return False
+    if tissue(asked):                                   # a tissue ask is the toilet roll only (휴지 is not 휴지통)
+        return tissue(stock_name)
     q = _norm(asked)
     if len(q) >= 2:
         return q in _norm(stock_name)
@@ -828,11 +839,22 @@ def want_skus(asked, catalog):
     돼지고기 is the pork whose name says 돼지고기, never 족발 named 돼지고기150g×4팩 only by us."""
     asked = str(asked or '').strip()
     food = [c for c in catalog if isinstance(c, dict) and c.get('sku') and c.get('kind') == 'food']
+    goods = [c for c in catalog if isinstance(c, dict) and c.get('sku') and c.get('kind') == 'goods']
     if SKU_ID.fullmatch(asked):
-        return [c['sku'] for c in food if c['sku'] == asked]
+        return [c['sku'] for c in food + goods if c['sku'] == asked]
     q = _enorm(asked)
     if not q:
         return []
+    found = _want_rows(asked, q, food)                  # food first: a food ask keeps exactly the SKUs it had
+    if found or not goods:
+        return found
+    if tissue(asked):                                   # owner-1202 nonfood3 (M5): 휴지 is the toilet roll, not 휴지통
+        return [str(c['sku']) for c in goods if tissue(c.get('name'))]
+    return _want_rows(asked, q, goods)
+
+
+def _want_rows(asked, q, food):
+    """want_skus' name rules over one kind of catalog rows (food, then goods)."""
     def inside(text):
         if len(q) >= 2:
             return q in _enorm(text)

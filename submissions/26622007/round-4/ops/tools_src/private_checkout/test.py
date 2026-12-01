@@ -28,6 +28,12 @@ def test(run, kit):
         assert '등급' in run(dict(a, claim='A'), kit)['error']
         assert '등급' in run(dict(a, _inventory=dict(inv, units=[dict(unit, cert={'grade': 'A'})])), kit)['error']
         assert run(dict(a, price=60000), kit)['floor'] == 66680                 # ceil((59634 + 205 + 210 + max(300, 10% = 5964)) / 0.99) (11/30 #14522)
+        # owner-1202 nonfood3 (review-nonfood M1): a goods unit keeps the goal (3) floor, (cost x (1 + 0.005 x h) + 210) / 0.87 for B
+        import time as _t
+        gu = {'unit': 'u-g1', 'sku': 'Ge7c7a1f6', 'name': '크리넥스 3겹 24롤', 'kind': 'goods', 'cost': 16020, 'grade': 'B',
+              'supplied_at': _t.time() - 24 * 3600, 'expires_at': None, 'cert': {'unit': 'u-g1', 'grade': 'B'}}
+        gr = run(dict(a, unit='u-g1', price=19000, order='o-g1', _inventory=dict(inv, units=[unit, gu])), kit)
+        assert not gr['ok'] and gr['floor'] == 20865, gr                       # food floor would be 18,220
         assert not run(dict(a, warranty_hours=73), kit)['ok']
         r = run(a, kit)
         assert r['ok'] and r['payload']['private'] is True and r['payload']['claim'] == 'B', r
