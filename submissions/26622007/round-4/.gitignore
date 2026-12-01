@@ -12,8 +12,5 @@ waitlist.test.json
 waitlist*.json.tmp
 logs/messages.jsonl
 logs/decisions.jsonl
-waitlist.json
-waitlist.test.json
-waitlist*.json.tmp
 logs/talk.jsonl
 app-data/
