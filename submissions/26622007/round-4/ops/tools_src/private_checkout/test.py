@@ -510,16 +510,61 @@ def test(run, kit):
         ldown = run(dict(pa, order='t-pp-2', _ledger=None), kit)
         assert not ldown['ok'] and ldown.get('code') == 'payment_check_unavailable', ldown
         assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # none of these issued anything
-        again = run(dict(pa, order='t-pp-2', price=None), kit)                   # nothing paid: the same checkout again
-        assert again['ok'] and again.get('reused') and again['order'] == 't-pp', again
-        assert again['checkout_jwt'] == p1['checkout_jwt'], again
-        same_p = run(dict(pa, order='t-pp-2'), kit)                               # the same price named: the same too
-        assert same_p['ok'] and same_p.get('reused') and same_p['order'] == 't-pp', same_p
-        assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued      # no -2 row
-        newp = run(dict(pa, order='t-pp-2', price=80000), kit)                    # other terms: a new checkout, as before
-        assert newp['ok'] and not newp.get('reused') and newp['order'] == 't-pp-2', newp
-        first_only = run(dict(pa, unit='u-pp2', order='t-q1', inquiry_task='t-q', task='t-q', _chain_paid=None,
-                              _ledger=None), kit)
+        g_ = run.__globals__
+        clock0 = g_['time']
+
+        class Clock:                                                          # r1 M4: the resend 30 s later
+            def __init__(self, t):
+                self.t = t
+
+            def time(self):
+                return float(self.t)
+
+            def __getattr__(self, k):
+                return getattr(clock0, k)
+        iat1 = p1['payload']['iat']
+        g_['time'] = Clock(iat1 + 30)
+        try:
+            again = run(dict(pa, order='t-pp-2', price=None), kit)               # nothing paid: the same checkout again
+            assert again['ok'] and again.get('reused') and again['order'] == 't-pp', again
+            assert again['checkout_jwt'] == p1['checkout_jwt'] and again['payload']['iat'] == iat1, again
+            assert '새 서명이 아님' in again['reissue']['note'], again
+            same_p = run(dict(pa, order='t-pp-2'), kit)                           # the same price named: the same too
+            assert same_p['ok'] and same_p.get('reused') and same_p['order'] == 't-pp', same_p
+            assert sum(1 for l in open(FILES[0]) if '"issued"' in l) == n_issued  # no -2 row
+            fr = run(dict(pa, order='t-pp-2', fresh=True), kit)                   # r1 I1: their kit refused it
+            assert fr['ok'] and not fr.get('reused') and fr['order'] == 't-pp-2' and fr['payload']['iat'] == iat1 + 30, fr
+            g_['time'] = Clock(iat1 + 30 + 125)                                   # r1 M5: past RESEND_SPAN of the last
+            late = run(dict(pa, order='t-pp-3', price=None), kit)
+            assert late['ok'] and not late.get('reused') and late['order'] == 't-pp-3', late
+        finally:
+            g_['time'] = clock0
+        newp = run(dict(pa, order='t-pp-4', price=80000), kit)                    # other terms: a new checkout, as before
+        assert newp['ok'] and not newp.get('reused') and newp['order'] == 't-pp-4', newp
+        # r1 I2: a sold unit (gone from the inventory) never blocks the next unit of the SKU for the inquiry
+        sold = run(dict(pa, unit='u-pp2', order='t-pp-5', price=80000, _inventory=dict(pinv, units=[up2]),
+                        _chain_paid=[{'input': dg1, 'ok': True, 'tx': '0x' + '5' * 64}]), kit)
+        assert sold['ok'] and sold['order'] == 't-pp-5', sold
+        # r1 M2: the ledger's paid_unsettled line names the checkout: paid, whatever the chain read says
+        ow = run(dict(pa, order='t-pp-6', _payments=[{'kind': 'paid_unsettled', 'checkout_order': 't-pp',
+                                                      'tx_hash': '0x' + '8' * 64}]), kit)
+        assert ow.get('code') == 'payment_pending' and ow['order'] == 't-pp' and ow['reason'] == 'paid', ow
+        ow2 = run(dict(pa, order='t-pp-6', _payments=[{'kind': 'transfer_in', 'checkout_order': 't-pp'},
+                                                       {'kind': 'paid_unsettled', 'checkout_order': 'o-else'}]), kit)
+        assert ow2.get('code') != 'payment_pending', ow2
+        # r1 M1: an open order older than ORDER_FRESH no longer blocks (it may be another shop's or dropped)
+        g_['time'] = Clock(iat1 + 130)
+        try:
+            oo_ = dict(o_open, data=dict(o_open['data'], expires=iat1 + 600))
+            young = run(dict(pa, order='t-pp-6', _ledger=[dict(oo_, ts=iat1 + 20)]), kit)
+            assert young.get('code') == 'payment_pending' and young.get('reason') == 'order_open', young
+            aged = run(dict(pa, order='t-pp-6', _ledger=[dict(oo_, ts=iat1 + 5)]), kit)
+            assert aged.get('code') != 'payment_pending', aged
+        finally:
+            g_['time'] = clock0
+        up3 = dict(up, unit='u-pp3', cert={'unit': 'u-pp3', 'grade': 'B'})       # u-pp2 is held by t-pp-5 now
+        first_only = run(dict(pa, unit='u-pp3', order='t-q1', inquiry_task='t-q', task='t-q', _chain_paid=None,
+                              _ledger=None, _inventory=dict(pinv, units=[up, up2, up3])), kit)
         assert first_only['ok'], first_only                                       # no earlier checkout: no check
         # the real data: the issued rows of 62e52c37 and its -2, the -2 refused now
         rows_ = [{'event': 'issued', 'ts': 1796095130, 'order': '62e52c37', 'unit': 'u-370e4b80770a', 'sku': 'G0746760c',
@@ -532,6 +577,74 @@ def test(run, kit):
         led_ = [{'kind': 'order', 'ts': 1796095152.004, 'data': {'order': 'o-b62d9cd8a3b3', 'buyer': '김경열-9143',
                                                                  'expires': 1796095751}}]
         assert run.__globals__['PAY_SCAN_WINDOW'] < run.__globals__['PAY_SCAN_MAX']   # about one block a second
+        # r1 M4: the chain and ledger reads themselves, with a fake RPC / HTTP
+        g = run.__globals__
+        rpc0, http0 = g['_rpc'], g['_http']
+
+        class LiveKit:
+            testing = False
+
+            def address(self, role):
+                return '0x' + 'ae' * 20
+        me = '0x' + 'ae' * 20
+        T0 = 1796095100
+        def blk(n):                                   # block n at T0 + n, one tx to us at 30 (ok) and 31 (failed)
+            txs = []
+            if n in (30, 31, 32):
+                txs.append({'hash': '0x%064x' % n, 'to': me if n != 32 else '0x' + '11' * 20,
+                            'input': '0x' + ('dd' * 32 if n != 33 else '')})
+            return {'number': hex(n), 'timestamp': hex(T0 + n), 'transactions': txs}
+        calls = []
+        def fake_rpc(cs, timeout=10):
+            calls.append(cs)
+            out = []
+            for m, p in cs:
+                if m == 'eth_blockNumber':
+                    out.append(hex(120))
+                elif m == 'eth_getBlockByNumber':
+                    out.append(blk(int(p[0], 16)))
+                else:
+                    out.append({'status': '0x1' if p[0] == '0x%064x' % 30 else '0x0'})
+            return out
+        g['_rpc'] = fake_rpc
+        try:
+            got = g['chain_paid'](LiveKit(), {}, {'dd' * 32}, T0 + 40)
+            assert [x['tx'] for x in got] == ['0x%064x' % 30], got              # 31 failed, 32 not to us
+            assert len([c for c in calls if c[0][0] == 'eth_getBlockByNumber']) == 2, calls   # 120..21: stops past t0
+            try:
+                g['chain_paid'](LiveKit(), {}, {'dd' * 32}, T0 - 1000)            # head 120: never reaches
+                raise AssertionError('must raise')
+            except RuntimeError:
+                pass
+            g['_rpc'] = lambda cs, timeout=10: [None for _ in cs] if cs[0][0] != 'eth_blockNumber' else [hex(120)]
+            try:
+                g['chain_paid'](LiveKit(), {}, {'dd' * 32}, T0 + 40)               # a block not readable
+                raise AssertionError('must raise')
+            except RuntimeError:
+                pass
+        finally:
+            g['_rpc'] = rpc0
+        def fake_http(pages):
+            def h(kit_, method, path, body=None, auth=True):
+                return pages.get(path, (0, None))
+            return h
+        nowt = 1796095200.0
+        tail = [{'seq': i, 'ts': nowt - 600 + i, 'kind': 'x', 'data': {}} for i in range(500)]
+        try:
+            g['_http'] = fake_http({'/api/ledger?after=-500': (200, tail)})
+            assert len(g['market_tail'](LiveKit(), {}, nowt - 500, nowt)) == 500
+            old = [dict(r, ts=r['ts'] - 90000) for r in tail]
+            allp = {f'/api/ledger?after=-{k}': (200, tail) for k in (500, 1000, 1500, 2000)}
+            for bad in ({'/api/ledger?after=-500': (200, old)}, {'/api/ledger?after=-500': (200, {'rows': []})},
+                        {'/api/ledger?after=-500': (500, None)}, allp):
+                g['_http'] = fake_http(bad)
+                try:
+                    g['market_tail'](LiveKit(), {}, nowt - 5000, nowt)          # stale / not a list / down / short
+                    raise AssertionError(('must raise', list(bad.values())[0][0]))
+                except RuntimeError:
+                    pass
+        finally:
+            g['_http'] = http0
         oo = run.__globals__['_open_orders'](led_, '김경열-9143', 1796095130, 1796095174)
         assert [x['order'] for x in oo] == ['o-b62d9cd8a3b3'], oo
         return 'ok'

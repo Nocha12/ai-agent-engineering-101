@@ -1,10 +1,11 @@
 """private_checkout - a sealed (private) checkout for one unit we really hold, and the settle that follows it.
 
-op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?}
+op create {unit, price?, task, warranty_hours, claim, order?, endgame?, inquiry_task?, buyer?, fresh?}
   W-20261201-1250: an inquiry with a checkout for the same SKU from the last 15 min gets no new one while money with
   that checkout's digest came in or the buyer (the name the A2A message claims, set by the wrapper) has an open market
   order since it (code payment_pending; payment_check_unavailable when that cannot be read); else the same checkout
-  again (reused) while it holds the unit with the same terms.
+  again (reused) while it holds the unit with the same terms, unless fresh (the wrapper sets it when the customer
+  says their kit refused the checkout).
   Before signing: the unit is in our inventory now (GET /api/inventory), not promised to another inquiry's open checkout
   (an open checkout issued for the same inquiry - the same customer - does not block that customer's reissue; the
   inquiry is inquiry_task, set only by the A2A wrapper from the live message's task; without it nothing is spared),
@@ -66,7 +67,9 @@ PAY_SCAN_MAX = 600           # blocks (about one a second) read back from the he
 PAY_SCAN_BUDGET = 15         # s for the whole chain read (live 12/1: 60 s back 2.0 s, 300 s 5.9 s, 600 s 13 s)
 PAY_SCAN_WINDOW = 420        # s: the chain is read back this far at most (a payment comes seconds after its market
                              # order and an order lives 600 s: older ones are the open-order check's)
-RESEND_SPAN = HOLD - 60      # s: an earlier checkout handed back again only with a minute of its hold left
+RESEND_SPAN = 120            # s: an earlier checkout handed back again only with 3 of its 5 min of hold left (r1 M5)
+ORDER_FRESH = 120            # s: an open market order counts only this young (r1 M1: orders name no shop; a payment
+                             # comes seconds after its order, and the chain read covers one already paid)
 PAY_TEXT = ('이 문의에 앞서 낸 결제서({order})로 {what}. 새 결제서를 내지 않습니다. 손님께 결제를 확인하고 있다고 답하고, '
             '이미 보낸 결제가 체인에 있으면 다시 결제하지 마시라고 안내합니다')
 
@@ -470,19 +473,22 @@ def _last_price(rows, holder, sku, grade, now):
     return None
 
 
-def _prior_checkouts(rows, holder, sku, now):
+def _prior_checkouts(rows, holder, sku, now, inv=None):
     """W-20261201-1250: this inquiry's checkouts for the SKU issued in the last REISSUE_SPAN seconds that the customer
-    may have paid: not sold (settled), not dropped from their reply (delivery_waived, or bound when the inquiry could
-    no longer take it). Oldest first."""
+    may have paid and that did not sell: their unit is still in our inventory (inv; r1 I2: a sold unit leaves it, and
+    the sealed sales buyers settle with the market write no 'settled' row here), not settled, not dropped from their
+    reply (delivery_waived, or bound when the inquiry could no longer take it). Oldest first."""
     gone = {r.get('digest_hex') for r in rows if r.get('event') in ('settled', 'delivery_waived')
             or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}
     return [r for r in rows if r.get('event') == 'issued' and holder and r.get('holder') == holder
             and r.get('sku') == sku and r.get('digest_hex') and r.get('digest_hex') not in gone
-            and type(r.get('ts')) in (int, float) and 0 <= now - r['ts'] < REISSUE_SPAN]
+            and type(r.get('ts')) in (int, float) and 0 <= now - r['ts'] < REISSUE_SPAN
+            and (inv is None or unit_now(inv, r.get('unit')))]
 
 
 def _open_orders(ledger, buyer, t0, now):
-    """The buyer's market orders made since t0 (5 s slack) that are not expired and not settled."""
+    """The buyer's market orders made since t0 (5 s slack) and in the last ORDER_FRESH seconds that are not expired and
+    not settled."""
     done = {str((r.get('data') or {}).get('order')) for r in ledger if isinstance(r, dict) and r.get('kind') == 'settle'}
     out = []
     for r in ledger:
@@ -490,18 +496,18 @@ def _open_orders(ledger, buyer, t0, now):
         if r.get('kind') != 'order' or not isinstance(dt, dict) or dt.get('buyer') != buyer:
             continue
         ts, exp = r.get('ts'), dt.get('expires')
-        if type(ts) in (int, float) and type(exp) in (int, float) and ts >= t0 - 5 and exp > now \
-                and str(dt.get('order')) not in done:
+        if type(ts) in (int, float) and type(exp) in (int, float) and ts >= t0 - 5 and now - ts <= ORDER_FRESH \
+                and exp > now and str(dt.get('order')) not in done:
             out.append({'order': str(dt.get('order')), 'expires': int(exp)})
     return out
 
 
-def _rpc(calls):
+def _rpc(calls, timeout=10):
     """JSON-RPC batch to the chain: results in the order of calls (an error raises)."""
     body = [{'jsonrpc': '2.0', 'id': i, 'method': m, 'params': p} for i, (m, p) in enumerate(calls)]
     req = urllib.request.Request(RPC, data=json.dumps(body).encode(),
                                  headers={'content-type': 'application/json', 'user-agent': 'ax-shop/1.0'})
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=max(0.5, min(10, timeout))) as r:
         got = json.loads(r.read().decode())
     by = {x.get('id'): x for x in got if isinstance(x, dict)} if isinstance(got, list) else {}
     if len(by) != len(calls) or any('result' not in by.get(i, {}) for i in range(len(calls))):
@@ -517,14 +523,20 @@ def chain_paid(kit, args, digests, t0):
         if v is None:
             raise RuntimeError('chain down (test)')
         return [{'tx': x.get('tx'), 'input': x.get('input')} for x in v if x.get('ok') and x.get('input') in digests]
-    me, cand, t_start = kit.address('shop').lower(), [], time.time()
-    n = int(_rpc([('eth_blockNumber', [])])[0], 16)
+    me, cand, t_end = kit.address('shop').lower(), [], time.time() + PAY_SCAN_BUDGET
+
+    def left():                                      # r1 M3: every call, receipts too, inside the one budget
+        r = t_end - time.time()
+        if r <= 0:
+            raise RuntimeError('payment scan out of time')
+        return r
+    n = int(_rpc([('eth_blockNumber', [])], left())[0], 16)
     read = 0
     while True:
-        if read >= PAY_SCAN_MAX or time.time() - t_start > PAY_SCAN_BUDGET or n < 0:
+        if read >= PAY_SCAN_MAX or n < 0:
             raise RuntimeError('payment scan did not reach the checkout')
         lo = max(0, n - 49)
-        blocks = _rpc([('eth_getBlockByNumber', [hex(b), True]) for b in range(lo, n + 1)])
+        blocks = _rpc([('eth_getBlockByNumber', [hex(b), True]) for b in range(lo, n + 1)], left())
         if any(not isinstance(b, dict) for b in blocks):
             raise RuntimeError('block not readable')
         for b in blocks:
@@ -538,7 +550,7 @@ def chain_paid(kit, args, digests, t0):
             break
     out = []
     for tx in cand:
-        rc = _rpc([('eth_getTransactionReceipt', [tx['hash']])])[0]
+        rc = _rpc([('eth_getTransactionReceipt', [tx['hash']])], left())[0]
         if not isinstance(rc, dict) or rc.get('status') == '0x1':      # mined with no receipt yet: counted as paid
             out.append({'tx': tx['hash'], 'input': str(tx.get('input') or '').lower().removeprefix('0x')})
     return out
@@ -573,8 +585,12 @@ def payment_pending(kit, args, rows, prior, now):
     last = str(prior[-1].get('order'))
     by_digest = {str(r['digest_hex']): str(r.get('order')) for r in prior}
     unsettled = [r for r in rows if r.get('event') == 'unsettled' and r.get('digest_hex') in digests]
-    if unsettled:                                    # paid on chain, the market refused the settle: money is in
-        o = by_digest.get(str(unsettled[-1].get('digest_hex')), last)
+    orders = set(by_digest.values())
+    pay_rows = args.get('_payments', []) if kit.testing else _lines('logs/payments.jsonl')
+    owed = [e for e in pay_rows                      # r1 M2: written by the ledger's inflow scan (payment_ledger cron)
+            if isinstance(e, dict) and e.get('kind') == 'paid_unsettled' and str(e.get('checkout_order')) in orders]
+    if unsettled or owed:                            # paid on chain, never settled: money is in
+        o = by_digest.get(str(unsettled[-1].get('digest_hex')), last) if unsettled else str(owed[-1]['checkout_order'])
         return {'ok': False, 'code': 'payment_pending', 'reason': 'paid', 'order': o,
                 'error': PAY_TEXT.format(order=o, what='낸 결제가 이미 체인에 들어왔습니다')}
     buyer = args.get('buyer')
@@ -731,7 +747,7 @@ def create(args, kit):
     sku = u.get('sku')
     holder0 = str(holder) if holder else None
     rows0 = _lines(_p(kit, LOG)) if holder0 else []
-    prior = _prior_checkouts(rows0, holder0, sku, now) if holder0 else []
+    prior = _prior_checkouts(rows0, holder0, sku, now, inv) if holder0 else []
     if prior:                                        # W-20261201-1250: see PAY_TEXT
         pend = payment_pending(kit, args, rows0, prior, now)
         if pend is not None:
@@ -933,6 +949,8 @@ def resend(kit, args, rows, prior, u, unit_id, grade, price, warranty, task, now
     hold, is for this unit, grade and warranty at the price asked (or none asked), its chain of reissues is under
     REISSUE_SPAN (else reissue_wait as before) and the signature comes out the same; None otherwise."""
     last = prior[-1]
+    if args.get('fresh') is True:                    # r1 I1: the customer's kit refused that very checkout
+        return None
     if not (last.get('unit') == unit_id and last.get('grade') == grade and last.get('warranty_hours') == warranty
             and (price is None or price == last.get('price')) and type(last.get('price')) is int
             and type(last.get('ts')) is int and 0 <= now - last['ts'] < RESEND_SPAN
@@ -949,7 +967,7 @@ def resend(kit, args, rows, prior, u, unit_id, grade, price, warranty, task, now
         return None                                  # another shop_url, cert or task since: issued as before
     out = {'ok': True, 'order': str(last.get('order')), 'checkout_jwt': jwt, 'checkout_hash': b64, 'payload': payload,
            'reused': True, 'reissue': {'price': last['price'], 'order': str(last.get('order')),
-                                       'note': f'같은 문의에 낸 결제서({last.get("order")})를 그대로 다시 보냅니다'}}
+                                       'note': f'같은 문의에 낸 결제서({last.get("order")})를 그대로 다시 보냅니다(새 서명이 아님)'}}
     ev = grade_evidence(u, unit_id, grade)
     if ev:
         out['grade_evidence'] = ev

@@ -688,7 +688,7 @@ class InflowGap(unittest.TestCase):
         C = self._inflow_setup([pay])
         with open(self.d / "logs" / "sales.jsonl", "a") as f:
             f.write(json.dumps({"ts": 1795509510, "order": "o-other", "checkout_order": "7c30-2", "unit": "u-k",
-                                "tx_hash": "0x" + "e1" * 32, "checkout_digest_hex": "7d" * 32}) + "\n")
+                                "tx_hash": "0x" + "e1" * 32, "checkout_digest_hex": "7d" * 32, "payer": "0xKIM"}) + "\n")
         _, bal = pl.sync(self.d, "m", "nocha12", FakeChain(0), SHOP)
         rec = pl.reconcile(self.d, "m", "nocha12", C(bal + 13126 * W), SHOP, 1.0, now=1795512000)
         a = [x for x in rec["alerts"] if x["kind"] == "paid_unsettled"][0]
@@ -696,6 +696,8 @@ class InflowGap(unittest.TestCase):
         self.assertEqual(a.get("class"), "duplicate_payment")
         self.assertIn("o-other", a["text"])
         self.assertNotIn("the unit is still ours", a["text"])
+        self.assertIn("unit u-k", a["text"])
+        self.assertIn("to the same payer", a["text"])
 
     def test_payment_for_the_same_checkout_settled_by_another_tx_is_a_duplicate(self):
         pay = ("0x" + "f2" * 32, "0xkim", 13126 * W, "6c" * 32, True, 1795509501, 1500)

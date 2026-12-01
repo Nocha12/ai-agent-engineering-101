@@ -180,7 +180,11 @@ def main():
     pu = rec.held_result({'ok': False, 'code': 'payment_check_unavailable', 'order': 'o-1', 'error': 'RAW'})
     assert pu['code'] == 'payment_check_unavailable' and 'RAW' not in str(pu) and rec.PAY_LINE in pu['error'], pu
     assert rec.held_result({'ok': False, 'code': 'payment_pending', 'order': 'o-1; drop', 'reason': 'x'})['order'] is None
-    assert rec.pay_error_line('Maroo에서 오류가 나고 아무것도 사지 못했소', '결제서 다시 보냅니다.') == '\n' + rec.PAY_LINE
+    assert rec.pay_error_line('Maroo에서 오류가 나고 아무것도 사지 못했소', '결제서 다시 보냅니다.') == rec.PAY_LINE + '\n'
+    assert rec.REFUSED.search('결제서 서명이 가게 지갑과 맞지 않아 거절됐어요') and not rec.REFUSED.search('새 서명 결제서를 보내주시오')
+    po = rec.held_result({'ok': False, 'code': 'payment_pending', 'reason': 'order_open', 'order': 'o-1', 'until': 1796095751,
+                          'market_order': 'o-kk'})
+    assert po['until_kst'] and po['market_order'] == 'o-kk' and '결제 진행 중' in po['error'], po
     assert rec.pay_error_line('결제 에러가 났어요', '확인 중입니다. ' + rec.PAY_LINE) == ''   # once
     assert rec.pay_error_line('두부 있나요', '네') == ''
     held_longest()

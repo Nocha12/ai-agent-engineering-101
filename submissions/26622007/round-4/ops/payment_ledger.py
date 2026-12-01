@@ -759,6 +759,10 @@ def reconcile(d, market, name, chain, address, tolerance, now=None, scan_blocks=
     return rec
 
 
+def _unit_words(e):
+    return f"unit {e['unit']}" if e.get("unit") else "its unit"
+
+
 def sold_already(d, e):
     """W-20261201-1250: the sale line (logs/sales.jsonl) of the unit or the checkout a paid_unsettled payment was for,
     paid by another tx: then this payment is a second one (6465 and 8165: the same checkout paid twice; 2159: the -2
@@ -839,15 +843,18 @@ def alerts(d, lines, new, rec, now=None, pending=()):
                 out.append({"kind": "paid_unsettled", "id": f"owed-{e['tx_hash']}", "class": "duplicate_payment",
                             "text": f"DUPLICATE PAYMENT, refund due: {e.get('counterparty')} paid {e['amount']:g} on chain "
                                     f"({e['tx_hash']}) for our checkout {e.get('checkout_order')} ({e.get('item')}), order "
-                                    f"{e.get('order')}, which never settled; unit {e.get('unit')} was already sold (order "
-                                    f"{sold.get('order')}, checkout {sold.get('checkout_order')}, payment {sold.get('tx_hash')}): "
-                                    "the market cannot settle this one, so it is owed back once to the payer (an operator "
+                                    f"{e.get('order')}, which never settled; {_unit_words(e)} was already sold (order "
+                                    f"{sold.get('order')}, checkout {sold.get('checkout_order')}, payment {sold.get('tx_hash')}"
+                                    + ("" if not (sold.get('payer') and e.get('payer')) else ", to the same payer"
+                                       if str(sold['payer']).lower() == str(e['payer']).lower()
+                                       else ", to another payer: a late payment after it sold") +
+                                    "): the market cannot settle this one, so it is owed back once to the payer (an operator "
                                     "sends it; check logs/refunds.jsonl first)"})
             else:
                 out.append({"kind": "paid_unsettled", "id": f"owed-{e['tx_hash']}",
                             "text": f"{e.get('counterparty')} paid {e['amount']:g} on chain ({e['tx_hash']}) for our checkout "
                                     f"{e.get('checkout_order')} ({e.get('item')}), order {e.get('order')}, and the market never "
-                                    f"settled it: no sale of unit {e.get('unit')} is recorded yet; settle it or refund it "
+                                    f"settled it: no sale of {_unit_words(e)} is recorded yet; settle it or refund it "
                                     "(an operator decides)"})
         elif (e.get("note") or "").startswith("reclassifies owed-"):
             out.append({"kind": "owed_settled_later", "id": f"settled-later-{e['id']}",

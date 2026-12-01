@@ -250,12 +250,15 @@ def _fit_view(v, limit):
 PAY_LINE = '이미 보낸 결제가 체인에 있으면 다시 결제하지 마세요.'
 PAY_ERR = re.compile(r'오류|에러|error|실패', re.I)
 PAY_ORDER = re.compile(r'[A-Za-z0-9-]{1,80}')
+# r1 I1: the customer's kit refused the checkout (12/1: 28 of 52 same-terms reissues followed one): a fresh checkout
+REFUSED = re.compile(r'거절|맞지 ?않|검증|not signed|signature|invalid', re.I)
 CLAIMED = re.compile(r"says it is '([^'\"]{1,60})'")
 
 
 def pay_error_line(said, reply):
-    """The line to add to a reply when the customer's message names an error and the reply does not say it yet."""
-    return '\n' + PAY_LINE if PAY_ERR.search(str(said or '')) and PAY_LINE not in str(reply or '') else ''
+    """The line to put in front of a reply's prose when the customer's message names an error and the reply does not
+    say it yet (r1 M7: in front, inside what the customer reads)."""
+    return PAY_LINE + '\n' if PAY_ERR.search(str(said or '')) and PAY_LINE not in str(reply or '') else ''
 
 
 def _had_checkout(logs, task, tail=1 << 22):
@@ -282,7 +285,11 @@ def held_result(r, now=None, wanted=None):
         why = r.get('reason') if r.get('reason') in ('paid', 'order_open') else None
         what = ('낸 결제가 이미 체인에 들어왔습니다' if why == 'paid' else '연 시장 주문이 아직 열려 있습니다(결제 진행 중)'
                 if why == 'order_open' else '결제가 들어왔는지 지금 확인할 수 없습니다')
+        until = r.get('until')
         return {'ok': False, 'code': r['code'], 'order': o, 'reason': why,
+                'until_kst': held_kst(until) if why == 'order_open' else None,
+                'market_order': r.get('market_order') if why == 'order_open' and isinstance(r.get('market_order'), str)
+                and PAY_ORDER.fullmatch(r['market_order']) else None,
                 'error': f'이 문의에 앞서 낸 결제서({o or "?"})로 {what}. 새 결제서를 내지 않았습니다. 손님께 결제를 확인하고 '
                          f'있다고 답하고, 이 문장을 그대로 넣습니다: {PAY_LINE} 결제서를 다시 내지 않습니다.'}
     if isinstance(r, dict) and r.get('code') == 'reissue_wait':
@@ -1031,7 +1038,7 @@ def install(ak, logs, checkout=False):
             if checkout and ev is not None and getattr(ev, 'kind', None) == 'a2a' and not ev.done.is_set():
                 extra = pay_error_line(getattr(ev, 'text', ''), str(args.get('text') or ''))
                 if extra and (getattr(ev, 'checkout_issued', ()) or _had_checkout(logs, str(ev.task))):
-                    args = dict(args, text=str(args.get('text') or '') + extra)
+                    args = dict(args, text=extra + str(args.get('text') or ''))
         except Exception:
             pass
         issued = getattr(ev, 'checkout_issued', ()) if checkout else ()
@@ -1257,7 +1264,8 @@ def install(ak, logs, checkout=False):
             said = CLAIMED.search(str(getattr(ev, 'frm', '') or ''))
             args = dict({k: v for k, v in args.items() if k not in ('reply_to', 'inquiry_task', 'task', 'order', 'buyer')},
                         inquiry_task=ev.task, task=str(ev.task), **({'order': order} if order else {}),
-                        **({'buyer': said.group(1)} if said else {}))
+                        **({'buyer': said.group(1)} if said else {}),
+                        **({'fresh': True} if REFUSED.search(str(getattr(ev, 'text', '') or '')) else {}))
         if ev is not None:
             try:
                 out = call(self, name, args)
@@ -1311,6 +1319,11 @@ def install(ak, logs, checkout=False):
             kept = next((old for old in ev.checkout_issued if old.digest == c.digest), c)   # a reissue keeps the first
             no_grade = _ungraded_food(payload)
             res = {'ok': True, 'order': order}
+            if r.get('reused') is True:
+                # W-20261201-1250 r1 I1: the model hears it is the same checkout, not a new signature
+                res['reused'] = True
+                res['reused_note'] = ('앞서 보낸 결제서와 같은 결제서입니다(새로 서명한 것이 아님). 손님께 같은 결제서를 다시 보낸다고 '
+                                      '안내합니다. 손님 쪽에서 서명이 맞지 않는다고 거절했다면 그 말이 담긴 메시지에서 다시 내면 새로 서명합니다')
             if kept.note and no_grade is None:
                 res['grade_evidence'] = 'attached'
             dup = r.get('duplicate_of')
