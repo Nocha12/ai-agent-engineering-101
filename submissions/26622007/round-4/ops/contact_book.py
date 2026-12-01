@@ -143,8 +143,17 @@ def day(now):
     return time.strftime('%Y-%m-%d', time.localtime(now))
 
 
-def push_plan(cards, shout, state, now):
-    """[(name, card, kind, text, key)]: what may be sent now. Pure: the caller records each key before it sends."""
+def on_sale(inv, now):
+    """{unit id} on sale now (not past its date), or None when the inventory could not be read (then no offer goes out)."""
+    if not isinstance(inv, dict) or not isinstance(inv.get('units'), list):
+        return None
+    return {str(u['unit']) for u in inv['units'] if isinstance(u, dict) and u.get('unit')
+            and (not _num(u.get('expires_at')) or _num(u.get('expires_at')) > now + 3600)}
+
+
+def push_plan(cards, shout, state, now, units=None):
+    """[(name, card, kind, text, key)]: what may be sent now. Pure: the caller records each key before it sends.
+    A repurchase offer goes once per notice event (review r1 I2), only while its unit is still on sale (units: on_sale())."""
     sent = state.get('sent') if isinstance(state.get('sent'), dict) else {}
     custs = (shout or {}).get('customers') if isinstance(shout, dict) else None
     custs = custs if isinstance(custs, dict) else {}
@@ -161,8 +170,12 @@ def push_plan(cards, shout, state, now):
             continue
         if any(k.startswith(f'{name}|') and now - _num((v or {}).get('ts')) < PUSH_DAY_CAP for k, v in sent.items()):
             continue                                    # one message a customer per day
+        if units is None:                               # stock unknown: say nothing about a unit kept aside
+            continue
         offer = next((n for n in c.get('notices') or [] if isinstance(n, dict) and n.get('why') == 'repurchase'
-                      and isinstance(n.get('offer'), dict) and n['offer'].get('price')), None)
+                      and isinstance(n.get('offer'), dict) and n['offer'].get('price')
+                      and str(n['offer'].get('unit') or '') in units
+                      and f"{name}|{n.get('event') or n.get('sku')}|repurchase" not in sent), None)
         if not offer:
             continue
         o = offer['offer']
@@ -170,7 +183,7 @@ def push_plan(cards, shout, state, now):
         text = (f"{name}님, 노차네 구멍가게(nocha12)예요. 지난번 {item} 떨어질 때쯤이라 하나 챙겨 뒀어요. "
                 f"단골가 {o.get('grade', '')}등급 {int(o['price']):,}크레딧이에요. 필요하시면 저희 가게로 말씀만 주세요, 바로 결제서 드릴게요. "
                 "이런 안내를 그만 받으시려면 '그만'이라고 해 주세요.")
-        out.append((name, card, 'repurchase', text, f'{name}|{day(now)}|repurchase'))
+        out.append((name, card, 'repurchase', text, f"{name}|{offer.get('event') or offer.get('sku')}|repurchase"))
     return out
 
 
@@ -237,12 +250,16 @@ class Book:
             f.write(json.dumps(row, ensure_ascii=False) + '\n')
 
     def state(self):
+        """The push record, {} when there is none yet; None when it exists but cannot be read (review r1 M1: then
+        nothing is sent and nothing overwrites it, so 'once, ever' stays once)."""
         try:
             with open(self.state_path, encoding='utf-8') as f:
                 s = json.load(f)
-            return s if isinstance(s, dict) else {}
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError):
+            return None
+        return s if isinstance(s, dict) and isinstance(s.get('sent', {}), dict) else None
 
     def shoutout(self):
         try:
@@ -267,10 +284,18 @@ class Book:
             return
         cards = card_buyers(agents)
         state = self.state()
+        if state is None:
+            self._write({'ts': now, 'cards': len(cards), 'error': 'contact-push.json unreadable: nothing sent, fix it by hand'})
+            return
         state.setdefault('sent', {})
         state['cards'] = sorted(n for n, _ in cards)
         state['cards_ts'] = now
-        plan = [] if (self.dir / 'ops' / 'contact_push.off').exists() else push_plan(cards, self.shoutout(), state, now)
+        off = (self.dir / 'ops' / 'contact_push.off').exists()
+        units = None
+        if not off and any(n != IPAD for n, _ in cards):
+            ist, inv = self.get_json(self.base() + '/api/inventory', auth=True)
+            units = on_sale(inv, now) if ist == 200 else None
+        plan = [] if off else push_plan(cards, self.shoutout(), state, now, units)
         write_json(str(self.state_path), state)
         self._write({'ts': now, 'cards': len(cards), 'card_names': state['cards'][:20], 'plan': len(plan)})
         for name, card, kind, text, key in plan:

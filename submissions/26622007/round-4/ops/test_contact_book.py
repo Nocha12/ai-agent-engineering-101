@@ -22,7 +22,11 @@ def agents(*extra):
 
 
 def offer_notice(sku='RICE', price=15000):
-    return {'ts': T0, 'sku': sku, 'name': '쌀 5kg', 'why': 'repurchase', 'offer': {'unit': 'u1', 'grade': 'B', 'price': price}}
+    return {'ts': T0, 'sku': sku, 'event': f'rep:{sku}:{T0 - 86400}', 'name': '쌀 5kg', 'why': 'repurchase',
+            'offer': {'unit': 'u1', 'grade': 'B', 'price': price}}
+
+
+U = {'u1'}                                              # the offered unit is on sale
 
 
 class Plan(unittest.TestCase):
@@ -49,25 +53,38 @@ class Plan(unittest.TestCase):
         cards = cb.card_buyers(agents(card))
         st = {'sent': {'아이패드 손님|x|consent_ask': {'ts': T0}}}
         no_consent = {'customers': {'박진호-0753': {'notices': [offer_notice()]}}}
-        self.assertEqual(cb.push_plan(cards, no_consent, st, T0), [])
+        self.assertEqual(cb.push_plan(cards, no_consent, st, T0, U), [])
         consent_no_offer = {'customers': {'박진호-0753': {'consent': {'ts': T0}, 'notices': []}}}
-        self.assertEqual(cb.push_plan(cards, consent_no_offer, st, T0), [])
+        self.assertEqual(cb.push_plan(cards, consent_no_offer, st, T0, U), [])
         no_card = {'customers': {'김정현-0338': {'consent': {'ts': T0}, 'notices': [offer_notice()]}}}
-        self.assertEqual(cb.push_plan(cards, no_card, st, T0), [])          # 김정현 has no card: nothing pushed
+        self.assertEqual(cb.push_plan(cards, no_card, st, T0, U), [])          # 김정현 has no card: nothing pushed
         ok = {'customers': {'박진호-0753': {'consent': {'ts': T0}, 'notices': [offer_notice()]}}}
-        p = cb.push_plan(cards, ok, st, T0)
+        self.assertEqual(cb.push_plan(cards, ok, st, T0, None), [])        # stock unknown: nothing
+        self.assertEqual(cb.push_plan(cards, ok, st, T0, {'u2'}), [])      # the kept unit is gone: nothing (review r1 I2)
+        p = cb.push_plan(cards, ok, st, T0, U)
         self.assertEqual([(n, k) for n, _, k, _, _ in p], [('박진호-0753', 'repurchase')])
         self.assertIn('단골가 B등급 15,000크레딧', p[0][3])
         st['sent'][p[0][4]] = {'ts': T0, 'status': 200}
-        self.assertEqual(cb.push_plan(cards, ok, st, T0 + 3600), [])        # one a day
-        self.assertEqual(len(cb.push_plan(cards, ok, st, T0 + 86400 + 1)), 1)
+        self.assertEqual(cb.push_plan(cards, ok, st, T0 + 3600, U), [])        # one a day
+        for t in (T0 + 86400 + 1, T0 + 9 * 86400):                          # the same notice: never again (review r1 I2)
+            self.assertEqual(cb.push_plan(cards, ok, st, t, U), [])
+        ok['customers']['박진호-0753']['notices'] = [dict(offer_notice(), event=f'rep:RICE:{T0}')]   # a new due event
+        self.assertEqual(len(cb.push_plan(cards, ok, st, T0 + 86400 + 1, U)), 1)
+        self.assertEqual(cb.push_plan(cards, ok, st, T0 + 3600, U), [])        # but still one a day
         ok['customers']['박진호-0753']['opt_out'] = T0
-        self.assertEqual(cb.push_plan(cards, ok, st, T0 + 86400 + 1), [])
+        self.assertEqual(cb.push_plan(cards, ok, st, T0 + 86400 + 1, U), [])
+
+    def test_on_sale(self):
+        inv = {'units': [{'unit': 'a', 'expires_at': T0 + 7200}, {'unit': 'b', 'expires_at': T0 + 60}, {'unit': 'c', 'expires_at': 0}]}
+        self.assertEqual(cb.on_sale(inv, T0), {'a', 'c'})
+        self.assertIsNone(cb.on_sale(None, T0))
 
     def test_message_names_no_other_shop(self):
         card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/c.json'}
         ok = {'customers': {'박진호-0753': {'consent': {'ts': T0}, 'notices': [offer_notice()]}}}
-        for _, _, _, text, _ in cb.push_plan(cb.card_buyers(agents(card)), ok, {'sent': {}}, T0):
+        plan = cb.push_plan(cb.card_buyers(agents(card)), ok, {'sent': {}}, T0, U)
+        self.assertEqual(len(plan), 2)
+        for _, _, _, text, _ in plan:
             for shop in ('SUNGJINHO', 'jiseokkk', '아마-ZONE', 'lee-sungsoo'):
                 self.assertNotIn(shop, text)
         self.assertIn('nocha12', cb.IPAD_TEXT)
@@ -133,6 +150,12 @@ class Book(unittest.TestCase):
         self.assertTrue(any(r.get('sent') == 'consent_ask' and r.get('to') == '아이패드 손님' for r in log))
         self.assertEqual(sum(1 for r in log if 'cards' in r), 2)            # every card check is logged
         self.assertTrue((self.d / 'logs' / 'contact-book.json').exists())
+
+    def test_unreadable_record_sends_nothing_and_is_kept(self):          # review r1 M1: fail closed
+        (self.d / 'logs' / 'contact-push.json').write_text('{broken', encoding='utf-8')
+        bk, clock, seen = self.run_once({'customers': {}}, agents())
+        self.assertEqual(seen, [])
+        self.assertEqual((self.d / 'logs' / 'contact-push.json').read_text(encoding='utf-8'), '{broken')
 
     def test_off_switch_sends_nothing(self):
         bk, clock, seen = self.run_once({'customers': {}}, agents(), off=True)

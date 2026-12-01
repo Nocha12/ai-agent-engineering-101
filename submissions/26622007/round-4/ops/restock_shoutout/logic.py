@@ -1404,6 +1404,7 @@ def notice_text(key, sku_name, st, ptext, why='waited', shown=None):
 # second no on the same item closes politely with the consent line (A2); the item is not pushed a third time.
 PERSUADE_TTL = 3 * 86400     # a re-offer is remembered this long per customer and SKU (no second push in that time)
 PERSUADE_CUT = 0.92          # a price re-offer: this share of the price said, never under the goal floor
+ANON_PERSUADE_TTL = 2 * 3600                    # an anonymous customer: one re-offer per conversation (or per 2 h when none)
 DECLINE_WORDS = (
     ('price', ('가격', '비싸', '비싼', '부담', '예상보다 높', '예산', '깎', '싸게', '저렴')),
     ('qty', ('너무 많', '많아서', '많고', '많아요', '많네', '양이 많', '대용량', '둘이 먹기', '혼자 먹기', '소포장', '소량',
@@ -1548,7 +1549,7 @@ def persuade_hint(plan):
     if plan.get('offer'):
         says.append(f"{it['name']} {plan['offer']['grade']}등급을 {plan['offer']['price']:,}크레딧으로 다시 드릴 수 있어요.")
     elif 'price' in plan['reasons'] and plan.get('at_floor'):
-        says.append(f"{it['name']}은 지금 값({it['price']:,}크레딧)이 저희가 남기는 가장 낮은 값이에요.")
+        says.append(f"{it['name']} 지금 값 {it['price']:,}크레딧이 저희가 남기는 가장 낮은 값이에요.")
     if 'qty' in plan['reasons']:
         if it.get('until') and (it.get('hours_left') or 0) >= 72:
             says.append(f"{it['until']}까지라 나눠 드셔도 넉넉해요.")
@@ -1584,11 +1585,19 @@ def _declined(args, kit, s, now, key, c):
         return {'ok': False, 'error': 'sku is required (the item the customer turned down)'}
     reasons = decline_reasons(args.get('last_message'), args.get('reason'))
     said = args.get('price') if type(args.get('price')) is int else None
-    mem = {}
     if c is not None:
         mem = c.setdefault('persuaded', {})
-        for k in [k for k, v in mem.items() if not isinstance(v, dict) or now - _num(v.get('ts')) >= PERSUADE_TTL]:
-            mem.pop(k, None)
+        ttl = PERSUADE_TTL
+    else:                                               # anonymous (review r1 I1): kept per conversation, shortly
+        anon = s.get('anon_persuaded') if isinstance(s.get('anon_persuaded'), dict) else {}
+        s['anon_persuaded'] = anon
+        for k in [k for k, v in anon.items() if not isinstance(v, dict) or not v or
+                  all(not isinstance(x, dict) or now - _num(x.get('ts')) >= ANON_PERSUADE_TTL for x in v.values())]:
+            anon.pop(k, None)
+        mem = anon.setdefault(str(args.get('task') or args.get('conversation') or '-')[:80], {})
+        ttl = ANON_PERSUADE_TTL
+    for k in [k for k, v in mem.items() if not isinstance(v, dict) or now - _num(v.get('ts')) >= ttl]:
+        mem.pop(k, None)
     done = mem.get(sku)
     if done:                                            # the second no on this item: close, ask consent once
         first_close = not done.get('closed')
@@ -1602,7 +1611,7 @@ def _declined(args, kit, s, now, key, c):
     past = list(((c or {}).get('buys') or {}).keys()) if c is not None else []
     plan = persuade_plan(kit, inv, sku, str(args.get('unit') or ''), said, reasons, now, past)
     hint = persuade_hint(plan)
-    if c is not None:
+    if True:                                            # named or anonymous: the second no closes
         mem[sku] = {'ts': now, 'reasons': reasons, 'name': (plan.get('item') or {}).get('name'),
                     'offer': (plan.get('offer') or {}).get('price')}
     _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'reoffer' if hint else 'nothing',
@@ -1643,7 +1652,7 @@ def run(args, kit):
 
 
 def _op(op, args, kit, s, now, w=None):
-    if op == 'declined':                              # anonymous customers too (nothing is kept for them)
+    if op == 'declined':                              # anonymous customers too (kept per conversation for ANON_PERSUADE_TTL)
         dkey = customer_key(args.get('customer'))
         return _declined(args, kit, s, now, dkey, _cust(s, dkey) if dkey else None)
     if op in ('want', 'bought', 'opt_out', 'notice', 'contact', 'consent', 'ask'):
@@ -1775,7 +1784,7 @@ def _op(op, args, kit, s, now, w=None):
         src = str(args.get('source') or 'chat')[:20]
         c['consent'] = {'ts': now, 'scope': 'restock|repurchase|discount', 'source': src}
         out = {'ok': True, 'customer': key, 'consent': True,
-               'say': '네, 고마워요. 들어오거나 다시 사실 때쯤 방문하실 때 먼저 알려 드릴게요. 그만 받으시려면 언제든 \'그만\'이라고 해 주세요.'}
+               'say': '네, 고마워요. 들어오거나 다시 사실 때가 되면, 다음에 들르실 때 먼저 알려 드릴게요. 그만 받으시려면 언제든 \'그만\'이라고 해 주세요.'}
         if sku and w is not None and isinstance(c['wants'].get(sku), dict):   # the sold-out item: on the list by name
             r = _op('contact', dict(args, contact=key), kit, s, now, w)
             out['waitlist'] = bool(r.get('saved'))

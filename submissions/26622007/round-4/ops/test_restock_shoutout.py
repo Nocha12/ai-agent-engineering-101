@@ -1057,14 +1057,21 @@ class Live(unittest.TestCase):
 
     def test_declined_anonymous_and_logged(self):
         self.shop()
-        d = self.call(op='declined', customer='a person in your app', sku='APPLE', last_message=self.RAW['f92a445a'])
+        d = self.call(op='declined', customer='a person in your app', sku='APPLE', last_message=self.RAW['f92a445a'], task='t1')
         self.assertTrue(d['persuade'], d)
+        d2 = self.call(op='declined', customer='a person in your app', sku='APPLE', last_message='그래도 비싸요', task='t1')
+        self.assertTrue(d2.get('close') and not d2['persuade'], d2)       # review r1 I1: the second no closes, no new cut
+        self.assertNotIn('offer', d2)
+        d3 = self.call(op='declined', customer='a person in your app', sku='APPLE', last_message='비싸요', task='t2')
+        self.assertTrue(d3['persuade'], d3)                                # another conversation: its own one re-offer
+        self.assertTrue(self.call(op='declined', customer='a person in your app', sku='APPLE', last_message='비싸요')['persuade'])
+        self.assertTrue(self.call(op='declined', customer='a person in your app', sku='APPLE', last_message='비싸요').get('close'))   # no task: shared
         self.assertFalse(self.call(op='declined', customer='x', last_message='비싸요')['ok'])   # no sku
         self.sale('o9')
         self.decline('f92a445a', 'APPLE', 'a1', 23381, customer='산손님-0004')
         self.call(op='bought', customer='산손님-0004', sku='APPLE', name='사과5kg', order='o9')
         rows = [json.loads(l) for l in Path('logs/persuade.jsonl').read_text(encoding='utf-8').splitlines()]
-        self.assertEqual([r['step'] for r in rows], ['reoffer', 'reoffer', 'sold'])
+        self.assertEqual([r['step'] for r in rows], ['reoffer', 'close', 'reoffer', 'reoffer', 'close', 'reoffer', 'sold'])
         self.assertEqual(rows[-1]['customer'], '산손님-0004')
 
 

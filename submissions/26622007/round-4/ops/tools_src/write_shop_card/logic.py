@@ -690,8 +690,10 @@ def stock_line(stock,inv,lim=1400,now=None,qpath=None):
     left=len(parts)-shown
     return (text+'크레딧'+(f' 외 {left}종(문의 주세요)' if left else ''),shown,left),None
 CORE_WORDS=('쌀','계란','김치','취나물','둥굴레차','고등어','시금치','부추','쌈채소','두부','삼겹살')   # D (12/01): core items first on the card
+CORE_NOT=('국수','떡','과자','크기','라면','빵','칩','스낵','소스','양념')   # 쌀국수·찹쌀떡·(계란크기) are not the core item (review r1 M4)
 def core_rank(name):
     n=str(name)
+    if any(w in n for w in CORE_NOT): return len(CORE_WORDS)
     return next((i for i,w in enumerate(CORE_WORDS) if w in n),len(CORE_WORDS))
 def run(args,kit):
     desc=DESC; note=None; shown=left=0; stock=args.get('stock')
