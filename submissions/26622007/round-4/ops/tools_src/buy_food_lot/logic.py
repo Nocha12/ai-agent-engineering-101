@@ -55,6 +55,13 @@ SALE_HOURS = {'A': 0.7, 'B': 1.3, 'C': 7.3}   # our median hours from purchase t
 C_RATIO = 0.73                                # our C median / our B median, median over the 12 SKUs with 3+ of each
 SALES_PATH = 'logs/sales.jsonl'               # our sales (sku, grade, amount, ts)
 OWN_RECENT_H, OWN_MIN = 24, 3                 # our last 24 h of a grade when 3+, else the whole round when 3+
+# pending-1240 (12/02 12:40 check, 실큰두부 G5c96ee78): 12 of 14 quotes 10:05-12:42 were refused by the break-even
+# ceiling while the expected B price was 3,254-3,449 (the 24 h median, held down by the morning's 3,156-3,349) and every
+# B unit since 08:32 sold at 3,550 (8 of 8), the 6 bought sold inside an hour. The price now follows our latest sales:
+# the median of the last OWN_LAST sales of the grade in the last 24 h (3+), and that recent price is what our units
+# really fetched, so the market median no longer caps it (the whole-round fallback stays capped). An A unit is never
+# expected under our recent B price. The profit line (#14522 PROFIT_MIN, PROFIT_RATE) is unchanged: only the price.
+OWN_LAST = 5
 # owner-0910 (12/1): a SKU with no market median was priced at list x 0.6 alone. 볼락 G65152ab6 (list 27,900, no market
 # sale): after the first unit expired unsold (11/30 15:18) two more lots were bought at 19:03 and 23:05; 5 bought, 0 sold,
 # 46,961 lost. Its expected sale price now counts what our units of it brought (sold: the amount, expired unsold: 0),
@@ -242,8 +249,9 @@ def _num(x):
 
 
 def own_prices(sku, now):
-    """{grade: median amount} of our own sales of the SKU (last OWN_RECENT_H h when OWN_MIN or more, else the whole
-    round when OWN_MIN or more). {} when the file cannot be read: then the market median (x C_RATIO for C) is used.
+    """{grade: (median amount, recent)} of our own sales of the SKU: the median of the last OWN_LAST of the last
+    OWN_RECENT_H h when OWN_MIN or more there (recent True), else of the whole round when OWN_MIN or more (recent
+    False). {} when the file cannot be read: then the market median (x C_RATIO for C) is used.
     A unit written twice (a correction row) counts once, the later row (review r1 M1)."""
     by_unit = {}
     try:
@@ -270,10 +278,11 @@ def own_prices(sku, now):
         seen.setdefault(grade, []).append((ts, amount))
     out = {}
     for grade, rows in seen.items():
-        recent = [a for t, a in rows if now - t <= OWN_RECENT_H * 3600]
-        pick = recent if len(recent) >= OWN_MIN else [a for _, a in rows]
-        if len(pick) >= OWN_MIN:
-            out[grade] = statistics.median(pick)
+        recent = [a for t, a in sorted(rows) if now - t <= OWN_RECENT_H * 3600]
+        if len(recent) >= OWN_MIN:                      # pending-1240: the latest sales, not capped by the market
+            out[grade] = (statistics.median(recent[-OWN_LAST:]), True)
+        elif len(rows) >= OWN_MIN:
+            out[grade] = (statistics.median([a for _, a in rows]), False)
     return out
 
 
@@ -324,8 +333,9 @@ def no_median_base(sku, list_base, now):
 def expected_sells(sku, units, now, shelf, base):
     """Expected sale price of each unit: the grade it will have SALE_HOURS (of its grade now) from now. Its grade now is
     the worse of the quote's grade and the one its share of shelf life left gives; the quote's grade alone when the shelf
-    life or expiry is unknown (B when both are). Our own median for that SKU and grade when we
-    have one, never above `base` (the market median, or list x 0.6); without one, base, x C_RATIO for C."""
+    life or expiry is unknown (B when both are). Our own price for that SKU and grade when we have one (own_prices):
+    a recent one as it is, a whole-round one never above `base` (the market median, or list x 0.6); without one, base,
+    x C_RATIO for C. An A unit is never under our recent B price (pending-1240)."""
     own, out = None, []
     for u in units:
         grade = u.get('grade') if u.get('grade') in ('A', 'B', 'C') else None
@@ -337,8 +347,12 @@ def expected_sells(sku, units, now, shelf, base):
         grade = grade or 'B'
         if own is None:
             own = own_prices(sku, now)
-        price = own.get(grade)
-        out.append(min(base, price) if price is not None else base * (C_RATIO if grade == 'C' else 1))
+        price, recent = own.get(grade) or (None, False)
+        sell = (price if recent else min(base, price)) if price is not None else base * (C_RATIO if grade == 'C' else 1)
+        b_price, b_recent = own.get('B') or (None, False)
+        if grade == 'A' and b_recent:
+            sell = max(sell, b_price)
+        out.append(sell)
         _basis.setdefault('grades', []).append(grade)
     return out
 

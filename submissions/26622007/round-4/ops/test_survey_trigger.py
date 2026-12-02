@@ -180,7 +180,7 @@ class Reply(unittest.TestCase):
         # review I2: a stock answer in a new conversation before its checkout gets nothing
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '두부 B등급 3,200크레딧 있어요.', '두부 있어요?', T0))
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '두부 있어요.', '', T0, had_checkout=lambda: False))
-        got = st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '두부 B 결제서예요.', '두부 주세요', T0, checkout_now=True)
+        got = st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '네, 고마워요.', '결제했어요', T0, had_checkout=lambda: True)
         self.assertEqual(got[0], '\n\n' + st.SURVEY_Q)
         self.assertEqual((got[1]['kind'], got[1]['ref'], got[1]['channel']), ('산', 'sale:o1', 'next_reply'))  # '산' first
         self.assertEqual(self.log(), [])                                  # 12/02: nothing until the reply went
@@ -214,11 +214,27 @@ class Reply(unittest.TestCase):
             self.assertIsNone(st.take_for_reply(self.d, FROM % who, 't9', '네', '', T0, checkout_now=True), who)
         self.assertIsNone(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '이제 그만 보내세요', T0, checkout_now=True))   # its own stop
         self.assertIsNone(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네 ' + st.SURVEY_Q, '', T0, checkout_now=True))    # already there
-        self.assertTrue(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '고마워요', T0, checkout_now=True))
+        self.assertTrue(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '고마워요', T0, had_checkout=lambda: True))
         with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
             f.write('{broken')
         self.pend({'ref': 'sale:o5', 'kind': '산', 'customer': '정씨-0005', 'conversation': 't5', 'ts': T0 - 600})
         self.assertIsNone(st.take_for_reply(self.d, FROM % '정씨-0005', 't5', '네', '', T0, checkout_now=True))   # opt_out unreadable
+
+    def test_bought_ask_only_at_the_payment_never_with_the_next_checkout(self):
+        """pending-1240 (12/02): 8 of 8 '산' asks went 17-283 min after the sale in the reply carrying the next checkout,
+        0 answered; 김진자 08:38 크리넥스 sale, asked 12:02 with a 김 checkout, her no to the 김 recorded as '안 산'."""
+        self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김진자-7fe0', 'conversation': 't-a', 'ts': T0 - 3 * 3600 - 24 * 60},
+                  {'ref': 'sale:o2', 'kind': '산', 'customer': '여규민-323e', 'conversation': 't-b', 'ts': T0 - 23 * 60},
+                  {'ref': 'sale:o3', 'kind': '산', 'customer': '간경자-6a3b', 'conversation': 't-c', 'ts': T0 - st.SALE_REPLY_TTL},
+                  {'ref': 'lost:o4', 'kind': '안 산', 'customer': '한씨-0003', 'conversation': 't-d', 'ts': T0 - 600})
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김진자-7fe0', 't-n', '김 C 결제서예요.', '김 주세요', T0, checkout_now=True))
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김진자-7fe0', 't-a', '네', '고마워요', T0))   # 3 h on: not the payment
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '여규민-323e', 't-n', '두부 B 결제서예요.', '두부 주세요', T0, checkout_now=True))
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '간경자-6a3b', 't-c', '네', '잘 받았어요', T0))   # 30 min: over
+        got = st.take_for_reply(self.d, FROM % '여규민-323e', 't-b', '네, 고마워요.', '결제했어요', T0)    # 23 min, no checkout
+        self.assertEqual((got[1]['kind'], got[1]['ref']), ('산', 'sale:o2'))
+        got = st.take_for_reply(self.d, FROM % '한씨-0003', 't-n', '두부 B 결제서예요.', '두부 주세요', T0, checkout_now=True)
+        self.assertEqual(got[1]['kind'], '안 산')                          # the other kinds: as before
 
     def test_anonymous_only_in_its_own_conversation_app_guest_never(self):
         self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': None, 'conversation': 't-anon', 'ts': T0 - 600})

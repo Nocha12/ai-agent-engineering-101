@@ -1169,6 +1169,25 @@ class Live(unittest.TestCase):
         n = self.call(op='survey', customer='윤씨', kind='안 산', answer='그만큼 싸서 좋아요')    # review N1: not a stop
         self.assertNotIn('opt_out', n)
 
+    def test_survey_answer_is_the_answer_to_the_ask_that_went(self):
+        """pending-1240 (12/02 김진자-7fe0): the '산' ask of the 08:38 크리넥스 sale went at 12:02 with a 김 checkout; the
+        model recorded her no to the 김 as '안 산', sku 김. Inside 2 h of an ask the ask's kind, ref and asked_ts are kept;
+        what the model said stays beside it. An answer long after the ask keeps the model's kind as before."""
+        path = Path('logs/survey.test.jsonl' if self.kit.testing else 'logs/survey.jsonl')
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': T0 - 31, 'status': 'asked', 'customer': '김진자-7fe0', 'kind': '산', 'sku': 'TISSUE',
+                                'channel': 'next_reply', 'ref': 'sale:o-2c13'}, ensure_ascii=False) + '\n')
+        a = self.call(op='survey', customer='김진자-7fe0', kind='안 산', sku='GIM', item='김 24봉',
+                      good='재고 없는 것도 솔직히 알려주신 건 좋네요.', bad='김이 비싸요', answer='솔직해서 좋네요. 김이 비싸요.')
+        self.assertTrue(a['ok'], a)
+        last = self.survey_rows()[-1]
+        self.assertEqual((last['kind'], last['ref'], last['asked_ts'], last['said_kind'], last['sku'], last['ask_sku']),
+                         ('산', 'sale:o-2c13', T0 - 31, '안 산', 'GIM', 'TISSUE'))
+        self.at(T0 + 3 * 3600)
+        b = self.call(op='survey', customer='김진자-7fe0', kind='안 산', sku='GIM', answer='김은 비싸요')
+        last = self.survey_rows()[-1]
+        self.assertEqual((last['kind'], 'ref' in last, 'said_kind' in last), ('안 산', False, False))
+
     def test_price_offer_never_under_the_floor_and_none_on_clearance(self):
         self.shop()
         fl = self.floor(18000)

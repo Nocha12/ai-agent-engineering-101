@@ -313,18 +313,50 @@ class BuyPriceKnowsGradeAndTimeLeft(unittest.TestCase):
         self.assertAlmostEqual(sells[0], self.item[5] * self.g['C_RATIO'])
         self.assertEqual(sells[1], self.item[5])
 
-    def test_our_own_grade_sales_set_the_price_never_above_the_market(self):
+    def test_our_own_grade_sales_set_the_price_old_ones_never_above_the_market(self):
         import json, time
         now = time.time()
         med = self.item[5]
         with open(self.sales, 'w', encoding='utf-8') as f:
             for p in (med * 0.4, med * 0.5, med * 0.6):                  # our C sold at about half the median
                 f.write(json.dumps({'ts': now - 3 * self.H, 'sku': self.sku, 'grade': 'C', 'amount': int(p)}) + '\n')
-            for p in (med * 2, med * 2, med * 2):                        # our A sold dear: the market median stays the top
-                f.write(json.dumps({'ts': now - 3 * self.H, 'sku': self.sku, 'grade': 'A', 'amount': int(p)}) + '\n')
+            for p in (med * 2, med * 2, med * 2):                        # our A sold dear 2 days ago: the median stays the top
+                f.write(json.dumps({'ts': now - 48 * self.H, 'sku': self.sku, 'grade': 'A', 'amount': int(p)}) + '\n')
         sells = self.g['expected_sells'](self.sku, [self.unit(0.3, now), self.unit(0.95, now)], now, self.item[3], med)
         self.assertEqual(sells[0], int(med * 0.5))
         self.assertEqual(sells[1], med)
+
+    def test_recent_sales_set_the_price_above_the_market_latest_first(self):
+        """pending-1240 (12/02 실큰두부): B sold 3,156-3,349 in the morning, then 3,550 x 8 from 08:32; the expected B price
+        was the 24 h median 3,449.5 under the market's 3,538 and 12 of 14 quotes were refused. The last 5 of the day count,
+        above the market median too; an A unit with too few A sales is never under that B price."""
+        import json, time
+        now = time.time()
+        med = self.item[5]
+        hi = int(med * 1.2)
+        rows = [(9 - i, int(med * 0.85)) for i in range(6)] + [(3 - i * 0.2, hi) for i in range(8)]
+        with open(self.sales, 'w', encoding='utf-8') as f:
+            for i, (h, a) in enumerate(rows):
+                f.write(json.dumps({'ts': now - h * self.H, 'sku': self.sku, 'grade': 'B', 'amount': a, 'unit': 'b%d' % i}) + '\n')
+            f.write(json.dumps({'ts': now - 1 * self.H, 'sku': self.sku, 'grade': 'A', 'amount': int(med * 1.5), 'unit': 'a1'}) + '\n')
+        b = {'expires_at': now + self.item[3] * 0.7 * self.H, 'grade': 'B'}
+        a = self.unit(0.95, now)
+        sells = self.g['expected_sells'](self.sku, [b, a], now, self.item[3], med)
+        self.assertEqual(sells, [hi, hi])                # B: the last 5 (all hi), not capped; A (1 sale): not under B
+        hi_ceiling, _ = self.ceiling([b], now)
+        open(self.sales, 'w').close()
+        base_ceiling, _ = self.ceiling([b], now)
+        self.assertGreater(hi_ceiling, base_ceiling)    # the ceiling follows; the profit line itself is the same code
+
+    def test_two_recent_sales_are_not_enough(self):
+        import json, time
+        now = time.time()
+        med = self.item[5]
+        with open(self.sales, 'w', encoding='utf-8') as f:
+            for i in range(2):
+                f.write(json.dumps({'ts': now - self.H, 'sku': self.sku, 'grade': 'B', 'amount': med * 3, 'unit': 'n%d' % i}) + '\n')
+        b = {'expires_at': now + self.item[3] * 0.7 * self.H, 'grade': 'B'}
+        self.assertEqual(self.g['expected_sells'](self.sku, [b, self.unit(0.95, now)], now, self.item[3], med), [med, med])
 
     def test_whole_round_when_the_last_day_is_thin_and_rows_are_checked(self):
         import json, time
