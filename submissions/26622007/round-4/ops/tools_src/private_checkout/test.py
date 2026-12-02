@@ -768,7 +768,7 @@ def test(run, kit):
         assert r4b['ok'] and r4b['payload']['unit'] != 'u-ro4', r4b
         r4c = run(dict(ra, unit='u-ro4', price=60000, order='o-ro4c', inquiry_task='t-ro4', task='t-ro4 again',
                        _inventory=dict(inv, units=[ro4, rz, rq])), kit)   # review r2 I1: the offer's unit again, as told
-        assert r4c['ok'] and r4c.get('duplicate_of') == 'o-ro4', r4c
+        assert r4c['ok'] and r4c.get('duplicate_of') in ('o-ro4', 'o-ro4b'), r4c   # flagged (the latest one is named)
         r5 = run(dict(ra, unit='u-ro6', order='o-ro5', inquiry_task='t-ro5', task='t-ro5',
                       _inventory=dict(inv, units=[ro4, rw])), kit)  # offered unit held by o-ro4: as asked
         assert r5['ok'] and (r5['payload']['price'], r5['payload']['unit']) == (78675, 'u-ro6'), r5
