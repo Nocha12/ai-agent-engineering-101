@@ -335,6 +335,14 @@ class Live(unittest.TestCase):
         self.assertIn('단골가 A등급 24,700크레딧', n['notice'])
         self.assertEqual(n['offers'][0]['price'], 24700)
         self.assertGreaterEqual(n['offers'][0]['price'], n['offers'][0]['floor'])
+        rows = [json.loads(l) for l in open('logs/regular-offers.test.jsonl' if self.kit.testing else 'logs/regular-offers.jsonl',
+                                            encoding='utf-8')]      # pending-1540: what private_checkout signs for 가씨
+        self.assertEqual([(r['customer'], r['sku'], r['grade'], r['price'], r['unit']) for r in rows],
+                         [('가씨', 'MILK', 'A', 24700, n['offers'][0]['unit'])])
+        self.assertEqual(rows[0]['ts'], int(self.clock[0]))
+        pc = self.ns['_checkout']()                              # the same row is the one private_checkout reads
+        self.assertEqual(pc['regular_offer_for'](self.kit, '가씨', 'MILK', 'A', self.clock[0])['price'], 24700)
+        self.assertIsNone(pc['regular_offer_for'](self.kit, '나씨', 'MILK', 'A', self.clock[0]))
         for other in ('사실', '다른 가게', '에서 사'):
             self.assertNotIn(other, n['notice'])
         self.assertIsNone(self.call(op='notice', customer='다씨')['notice'])     # no consent: nothing kept
