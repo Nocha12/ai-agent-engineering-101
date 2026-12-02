@@ -7,7 +7,8 @@ import time
 def logic_digest(jwt):
     return hashlib.sha256(jwt.encode()).hexdigest()
 
-FILES = ('logs/checkouts.test.jsonl', 'logs/sales.test.jsonl', 'logs/refunds.test.jsonl', 'logs/quotes.test.json')
+FILES = ('logs/checkouts.test.jsonl', 'logs/sales.test.jsonl', 'logs/refunds.test.jsonl', 'logs/quotes.test.json',
+         'logs/regular-offers.test.jsonl')
 
 
 def test(run, kit):
@@ -732,6 +733,75 @@ def test(run, kit):
             g['_http'] = http0
         oo = run.__globals__['_open_orders'](led_, '김경열-9143', 1796095130, 1796095174)
         assert [x['order'] for x in oo] == ['o-b62d9cd8a3b3'], oo
+        # pending-1540 (12/02 15:16 장정열 실큰두부: 단골가 3,370 named, another unit signed at 3,550): a regular price named
+        # to this buyer for the SKU and grade is the price signed; another unit only when its own floor allows it
+        tn = time.time()
+        ro = {'unit': 'u-ro1', 'sku': 'Gro', 'name': '두부', 'kind': 'food', 'cost': 45000, 'grade': 'B', 'expires_at': None,
+              'cert': {'unit': 'u-ro1', 'grade': 'B'}}
+        rx = dict(ro, unit='u-ro2', cost=59634, cert={'unit': 'u-ro2', 'grade': 'B'})       # floor 66,680
+        ry = dict(ro, unit='u-ro3', cost=59634, cert={'unit': 'u-ro3', 'grade': 'B'})
+        def offer(price, unit, ago=60, who='장정열-59c6', grade='B'):
+            with open('logs/regular-offers.test.jsonl', 'a', encoding='utf-8') as f:
+                f.write(json.dumps({'ts': int(tn - ago), 'customer': who, 'sku': 'Gro', 'unit': unit, 'grade': grade,
+                                    'price': price, 'floor': 0}) + '\n')
+        rinv = dict(inv, units=[ro, rx, ry])
+        ra = dict(a, unit='u-ro2', price=78675, buyer='장정열-59c6', _inventory=rinv)
+        offer(70000, 'u-ro1')
+        r1 = run(dict(ra, order='o-ro1', inquiry_task='t-ro1', task='t-ro1'), kit)
+        assert r1['ok'] and r1['payload']['price'] == 70000 and r1['payload']['unit'] == 'u-ro2', r1
+        assert '단골가 70,000' in json.dumps(r1, ensure_ascii=False), r1
+        r2 = run(dict(ra, order='o-ro2', inquiry_task='t-ro2', task='t-ro2', buyer='다른손님-0001'), kit)
+        assert r2['ok'] and r2['payload']['price'] == 78675 and 'regular_offer' not in json.dumps(r2), r2
+        r3 = run(dict(ra, order='o-ro3', inquiry_task='t-ro3', task='t-ro3', price=69000), kit)   # already under it
+        assert r3['ok'] and r3['payload']['price'] == 69000, r3
+        offer(60000, 'u-ro4')                                   # under the asked unit's floor: the offered unit is signed
+        ro4 = dict(ro, unit='u-ro4', cert={'unit': 'u-ro4', 'grade': 'B'})
+        rz = dict(rx, unit='u-ro5', cert={'unit': 'u-ro5', 'grade': 'B'})
+        rw = dict(rx, unit='u-ro6', cert={'unit': 'u-ro6', 'grade': 'B'})
+        r4 = run(dict(ra, unit='u-ro5', order='o-ro4', inquiry_task='t-ro4', task='t-ro4',
+                      _inventory=dict(inv, units=[ro4, rz])), kit)
+        assert r4['ok'] and (r4['payload']['price'], r4['payload']['unit']) == (60000, 'u-ro4'), r4
+        assert 'u-ro5' in json.dumps(r4, ensure_ascii=False) and 'unit_floor' in json.dumps(r4), r4   # review r1 I1: said
+        rq = dict(rx, unit='u-ro8', cert={'unit': 'u-ro8', 'grade': 'B'})
+        r4b = run(dict(ra, unit='u-ro8', order='o-ro4b', inquiry_task='t-ro4', task='t-ro4',
+                       _inventory=dict(inv, units=[ro4, rz, rq])), kit)   # review r1 I1: the same inquiry's 2nd unit
+        assert r4b['ok'] and r4b['payload']['unit'] != 'u-ro4', r4b
+        r4c = run(dict(ra, unit='u-ro4', price=60000, order='o-ro4c', inquiry_task='t-ro4', task='t-ro4 again',
+                       _inventory=dict(inv, units=[ro4, rz, rq])), kit)   # review r2 I1: the offer's unit again, as told
+        assert r4c['ok'] and r4c.get('duplicate_of') in ('o-ro4', 'o-ro4b'), r4c   # flagged (the latest one is named)
+        r5 = run(dict(ra, unit='u-ro6', order='o-ro5', inquiry_task='t-ro5', task='t-ro5',
+                      _inventory=dict(inv, units=[ro4, rw])), kit)  # offered unit held by o-ro4: as asked
+        assert r5['ok'] and (r5['payload']['price'], r5['payload']['unit']) == (78675, 'u-ro6'), r5
+        rd = dict(rx, sku='Grd', unit='u-rd1', cert={'unit': 'u-rd1', 'grade': 'B'})    # review r3 M1: pins r2 I1
+        with open('logs/regular-offers.test.jsonl', 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': int(tn - 60), 'customer': '장정열-59c6', 'sku': 'Grd', 'unit': 'u-rd1', 'grade': 'B',
+                                'price': 70000, 'floor': 0}) + '\n')
+        d1 = run(dict(ra, unit='u-rd1', order='o-rd1', inquiry_task='t-rd', task='t-rd', _inventory=dict(inv, units=[rd])), kit)
+        d2 = run(dict(ra, unit='u-rd1', order='o-rd2', inquiry_task='t-rd', task='t-rd 2', _inventory=dict(inv, units=[rd])), kit)
+        assert d1['ok'] and d1['payload']['price'] == 70000 and 'duplicate_of' not in d1, d1
+        assert d2['ok'] and d2.get('duplicate_of') == 'o-rd1', d2                       # same unit, same inquiry: flagged
+        rs = dict(ro, unit='u-ro9', cert={'unit': 'u-ro9', 'grade': 'B'})            # review r1 M2: offered unit sold,
+        ra2 = dict(rx, unit='u-roa', cert={'unit': 'u-roa', 'grade': 'B'})           # another one whose floor allows it
+        r5b = run(dict(ra, unit='u-roa', order='o-ro5b', inquiry_task='t-ro5b', task='t-ro5b',
+                       _inventory=dict(inv, units=[rs, ra2])), kit)
+        assert r5b['ok'] and (r5b['payload']['price'], r5b['payload']['unit']) == (60000, 'u-ro9'), r5b
+        qp = 'logs/quotes.test.json'                                                  # review r1 M1: no quote stored
+        os.remove(qp)
+        rt = dict(ro, sku='Grq', unit='u-rq1', cert={'unit': 'u-rq1', 'grade': 'B'})
+        with open('logs/regular-offers.test.jsonl', 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': int(tn - 60), 'customer': '장정열-59c6', 'sku': 'Grq', 'unit': 'u-rq1', 'grade': 'B',
+                                'price': 61000, 'floor': 0}) + '\n')
+        r5c = run(dict(ra, unit='u-rq1', order='o-ro5c', inquiry_task='t-ro5c', task='t-ro5c',
+                       _inventory=dict(inv, units=[rt])), kit)
+        assert r5c['ok'] and r5c['payload']['price'] == 61000, r5c
+        assert 'Grq' not in (open(qp, encoding='utf-8').read() if os.path.exists(qp) else ''), 'regular price stored as quote'
+        os.remove('logs/regular-offers.test.jsonl')
+        offer(70000, 'u-ro1', ago=3 * 3600)                     # older than OFFER_TTL
+        offer(70000, 'u-ro1', grade='A')                        # another grade
+        rv = dict(rx, unit='u-ro7', cert={'unit': 'u-ro7', 'grade': 'B'})
+        r6 = run(dict(ra, unit='u-ro7', order='o-ro6', inquiry_task='t-ro6', task='t-ro6',
+                      _inventory=dict(inv, units=[rv])), kit)
+        assert r6['ok'] and r6['payload']['price'] == 78675, r6
         return 'ok'
     finally:
         for f in FILES:

@@ -45,7 +45,7 @@ TOOLS = {
         '거절됩니다(already_paid). '
         'price를 빼면 그 품목·등급 안내가(check_item_inventory의 price)로 냅니다. 처음 낸 가격이 안내가가 되고, 결과 quote가 안내가입니다. '
         '떨이(기한 임박) unit은 price를 빼면 떨이가로 내고, 하한도 남은 시간만큼 낮아 원가 아래로 낼 수 있습니다(결과 clearance).',
-        {'network': [MARKET, RPC], 'write': w('logs/checkouts.jsonl', 'logs/sales.jsonl') + ['logs/refunds.test.jsonl'] + ['logs/quotes.json', 'logs/quotes.json.tmp', 'logs/quotes.test.json', 'logs/quotes.test.json.tmp'],
+        {'network': [MARKET, RPC], 'write': w('logs/checkouts.jsonl', 'logs/sales.jsonl') + ['logs/refunds.test.jsonl', 'logs/regular-offers.test.jsonl'] + ['logs/quotes.json', 'logs/quotes.json.tmp', 'logs/quotes.test.json', 'logs/quotes.test.json.tmp'],
          'identity': ['shop'],
          'wallet': ['sign_jwt'], 'timeout': 90}),
     'buy_food_lot': (

@@ -2,6 +2,9 @@ import json, re, time
 
 KNOWN = ['호칭', '구매·흥정 이력', '선호 품목', '가격 민감도', '개인 맥락', '불만·환불', '고정 정보']
 FIXED = ['사는 동네', '최근 산 품목', '오늘 정보', '확인 시각']
+# pending-1540 (12/02 15:40 check): get names the 개인 맥락 list '개인 맥락 키워드' and update refused that name (477 times
+# in the round, 18 between 12:40 and 15:40; the model then wrote again as '개인 맥락'). update takes get's name as well.
+ALIAS = {'개인 맥락 키워드': '개인 맥락'}
 
 APP = 'a person in your app'
 APP_GUEST = ('앱(미니앱) 손님입니다. 손님 기록(customer_memory update)은 남기지 않고 이렇게 응대합니다. '
@@ -151,6 +154,15 @@ def run(args, kit):
     fields = args.get('fields') or {}
     if not isinstance(fields, dict):
         return {'error':'fields must be an object', 'known_fields':KNOWN}
+    merged = {}
+    for k, v in fields.items():                       # an alias and its field in one call: both values are kept
+        k = ALIAS.get(k, k)
+        if k in merged and k in ('개인 맥락', '불만·환불'):
+            a, b = merged[k], v
+            merged[k] = (a if isinstance(a, list) else [a]) + (b if isinstance(b, list) else [b])
+        else:
+            merged[k] = v
+    fields = merged
     unknown = [k for k in fields if k not in KNOWN]
     if unknown:
         return {'error':'unknown field', 'unknown':unknown, 'known_fields':KNOWN}
@@ -161,7 +173,10 @@ def run(args, kit):
             rec['고정 정보'] = {k:(old.get(k) if empty(value.get(k, [] if k == '최근 산 품목' else '')) and k in old else value.get(k, [] if k == '최근 산 품목' else '')) for k in FIXED}
         elif field in ('개인 맥락','불만·환불'):
             old = rec.get(field) if isinstance(rec.get(field),list) else []
-            rec[field] = (old + clean_speech(value))[-5:]
+            new = clean_speech(value)
+            if field == '개인 맥락':                  # 1540 review M4: get echoes these back (a complaint again still counts)
+                new = [x for x in new if x not in old]
+            rec[field] = (old + new)[-5:]
         elif field == '선호 품목':
             old = rec.get(field) if isinstance(rec.get(field),list) else []
             vals = value if isinstance(value,list) else [value]

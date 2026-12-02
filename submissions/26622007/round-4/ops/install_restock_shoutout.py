@@ -22,7 +22,8 @@ DESCRIPTION = ('품절로 못 산 손님·단골을 기억했다가 실제로 �
 PERMISSION = {'network': ['market.ourolabs.ai'], 'write': ['shoutout.json', 'shoutout.json.tmp', 'shoutout.test.json', 'shoutout.test.json.tmp',
                         'waitlist.json', 'waitlist.json.tmp', 'waitlist.test.json', 'waitlist.test.json.tmp', 'logs/lost_deals.jsonl', 'logs/lost_deals.test.jsonl',
                         'logs/quotes.json', 'logs/quotes.json.tmp', 'logs/quotes.test.json', 'logs/quotes.test.json.tmp',
-                        'logs/persuade.jsonl', 'logs/persuade.test.jsonl', 'logs/survey.jsonl', 'logs/survey.test.jsonl'],
+                        'logs/persuade.jsonl', 'logs/persuade.test.jsonl', 'logs/survey.jsonl', 'logs/survey.test.jsonl',
+                        'logs/regular-offers.jsonl', 'logs/regular-offers.test.jsonl'],
               'identity': ['shop'], 'timeout': 30}
 
 

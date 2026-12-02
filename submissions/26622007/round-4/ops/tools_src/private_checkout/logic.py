@@ -63,6 +63,13 @@ HOLD = 300                   # an open checkout keeps its unit for 5 minutes (�
 REISSUE_SPAN = 900           # one inquiry's back-to-back reissues of a unit stop sparing it its own hold after 15 min
 MAX_WARRANTY = 72
 LOG = 'logs/checkouts.jsonl'
+# pending-1540 (12/02 15:16 장정열-59c6): restock_shoutout notice told the customer "단골가 B등급 3,370" for 실큰두부 and the
+# same reply carried a checkout for another unit of it at 3,550 (paid at 3,550). A regular price the shop named to this
+# buyer (logs/regular-offers.jsonl, written by that notice) for this SKU and grade within OFFER_TTL is the price signed
+# when the asked or shown price is higher; it was worked out above that unit's floor, so another unit is used only
+# when its own floor allows it. Not a new block: nothing is refused for it.
+OFFERS = 'logs/regular-offers.jsonl'
+OFFER_TTL = 2 * 3600
 # W-20261201-1250 (12/1 12:18:50 김경열-9143 62e52c37, 2,159): the customer paid the checkout (tx mined 12:19:13, its
 # market order o-b62d9cd8a3b3 open since 12:19:12), said "Maroo에서 오류" at 12:19:21, and a -2 checkout for the same unit
 # went out at 12:19:34; the customer paid that too and the first payment had to be refunded. 대표님 12:54: the model
@@ -337,6 +344,19 @@ def _lines(path):
 def _log(kit, line):
     with open(_p(kit, LOG), 'a', encoding='utf-8') as f:
         f.write(json.dumps(line, ensure_ascii=False, separators=(',', ':')) + '\n')
+
+
+def regular_offer_for(kit, buyer, sku, grade, now):
+    """The last regular price named to this buyer for this SKU and grade in OFFER_TTL ({ts, unit, price, ...}), or None."""
+    if not isinstance(buyer, str) or not buyer:
+        return None
+    for r in reversed(_lines(_p(kit, OFFERS))):
+        if not 0 <= now - (r.get('ts') or 0) < OFFER_TTL:
+            continue
+        if r.get('customer') == buyer[:60] and r.get('sku') == sku and str(r.get('grade')) == str(grade) \
+                and type(r.get('price')) is int and r['price'] > 0:
+            return r
+    return None
 
 
 def inventory(kit, args):
@@ -916,7 +936,31 @@ def _create(args, kit, box):
                     'error': '이 품목·등급 안내가가 아직 없습니다. 가격을 정해 price로 넘기거나 check_item_inventory {sku, quote}로 먼저 정합니다'}
         price = shown
     kept = kept if kept is not None and price == kept['price'] and asked is None else None
-    moved = None
+    reg = regular_offer_for(kit, args.get('buyer'), sku, grade, now) if not cl and cash is None else None
+    reg_moved = None
+    if reg is not None and price > reg['price']:      # pending-1540: the regular price named to this buyer
+        if reg['price'] >= low:
+            price = reg['price']
+        else:                                        # under this unit's floor: a unit whose own floor allows it, the
+            # offered one first (review r1 M2: any of the SKU and grade), never one with a live checkout of anyone,
+            # this inquiry's too (review r1 I1: two creates must not land on one unit), never clearance or cash-out
+            def fits_reg(x):
+                return isinstance(x, dict) and x.get('sku') == sku and x.get('grade') == grade \
+                    and unit_now(inv, x.get('unit')) and cert_grade(x.get('cert')) in (None, grade) \
+                    and x.get('unit') not in paid_units and unit_cash(qs, x, now) is None \
+                    and not _on_clear(x, shown, now) \
+                    and floor_price(_cost(x.get('cost')), bool(args.get('endgame')), x, now) <= reg['price'] \
+                    and not open_hold(kit, x.get('unit'), order, now)
+            regs = sorted((x for x in inv.get('units') or [] if fits_reg(x)),
+                          key=lambda x: (x.get('unit') != reg.get('unit'), _short(x, now), _hours_left(x, now) is None,
+                                         _hours_left(x, now) or 0, str(x.get('unit'))))
+            if regs:
+                reg_moved = {'unit': unit_id, 'floor': low}
+                u, unit_id, price = regs[0], regs[0].get('unit'), reg['price']
+                low = floor_price(_cost(u.get('cost')), bool(args.get('endgame')), u, now)
+        kept = None if price == reg['price'] else kept
+    reg = reg if reg is not None and price == reg['price'] else None
+    moved = reg_moved                                # review r1 I1: the reply is told the unit changed
     if price < low and not cl and cash is None:
         # owner-0910 D1 (김치 Gee21123c B: one unit at cost 7,816 lifted the whole grade to 9,105 and none sold): the
         # shown price now clears the grade's cheapest unit only. Under this unit's own floor, another unit of the same
@@ -956,7 +1000,8 @@ def _create(args, kit, box):
         closed = {r.get('digest_hex') for r in rows if r.get('event') in DEAD
                   or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}
         dup = next((r for r in reversed(rows) if r.get('event') == 'issued' and r.get('holder') == holder
-                    and r.get('sku') == sku and r.get('grade') == grade and r.get('unit') != unit_id
+                    and r.get('sku') == sku and r.get('grade') == grade
+                    and (r.get('unit') != unit_id or reg is not None)   # 1540 review r2 I1: an offer's unit twice
                     and r.get('order') != order and r.get('digest_hex') not in closed
                     and 0 <= now - (r.get('ts') or 0) < DUP_SPAN), None)   # another grade or item: a change, not a double
         # 11/26 20:40 930158ae: a second unit of the same item 11 s later. Not refused (two 판 asked at once, a
@@ -972,6 +1017,7 @@ def _create(args, kit, box):
                  and unit_now(inv, x.get('unit')) and x.get('sku') == u.get('sku') and x.get('grade') == grade
                  and (cert_grade(x.get('cert')) in (None, grade))
                  and price >= unit_floor(x, bool(args.get('endgame')), now, shown, unit_cash(qs, x, now))
+                 and not (reg is not None and (unit_cash(qs, x, now) is not None or _on_clear(x, shown, now)))   # 1540 M5
                  and x.get('unit') not in paid_units                                      # review-v2 I1
                  and not open_hold(kit, x.get('unit'), order, now, holder, rows)]
         # review floor-r2 I1: the shown price clears only the grade's cheapest unit now, so a stand-in is picked by the
@@ -1047,12 +1093,16 @@ def _create(args, kit, box):
     if kept is not None:                             # owner-0910 D2
         evidence['reissue'] = {'price': price, 'order': kept['order'],
                                'note': f'같은 문의에 낸 직전 결제서({kept["order"]})와 같은 {price:,}로 다시 냈습니다'}
+    if reg is not None and price == reg['price']:    # pending-1540
+        evidence['regular_offer'] = {'price': price, 'named_at': int(reg.get('ts') or 0),
+                                     'note': f'이 손님께 안내한 단골가 {price:,}크레딧으로 냈습니다'}
     if moved is not None:                            # owner-0910 D1
         evidence['unit_floor'] = dict(moved, note=(
             f'요청한 단위({moved["unit"]})는 원가가 높아 이 가격으로 낼 수 없어 같은 품목·등급의 {unit_id}로 냈습니다'
             if 'raised_from' not in moved else
             f'이 단위는 원가가 높아 안내가 {moved["raised_from"]:,}로 낼 수 없어 이 단위 하한 {price:,}로 냈습니다'))
-    if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear and kept is None:   # r1 I2
+    if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear and kept is None \
+            and reg is None:                         # r1 I2; pending-1540 review r1 M1: a regular price is never the quote
         try:                                         # the first price used becomes the shown price; never blocks
             # owner-0910 (12/1 01:54 단팥빵 G78043c87 B 8,175 stored as 7,573 under a stale A 7,464): a price that
             # quote_fit would cut to a higher grade's stored quote is not stored; this checkout keeps the agreed price
@@ -1065,7 +1115,8 @@ def _create(args, kit, box):
             pass
     if shown is not None:
         evidence['quote'] = shown
-        if shown != price and not cl and not cl0 and not auto_clear and kept is None and moved is None:
+        if shown != price and not cl and not cl0 and not auto_clear and kept is None and moved is None \
+                and 'regular_offer' not in evidence:
             evidence['quote_note'] = f'이 품목 {grade}등급 안내가는 {shown:,}입니다. 이번 결제서는 합의한 {price:,}로 냈고, 다음 안내는 {shown:,}로 합니다'
     if same:
         return dict({'ok': True, 'order': str(same.get('order')), 'checkout_jwt': jwt, 'checkout_hash': b64,

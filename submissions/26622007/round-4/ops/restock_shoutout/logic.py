@@ -1358,6 +1358,18 @@ def survey_mask(text, handles=()):
     return EMAIL.sub('[연락처]', PHONE.sub('[연락처]', t))
 
 
+def _offer_log(kit, now, key, o):
+    """pending-1540: the regular price named to a customer, for private_checkout (OFFER_TTL there). Never blocks."""
+    try:
+        path = 'logs/regular-offers.test.jsonl' if kit.testing else 'logs/regular-offers.jsonl'
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': int(now), 'customer': key, 'sku': o.get('sku'), 'unit': o.get('unit'),
+                                'grade': o.get('grade'), 'price': o.get('price'), 'floor': o.get('floor')},
+                               ensure_ascii=False) + '\n')
+    except (OSError, TypeError, ValueError):
+        pass
+
+
 def regular_offer(kit, inv, sku, now):
     """{unit, grade, price, floor} for one unit of this SKU at the regular price: REG_DISCOUNT under what the checkout
     signs for it now, never under the goal floor (cost + gas + fee + profit). Units on clearance or cash-out are left
@@ -2209,6 +2221,7 @@ def _op(op, args, kit, s, now, w=None):
                     texts.append(f"{who}, 지난번 {item} 떨어질 때쯤이라 하나 챙겨 뒀어요. 단골가 {o['grade']}등급 {o['price']:,}크레딧이에요. "
                                  "이런 안내를 그만 받으시려면 '그만'이라고 말씀해 주세요.")
                     offers.append(dict(o, sku=n.get('sku')))
+                    _offer_log(kit, now, key, offers[-1])   # pending-1540: private_checkout signs this price for them
                 else:
                     texts.append(f"{who}, 지난번 {item} 떨어질 때쯤이라 하나 챙겨 뒀어요. "
                                  "이런 안내를 그만 받으시려면 '그만'이라고 말씀해 주세요.")
@@ -2227,8 +2240,9 @@ def _op(op, args, kit, s, now, w=None):
                         _told(w, now, key, n.get('sku'), *mine)
         c['notices'] = keep
         return {'ok': True, 'customer': key, 'notice': ' '.join(texts) or None,
-                **({'offers': offers, 'offers_note': '첫 답에서 손님이 찾는 물건 결제서 다음에 offers의 unit·price로 private_checkout '
-                                                  'create 결제서를 함께 낸다(단골가, 하한 이상). 손님이 싫다면 다시 권하지 않는다'}
+                **({'offers': offers, 'offers_note': '손님이 찾는 물건이 offers의 품목·등급이면 그 결제서가 단골가로 나간다(private_checkout가 '
+                                                  '맞춘다. 답장 가격은 결제서 값 그대로). 다른 물건을 찾으면 그 결제서 다음에 offers의 '
+                                                  'unit·price로 결제서를 함께 낸다(하한 이상). 손님이 싫다면 다시 권하지 않는다'}
                    if offers else {})}
 
     return {'ok': False, 'error': 'op must be want, contact, bought, opt_out, consent, ask, restocked, announce, notice, due, stats or declined'}
