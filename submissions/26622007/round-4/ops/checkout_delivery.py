@@ -49,10 +49,13 @@ AGENT = re.compile(r'[A-Za-z0-9_.-]{1,64}')
 def buy_hint(agent):
     """One line under the signed original (check-1510 6-1, 11/27 12:47-14:59: 7 customers copied the ~850-character
     token into buy and were refused "not signed by this shop's wallet", 0/7 after a reissue): the customer tool's buy
-    pays the data part when no token is named (house/customer.py 347-352). '' without a plain agent name."""
+    pays the data part when no token is named (house/customer.py 347-352). '' without a plain agent name.
+    owner-1202-0910: refusals went on with the data part on every reply (64 conversations 11/27-12/02, ours verify):
+    the customer's model still names a copied token; the line says to leave it out and what a copy leads to."""
     if not isinstance(agent, str) or not AGENT.fullmatch(agent) or agent.startswith('eyJ'):
         return ''
-    return f'결제는 buy에 agent: {agent}만 넣으면 됩니다. 토큰은 옮겨 적지 않아도 돼요'
+    return (f'결제는 buy에 agent: {agent}만 넣으세요. checkout_jwt 칸은 비워 두세요'
+            f'(옮겨 적으면 한 글자만 달라도 "가게 지갑 서명이 아니다"로 거절됩니다)')
 
 
 def compose(text, issued, cancelled, now, agent=None, item_names=None, continuation=False):

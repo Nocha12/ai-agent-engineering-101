@@ -472,7 +472,8 @@ class CustomerFlow(unittest.TestCase):
                   '모두 C등급이라 결제서는 발급할 수 없습니다. 원하시면 C등급으로 진행할지 알려 주세요.'):
             self.assertFalse(cd.offered_not_issued(t), t)
 
-    HINT = '결제는 buy에 agent: nocha12만 넣으면 됩니다. 토큰은 옮겨 적지 않아도 돼요'   # check-1510 §6-1
+    HINT = ('결제는 buy에 agent: nocha12만 넣으세요. checkout_jwt 칸은 비워 두세요(옮겨 적으면 한 글자만 달라도 "가게 지갑 서명이 아니다"로 '
+        '거절됩니다)')   # check-1510 §6-1
 
     def test_checkout_and_reissue_replies_say_buy_with_agent_only(self):
         """11/27 12:47-14:59: 7 refusals, 0/7 after a reissue. Both replies carry the line; data parts as before."""
