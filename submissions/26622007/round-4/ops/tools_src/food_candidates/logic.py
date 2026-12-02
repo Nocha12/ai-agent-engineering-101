@@ -874,16 +874,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         one = bool(ow) and 2 * len(ow) >= len(aw1)      # review r3 M1 / r4 I2: after the merges, whatever the order
         bo = e.get('buy_options') or []
         mp = lambda o: multi_pack(str((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or ''))
-        if one and bo and mp(bo[0]):                    # review r5 I2: a single pack first when one is offered
-            k = next((i for i, o in enumerate(bo) if not mp(o)), None)
-            if k:
-                full = {f: bo[0].pop(f, None) for f in ('list_price', 'shelf_hours', 'pack_size')}
-                bo[0] = {f: v for f, v in bo[0].items() if v not in (None, 0)}
-                x = by_sku.get(bo[k].get('sku')) or {}
-                first = bo.pop(k)
-                first.update(name=str(x.get('name') or first.get('name'))[:60], list_price=x.get('list_price'),
-                             shelf_hours=x.get('shelf_hours'))
-                bo.insert(0, first)
+        # no re-rank here (review r6 I1): the group ranking keeps the item itself / must-spec first; marks only
         for o in bo:
             if one and mp(o):
                 o['multi_pack'] = True
