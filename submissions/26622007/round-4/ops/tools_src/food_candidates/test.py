@@ -119,6 +119,7 @@ def test(run, kit):
         _test_match_refuse_pack(g, K, now)
         _test_held(g, K, now)
         _test_plain_tofu(g, K, now)
+        _test_tofu_unit_1202(g, K, now)
         _test_ours(g, K, now)
         _test_margin_picks(g, K, now)
         _test_goods_pick(g, K, now)
@@ -444,8 +445,11 @@ def _test_match_refuse_pack(g, K, now):
     assert len(tofu) == 1 and tofu[0]['customers'] == 2, e
     opts = [o['sku'] for o in tofu[0]['buy_options']]
     assert sorted(opts[:2]) == ['G-silk', 'G-yeon'], tofu
-    assert opts[0] == 'G-yeon', tofu                                  # fewer other words first, as before
-    assert len(opts) == 3 and opts[2] == 'G54a4944b', tofu            # 떡볶이 still offered, after the 두부 names
+    assert opts[0] == 'G-silk', tofu                                  # '한 팩' asked: the 1팩 before the 5팩 (owner-1202-0910)
+    assert tofu[0]['buy_options'][1].get('multi_pack'), tofu
+    assert len(opts) == 3 and opts[2] in ('G54a4944b', 'G-chili'), tofu   # another food still offered, after the 두부 names
+    e = ask([row('김옥자-aa68', '보통 두부', '보통 두부 문의.')])['customer_asked_out_of_stock']
+    assert [o['sku'] for o in e[0]['buy_options']][:1] == ['G-yeon'], e   # no one-package word: fewer other words first
     e = ask([row('a', '작은 두부', '작은 두부 있나요')])['customer_asked_out_of_stock']
     assert e[0]['buy_options'][0]['sku'] in ('G-yeon', 'G-silk'), e
     e = ask([row('a', '보통맛 떡볶이', '보통맛 떡볶이 있나요')])['customer_asked_out_of_stock']   # 떡볶이 asked: 떡볶이 first
@@ -487,7 +491,11 @@ def _test_plain_tofu(g, K, now):
     assert {'G-pl1', 'G-pl2'} & {o['sku'] for o in e[0]['buy_options'][1:]}, e    # the other plain tofu still offered
     e = ask([row('d', '부침두부')], LIVE + PLAIN)
     assert e[0]['buy_options'][0]['sku'] == 'G-pl1', e
-    e = ask(plain, LIVE)                                                  # today's catalog: 연두부 first, as before
+    e = ask(plain, LIVE)                                                  # today's catalog, a '한 팩' among the asks:
+    o = e[0]['buy_options']                                               # the 1팩 first, the 5팩 marked (owner-1202-0910)
+    assert o[0]['sku'] == 'G5c96ee78' and 'multi_pack' not in o[0], e
+    assert any(x['sku'] == 'Gd0204ca5' and x.get('multi_pack') for x in o), e
+    e = ask([row('a', '일반 두부'), row('c', '두부')], LIVE)                # no size, no one-piece word: as before
     assert e[0]['buy_options'][0]['sku'] == 'Gd0204ca5', e
     for item, first in (('연두부', 'Gd0204ca5'), ('실큰두부 300g', 'G5c96ee78')):
         e = ask([row('y', item)], LIVE + PLAIN)                           # the soft tofu asks keep their own SKU first
@@ -495,6 +503,48 @@ def _test_plain_tofu(g, K, now):
     e = ask([row('y', '순두부')], LIVE + PLAIN)
     assert e[0]['buy_options'][0]['sku'] in ('G5c96ee78', 'G013cad55'), e
     assert not any(o['sku'].startswith('G-pl') for o in e[0]['buy_options'][:1]), e
+
+
+def _test_tofu_unit_1202(g, K, now):
+    """owner-1202-0910: '찌개용 일반 두부 한 모' (13-15 customers) and one '연두부 300g×5팩' ask were one entry because
+    their first option was the same 연두부 5팩 (the one-piece asks were not small asks, and the 1팩 name has more other
+    words), so 4 more 5팩 were bought at 08:06 while 8 were unsold; the customers had written '멸균두부나 연두부는 필요
+    없고', '연두부 말고'. Now: a one-package ask ranks a single pack first, a 2+ pack one is marked
+    multi_pack, the same first SKU joins an entry only for the same item, and an option with a word the customer ruled
+    out says how many did (not_wanted). Marks only: nothing is dropped."""
+    f = lambda sku, name: {'sku': sku, 'kind': 'food', 'name': name, 'category': '식품', 'list_price': 9900, 'shelf_hours': 96}
+    LIVE = [f('Gd0204ca5', '[농협] 안동생명콩 국산콩 연두부 300g×5팩'),
+            f('G5c96ee78', '정식수입 사토노유키 실큰두부 300g 1팩 상온보관 멸균두부 연두부 순두부 단백질 식단관리'),
+            f('G7fb5d292', '정식수입 사토노유키 실큰두부 300g 4팩 상온보관 멸균두부 연두부 순두부 단백질 식단관리')]
+    row = lambda who, item, said, t=60: {'ts': now - t, 'customer': who, 'item': item, 'wanted': '1개', 'grade_stock': '재고 0',
+                                         'last_message': said, 'reason': '재고없음'}
+    rows = [row('a', '일반 찌개용 두부 한 모', '일반 찌개용 두부 한 모 찾습니다. 멸균두부나 연두부는 필요 없고예'),
+            row('b', '찌개용 일반 두부 한 모', '실큰두부나 연두부, 두부면은 찾지 않습니다'),
+            row('c', '두부 300g 1팩', '집에서 먹을 두부 300g 한 팩 찾습니다'),
+            row('d', '연두부 300g×5팩', '연두부 300g 5팩 있나요?'),
+            row('e', '실큰두부 300g 한 팩', '실큰두부 300g 한 팩 있나요')]
+    es = g['asked_out_of_stock'](rows, LIVE, {'Gd0204ca5': 8}, now, {})
+    by = {tuple(sorted(e['asked'])): e for e in es}
+    plain = next(e for k, e in by.items() if '일반 찌개용 두부 한 모' in k)
+    assert '연두부 300g×5팩' not in plain['asked'] and not any('실큰두부' in a for a in plain['asked']), es   # own items only
+    o = {x['sku']: x for x in plain['buy_options']}
+    assert plain['buy_options'][0]['sku'] == 'G5c96ee78', plain
+    assert o['Gd0204ca5'].get('multi_pack') and 'multi_pack' not in o['G5c96ee78'], o
+    assert o['G5c96ee78']['not_wanted'] == 2 and o['Gd0204ca5']['not_wanted'] == 2, o          # a, b; c said none
+    assert plain['held_not_fit'][0]['sku'] == 'Gd0204ca5', plain                                 # held 5팩: another size
+    silk = next(e for k, e in by.items() if any('실큰두부' in a for a in k))
+    assert silk['buy_options'][0]['sku'] == 'G5c96ee78' and 'not_wanted' not in silk['buy_options'][0], silk
+    # the words: particles off, the ask's own word kept out, function words out
+    nw = g['not_wanted']
+    assert nw('멸균두부나 연두부는 필요 없고예', {'두부'}) == {'멸균두부', '연두부'}
+    assert nw('상온 멸균 제품 제외', {'두부'}) == {'상온', '멸균'}
+    assert nw('두부는 필요 없어요', {'두부'}) == set() and nw('재고 없으면 다른 건 원치 않아요', {'두부'}) == set()
+    for t, one in (('두부 한 모', True), ('한두 모', True), ('두부 한 팩이나 계란', True), ('낱개로', True),
+                   ('21팩', False), ('30구 한 판', False), ('한 팩씩 4개', False), ('두부', False), ('한 모금', False)):
+        assert bool(g['ONE'].search(t)) == one, t
+    for name, multi in (('[농협] 안동생명콩 국산콩 연두부 300g×5팩', True), ('실큰두부 300g 4팩 상온보관', True),
+                        ('실큰두부 300g 1팩', False), ('몽베스트 생수 2Lx6병(1팩)', False), ('두부 2모', True), ('콩 12팩입', False)):
+        assert g['multi_pack'](name) == multi, name
 
 
 def _test_held(g, K, now):
@@ -660,10 +710,10 @@ def _test_held(g, K, now):
     assert 'customers 1명 1개, 2명 2개, 3명+ 3~4개' in r['note'] and '표시는 매입을 막지 않는다' in r['note'], r['note']
     assert 'asks 1→2개' not in r['note'] and 'qty 2~4' not in r['note'], r['note']
     assert '채울 목표가 아니다' in r['note'] and 'refill' in r['note'], r['note']
-    assert '같은 SKU도 산다' in r['note'] and len(r['note']) <= 900, len(r['note'])
+    assert '같은 SKU 재매입 근거 아님' in r['note'] and len(r['note']) <= 900, len(r['note'])
     #    every mark says to buy when the held one is not what was asked; '사지 않' only for refused substitutes (review 7)
     nt = r['note']
-    for mark, tail in (('held:', '다르면 산다'), ('held_maybe:', '다르면 산다'), ('held_not_fit:', '같은 SKU도 산다')):
+    for mark, tail in (('held:', '다르면 산다'), ('held_maybe:', '다르면 산다'), ('held_not_fit:', '맞는 규격 SKU를 산다')):
         k = nt.index(mark)
         assert tail in nt[k:nt.index(')', k) + 1], (mark, nt[k:k + 80])
     assert nt.count('사지 않') == 1 and '대체품 거부)은 사지 않는다' in nt and '사지 마' not in nt, nt

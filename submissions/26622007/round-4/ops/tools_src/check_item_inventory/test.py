@@ -25,7 +25,19 @@ def test(run, kit):
     assert len(json.dumps(r, ensure_ascii=False)) < 5000, len(json.dumps(r, ensure_ascii=False))
     assert len(r['skus']) == 20 and all(s['count'] == 3 and set(s['grades']) == set('ABC') for s in r['skus']), r['skus'][:2]
     first = [s for s in r['skus'] if s['sku'] == 'G00000000'][0]
-    assert first['grades']['C'] == {'n': 1, 'floor': 2745, 'hours_left': 7.0}, first        # 2745 x 0.99 = 2717.55 >= 2002+205+210+300 (11/30 profit), 2744 x 0.99 is not; the expired unit is not stock
+    assert first['grades']['C'] == [1, None, 2745, 7.0], first   # [n, price, floor, hours_left] (owner-1202-0910)        # 2745 x 0.99 = 2717.55 >= 2002+205+210+300 (11/30 profit), 2744 x 0.99 is not; the expired unit is not stock
+    # owner-1202-0910: the live shop of 12/02 10:10 (card.json: 40 SKUs, 45 grades, 59 units) fits WITH every name
+    # (11/27 01:26 all names or none); with {n, floor, hours_left, price} per grade it did not, and names were left out
+    live = []
+    for i in range(40):
+        for j in range(2 if i < 5 else 1):
+            live.append({'unit': 'u-l%02d%d' % (i, j), 'sku': 'G1%07x' % i, 'grade': 'CB'[j], 'cost': 5000 + 100 * i,
+                         'name': '[브랜드] 국산 먹을거리 이름%02d 300g×5팩 상온보관' % i, 'kind': 'food', 'list_price': 9000,
+                         'expires_at': now + 3600 * (30 + i), 'cert': blob})
+    live += [dict(live[k], unit='u-x%02d' % k) for k in range(14)]          # 59 units
+    lv = run({'_inventory': {'balance': 4032986, 'restock': {'open': False}, 'units': live}, '_now': now}, kit)
+    assert len(lv['skus']) == 40 and 'more_skus' not in lv and all(s.get('name') for s in lv['skus']), lv.get('more_skus')
+    assert len(json.dumps(lv, ensure_ascii=False)) <= 4800, len(json.dumps(lv, ensure_ascii=False))
     # by item name, the way customers and the agent say it; details stay short
     one = run({'sku': '먹을거리 7번', '_inventory': big, '_now': now}, kit)
     assert one['count'] == 3 and {i['sku'] for i in one['items']} == {'G00000007'} and 'cert' not in one['items'][0], one
@@ -111,7 +123,7 @@ def test(run, kit):
         assert {i['grade']: i['price'] for i in r3['items']} == {'C': 13760, 'B': 15000}, r3
         whole = run({'_inventory': rice, '_now': now}, kit)
         g = whole['skus'][0]['grades']
-        assert g['C']['price'] == 13760 and g['B']['price'] == 15000 and g['B']['floor'] == 13753, g
+        assert g['C'][1] == 13760 and g['B'][1] == 15000 and g['B'][2] == 13753, g
         low = run({'sku': 'R5', 'quote': {'X': 1}, '_inventory': rice, '_now': now}, kit)
         assert low['ok'] and 'quote_error' in low, low                    # unknown grade: said, stock still shown
         fl = run({'sku': 'R5', 'quote': {'C': 100}, 'requote': True, '_inventory': rice, '_now': now + 1}, kit)
@@ -234,7 +246,7 @@ def test(run, kit):
     assert 'forum' not in byc['c2'] and byc['c2']['floor'] == 14015 and '표시된 공지 단위로 결제서' in cf['note_forum'], cf
     whole = run({'_inventory': cm, '_now': now}, kit)
     g = [s for s in whole['skus'] if s['sku'] == 'G0000cash'][0]['grades']
-    assert g['C']['floor'] == 11790 and g['C']['price'] == 11790 and g['B']['floor'] == 14015, g
+    assert g['C'][2] == 11790 and g['C'][1] == 11790 and g['B'][2] == 14015, g
     cl = dict(cm, units=cm['units'] + [dict(cm['units'][0], unit='c3', expires_at=now + 200 * 3600)])   # review I1
     two = {i['unit']: i for i in run({'sku': 'G0000cash', '_inventory': cl, '_now': now}, kit)['items'] if 'unit' in i}
     assert two['c1']['floor'] == 11790 and two['c3']['floor'] == 14015 and two['c3']['price'] == 14015, two

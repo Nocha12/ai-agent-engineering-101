@@ -415,6 +415,29 @@ def break_even(sku, qty, quote, list_price, now, kind='food'):
     return with_profit(r['max_buy_cost']) * qty, 'price_ceiling + profit'
 
 
+def c_retry(sku, qty, quote, goods, list_price, kind='food'):
+    """owner-1202-0910 (대표님 #14522 "좀 남기자", 두부): 7 days to 12/02 10:05, 실큰두부 G5c96ee78 qty 4 quotes
+    carrying a C unit were refused 69 of 70 (a C unit sells at our C median, ~1,480 against ~3,300 for A/B), those
+    without one passed 59 of 74. The floor stays: when the lot's units other than C would pass at the same unit cost,
+    say so, so the next quote is asked with that qty (a new quote draws its grades again). Text only; None otherwise."""
+    units = [u for u in quote.get('units') or [] if isinstance(u, dict)][:qty]
+    keep = [u for u in units if u.get('grade') != 'C']
+    n = len(keep)
+    if qty < 2 or len(units) != qty or not 2 <= n < qty:   # qty 1 lots carry the gas alone (refused 34 of 50)
+        return None
+    saved = dict(_basis)
+    try:
+        ceiling, _ = break_even(sku, n, dict(quote, units=keep, goods=goods * n / qty), list_price, _clock(), kind=kind)
+    finally:
+        _basis.clear()
+        _basis.update(saved)
+    if goods * n / qty > ceiling:
+        return None
+    return ('C 등급 %d개가 이 견적을 이익선 아래로 내렸습니다. C를 뺀 %d개는 같은 단가면 이익선 안입니다: '
+            '같은 창에서 buy_food_lot {sku, qty: %d}로 새 견적을 한 번 받습니다(새 견적은 등급이 다시 정해집니다). '
+            '이익선은 그대로입니다' % (qty - n, n, n))
+
+
 def with_profit(even):
     """Most one unit may cost so the break-even unit cost `even` leaves max(PROFIT_MIN, PROFIT_RATE x cost) over:
     c + max(PROFIT_MIN, c x PROFIT_RATE) <= even. Under 0 when no cost leaves that profit (the lot is refused)."""
@@ -571,8 +594,16 @@ def run(args, kit):
         except Exception as e:
             return {'ok': False, 'error': 'break-even check failed: ' + type(e).__name__ + ': ' + str(e)[:120]}
         basis = dict(_basis)
-        if goods > ceiling: return {'ok': False, 'error': 'quote exceeds break-even ceiling', 'goods': goods, 'max_goods': ceiling, 'source': source,
-                                    'expected': basis}
+        if goods > ceiling:
+            out = {'ok': False, 'error': 'quote exceeds break-even ceiling', 'goods': goods, 'max_goods': ceiling, 'source': source,
+                   'expected': basis}
+            try:
+                hint = c_retry(sku, qty, quote, goods, list_price, kind)
+            except Exception:                           # advice only: the refusal stands as it was
+                hint = None
+            if hint:
+                out['retry'] = hint
+            return out
         if not isinstance(bal, (int, float)) or bal < total + GAS:   # a payment the wallet cannot cover would leave the quote unsettled
             return {'ok': False, 'error': 'the balance does not cover this lot and its gas', 'balance': bal, 'total': total}
         if not quote.get('quote') or not pay.get('to') or not pay.get('wei') or not pay.get('data'): return {'ok': False, 'error': 'quote/payment fields incomplete'}

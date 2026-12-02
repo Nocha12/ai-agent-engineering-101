@@ -1240,9 +1240,10 @@ def answer(args, kit):
                 left = [h for h in (hours_left(u, now) for u in v['left']) if h is not None]
                 cash = [c for c in (unit_cash(q, u, now) for u in v['left']) if c is not None]
                 fl = grade_floor(v, now) if not cash else min(grade_floor(v, now), min(cash))  # cash-out: 48 h units (11/27)
-                s['grades'][g] = {'n': v['n'], 'floor': fl, 'hours_left': min(left) if left else None}
-                if shown.get(g):                        # only when set: 60 nulls would push SKUs out of the answer
-                    s['grades'][g]['price'] = shown[g]
+                # owner-1202-0910 (names): [n, price, floor, hours_left], not {'n':..,'floor':..}: the keys took ~40 of
+                # the ~60 characters a grade, so 40 SKUs / 45 grades went past LIMIT and the names were left out (the
+                # agent then guessed names one lookup at a time: 6-9 lookups, 06:10 check). price null when not set.
+                s['grades'][g] = [v['n'], shown.get(g) or None, fl, min(left) if left else None]
             if not with_names:
                 s.pop('name')
         out = {'ok': True, 'balance': num(inv.get('balance')), 'restock': window(inv), 'units': len(units),
@@ -1250,7 +1251,7 @@ def answer(args, kit):
         if clear:
             out['clearance'], out['note_clearance'] = clear, CLEAR_NOTE
         out.update({'skus': skus,
-               'note': 'grades: 등급별 n(개수)·floor(최저가, 손님께 말하지 않음. 원가보다 낮으면 48시간 이하 unit의 현금화 최저가 또는 재고 정리 품목의 최저가)·price(손님께 부를 가격, 비어 있으면 {sku, quote}로 먼저 정함)·hours_left(가장 빨리 끝나는 소비기한까지 시간). unit ID는 args {sku}로 봅니다'})
+               'note': 'grades: 등급별 [개수, price, floor, hours_left]. price는 손님께 부를 가격(비어 있으면 {sku, quote}로 먼저 정함), floor는 최저가(손님께 말하지 않음. 원가보다 낮으면 48시간 이하 unit의 현금화 최저가 또는 재고 정리 품목의 최저가), hours_left는 가장 빨리 끝나는 소비기한까지 시간. name은 우리 가게 표시 이름이고 more_skus가 없으면 skus에 없는 품목은 지금 없습니다. unit ID는 args {sku}로 봅니다'})
         if len(json.dumps(out, ensure_ascii=False)) <= LIMIT:
             break
     while len(json.dumps(out, ensure_ascii=False)) > LIMIT and out['skus']:      # still too long: cut, and say so

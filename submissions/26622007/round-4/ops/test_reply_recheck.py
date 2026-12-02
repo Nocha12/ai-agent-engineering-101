@@ -137,6 +137,10 @@ def main():
         told = rec.merge_told({'G2': {'name': '계란20구', 'count': 2, 'prices': {'B': 7000}}},
                               rec.told_from({'ok': True, 'skus': [{'sku': 'G2', 'count': 2, 'grades': {'B': {'n': 2}}}]}))
         assert told['G2']['name'] == '계란20구' and told['G2']['prices'] == {'B': 7000}, told
+        # owner-1202-0910: the whole-shop grade is [n, price, floor, hours_left]; a null price is not a price
+        lst = rec.told_from({'ok': True, 'skus': [{'sku': 'G2', 'name': '계란20구', 'count': 3,
+                                                   'grades': {'B': [2, 7000, 6000, 30.5], 'C': [1, None, 4000, 3.0]}}]})
+        assert lst['G2'] == {'name': '계란20구', 'count': 3, 'prices': {'B': 7000}}, lst
         one = rec.told_from({'ok': True, 'sku': 'X9', 'count': 0, 'items': [], 'more': 0}, by_id=True)
         assert one == {'X9': {'name': None, 'count': 0, 'prices': {}}}, one                 # r1 M2: any id
         gone = {'ok': True, 'sku': 'G2', 'count': 0, 'items': [], 'more': 0,
