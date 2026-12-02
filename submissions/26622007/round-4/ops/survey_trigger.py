@@ -62,7 +62,7 @@ NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (re
 # (대표님 #14913, 12:40 후보 2: the buyer is asked at the payment or not at all), not a fault.
 # Scope (review r3 m2): SALE_REPLY_TTL covers owed asks in take_for_reply only; after_checkout may still ask '산' up to
 # its own window after the sale and contact_book within a day, never in a checkout reply. Left as is (minimal guards).
-SALE_REPLY_TTL = 30 * 60          # (pending-1240; no longer read by take_for_reply, see SALE_SAME_DAY)
+SALE_REPLY_TTL = 30 * 60          # pending-1240; replaced by the KST-day rule below (survey-1202), kept for reference
 # survey-1202 (대표님 #14935 15:48, owner-1202-0910 §16): since 13:24 no '산' ask went at all. The kit learns of a
 # payment 2-11 min after it (median 6.5 min, payment_ledger reconcile), sends no payment message, and buyers come back
 # later in a new conversation asking about stock (35 of 42), so the 30 min window and the checkout-first gate let none
@@ -71,7 +71,6 @@ SALE_REPLY_TTL = 30 * 60          # (pending-1240; no longer read by take_for_re
 # offer another priced item (11 of 13 in the replay) and an unnamed line got an answer about that item (김진자 12:02,
 # 김영채 06:18). No name, no ask outside the sale's own conversation. Never with a checkout, once a customer a day and
 # the opt-outs are unchanged.
-SALE_SAME_DAY = True
 SALE_LEAD = '오늘 {item} 사 주셔서 고마워요. 그 구매 기준으로 '
 LEAD_RE = r'(?:오늘 [^\n]{1,40} 사 주셔서 고마워요\. 그 구매 기준으로 )?'
 KST = 9 * 3600
@@ -425,10 +424,16 @@ def _kday(t):
 
 def short_name(n):
     """'[신라명과] 단팥빵 90g 6개입 / 무료배송' -> '단팥빵 90g 6개입': the words a buyer knows the item by."""
-    n = re.sub(r'^\s*[\[(][^\])]*[\])]\s*', '', str(n or ''))
-    n = re.split(r'\s*[/|,(\[]', n)[0]
-    n = ' '.join(n.split()[:4])[:24].strip()
-    return n or None
+    n = re.sub(r'^\s*\d+\s*[.)]\s*', '', str(n or ''))                 # list numbering '1.' (review r1 I1)
+    n = re.sub(r'\[[^\]]*\]|^\s*\([^)]*\)', ' ', n)                     # every [..] group, a leading (..)
+    n = re.split(r'\s*[/|,(\[]', n.strip())[0]
+    w = n.split()[:4]
+    while w and re.fullmatch(r'[x×+*\-~]+', w[-1], re.I):              # a dangling 'x' / '+'
+        w.pop()
+    n = ' '.join(w)
+    if len(n) > 24:
+        n = n[:24].rsplit(' ', 1)[0]                                    # no cut inside a word
+    return n if len(re.findall(r'[가-힣A-Za-z]', n)) >= 2 else None    # '1.' or digits only: unknown, no ask
 
 
 def _views_names(root):
@@ -491,7 +496,7 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
         return None                                     # pending-1240 (review r1 I3): never with a checkout
     views = None
     for p in pend:                                      # survey-1202: a '산' ask names what was bought
-        if p.get('kind') == '산' and p.get('customer') and p.get('conversation') != conv:
+        if p.get('kind') == '산' and p.get('customer'):     # review r1 M4: named in its own conversation too
             p['item'] = short_name(p.get('item'))
             if not p['item']:
                 if views is None:
@@ -530,7 +535,7 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
             return None                                 # could not be counted: not asked
         _hold(row, name, conv, now)                     # written by commit() once the reply went (12/02)
     lead = (SALE_LEAD.format(item=short_name(p['item'])) if p['kind'] == '산' and p.get('item')
-            and p.get('conversation') != conv and short_name(p['item']) else '')
+            and short_name(p['item']) else '')
     return '\n\n' + lead + SURVEY_Q, row
 
 

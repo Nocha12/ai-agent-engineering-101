@@ -273,6 +273,11 @@ class Reply(unittest.TestCase):
         self.assertEqual(st.short_name('[신라명과] 단팥빵 90g 6개입 / 무료배송'), '단팥빵 90g 6개입')
         self.assertEqual(st.short_name('독도사랑 새청무 쌀 5kg / 26년산 햅쌀 / 상등급 단일품종'), '독도사랑 새청무 쌀 5kg')
         self.assertIsNone(st.short_name('  '))
+        self.assertEqual(st.short_name('1.[혼합구성] 루카스나인 더블샷라떼 30T x 1개 + 미니 아메리카노 10T'), '루카스나인 더블샷라떼 30T')
+        self.assertEqual(st.short_name('1.맛있는 우유 GT 흰우유 200mL x 24개'), '맛있는 우유 GT 흰우유')
+        self.assertEqual(st.short_name('샘표 쌀소면 400g x 3개'), '샘표 쌀소면 400g')
+        self.assertEqual(st.short_name('[A][B] 두부'), '두부')
+        self.assertIsNone(st.short_name('1.'))
         os.makedirs(os.path.join(self.d, 'logs/ax-memory'), exist_ok=True)
         with open(os.path.join(self.d, 'logs/ax-memory/views.json'), 'w', encoding='utf-8') as f:
             json.dump({'due': [{'customer': 'x', 'sku': 'G9', 'name': '배추김치 2kg (국산)'}]}, f, ensure_ascii=False)
