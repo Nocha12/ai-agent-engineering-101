@@ -453,13 +453,16 @@ def told_from(res, by_id=False):
     out = {}
     if not isinstance(res, dict) or res.get('ok') is False:
         return out
+    def n_of(g):                                        # owner-1202 ③: no per-SKU count; the grades' [n, ..] sum
+        ns = [v[0] for v in g.values() if isinstance(v, list) and v and type(v[0]) is int]
+        return sum(ns) if ns and len(ns) == len(g) else None
     for s in res.get('skus') or []:
         if isinstance(s, dict) and isinstance(s.get('sku'), str):
             g = s.get('grades') if isinstance(s.get('grades'), dict) else {}
             # owner-1202-0910: a grade is [n, price, floor, hours_left] now (names fit); the old {'price': ..} still read
             price = lambda v: (v.get('price') if isinstance(v, dict) else v[1] if isinstance(v, list) and len(v) > 1 else None)
             out[s['sku']] = {'name': s.get('name') if isinstance(s.get('name'), str) else None,
-                             'count': s.get('count') if type(s.get('count')) is int else None,
+                             'count': s.get('count') if type(s.get('count')) is int else n_of(g),
                              'prices': {str(k): price(v) for k, v in g.items() if type(price(v)) is int}}
     asked = res.get('sku') if isinstance(res.get('sku'), str) else None
     items = [i for i in res.get('items') or [] if isinstance(i, dict) and isinstance(i.get('sku'), str)]

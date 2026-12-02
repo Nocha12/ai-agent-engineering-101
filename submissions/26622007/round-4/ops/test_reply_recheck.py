@@ -141,6 +141,10 @@ def main():
         lst = rec.told_from({'ok': True, 'skus': [{'sku': 'G2', 'name': '계란20구', 'count': 3,
                                                    'grades': {'B': [2, 7000, 6000, 30.5], 'C': [1, None, 4000, 3.0]}}]})
         assert lst['G2'] == {'name': '계란20구', 'count': 3, 'prices': {'B': 7000}}, lst
+        # owner-1202 ③: no per-SKU count in the whole-shop answer: the grades' n sum
+        nc = rec.told_from({'ok': True, 'skus': [{'sku': 'G2', 'name': '계란20구',
+                                                  'grades': {'B': [2, 7000, 6000, 30.5], 'C': [1, None, 4000, 3.0]}}]})
+        assert nc['G2']['count'] == 3, nc
         one = rec.told_from({'ok': True, 'sku': 'X9', 'count': 0, 'items': [], 'more': 0}, by_id=True)
         assert one == {'X9': {'name': None, 'count': 0, 'prices': {}}}, one                 # r1 M2: any id
         gone = {'ok': True, 'sku': 'G2', 'count': 0, 'items': [], 'more': 0,
