@@ -173,7 +173,10 @@ def run(args, kit):
             rec['고정 정보'] = {k:(old.get(k) if empty(value.get(k, [] if k == '최근 산 품목' else '')) and k in old else value.get(k, [] if k == '최근 산 품목' else '')) for k in FIXED}
         elif field in ('개인 맥락','불만·환불'):
             old = rec.get(field) if isinstance(rec.get(field),list) else []
-            rec[field] = (old + [x for x in clean_speech(value) if x not in old])[-5:]   # 1540 review M4: get echoes
+            new = clean_speech(value)
+            if field == '개인 맥락':                  # 1540 review M4: get echoes these back (a complaint again still counts)
+                new = [x for x in new if x not in old]
+            rec[field] = (old + new)[-5:]
         elif field == '선호 품목':
             old = rec.get(field) if isinstance(rec.get(field),list) else []
             vals = value if isinstance(value,list) else [value]

@@ -1000,7 +1000,8 @@ def _create(args, kit, box):
         closed = {r.get('digest_hex') for r in rows if r.get('event') in DEAD
                   or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}
         dup = next((r for r in reversed(rows) if r.get('event') == 'issued' and r.get('holder') == holder
-                    and r.get('sku') == sku and r.get('grade') == grade and r.get('unit') != unit_id
+                    and r.get('sku') == sku and r.get('grade') == grade
+                    and (r.get('unit') != unit_id or reg is not None)   # 1540 review r2 I1: an offer's unit twice
                     and r.get('order') != order and r.get('digest_hex') not in closed
                     and 0 <= now - (r.get('ts') or 0) < DUP_SPAN), None)   # another grade or item: a change, not a double
         # 11/26 20:40 930158ae: a second unit of the same item 11 s later. Not refused (two 판 asked at once, a
