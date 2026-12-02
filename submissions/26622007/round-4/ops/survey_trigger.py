@@ -52,11 +52,13 @@ SURVEY_GAP = 86400               # one ask a customer a day, every path together
 PENDING_TTL = 24 * 3600          # a survey owed is dropped after this long (A2A to a card holder)
 NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (review I1: a day-old sale is not 'at payment')
 # pending-1240 (12/02 12:40 check): all 8 '산' asks of the day went 17-283 min after the sale, each in the reply that
-# carried that customer's next checkout, and 0 of 8 were answered; 김진자 12:02 got the 08:38 크리넥스 ask with a 김
-# checkout and her no to the 김 was recorded as a '안 산' answer. A '산' ask now goes in a reply only at the payment:
-# within SALE_REPLY_TTL of the sale; and no owed ask of any kind rides a reply that carries a checkout (review r1 I3: a
-# '안 산' ask there mixes the same way). In practice the '산' next-reply path rarely fires now (0 of today's 8 would
-# qualify, review r1 M6): the buyers are asked by after_checkout (take_now) and, with an A2A card, by contact_book.
+# carried that customer's next checkout, and none was answered about its sale (김진자 12:02 got the 08:38 크리넥스 ask
+# with a 김 checkout; her no to the 김 was recorded as a '안 산' answer, re-filed under the '산' ask by the stage's
+# survey-fix). A '산' ask now goes in a reply only at the payment: within SALE_REPLY_TTL of the sale; and no owed ask of
+# any kind rides a reply that carries a checkout (review r1 I3: a '안 산' ask there mixes the same way). Expected effect
+# (review r2 I1): '산' asks become rare. None of today's 8 would qualify; after_checkout (take_now) asks '산' only when
+# the payment is in before the next reply (0 of its 5 today) and contact_book sent none. That is the owner's rule
+# (대표님 #14913, 12:40 후보 2: the buyer is asked at the payment or not at all), not a fault.
 SALE_REPLY_TTL = 30 * 60
 LEFT_AFTER = 20 * 60             # a first no, then nothing for this long: the customer left
 EARLY = 600                      # an ask up to this long before the event (op bought in the same turn) covers it

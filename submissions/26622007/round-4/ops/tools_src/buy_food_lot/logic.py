@@ -55,8 +55,8 @@ SALE_HOURS = {'A': 0.7, 'B': 1.3, 'C': 7.3}   # our median hours from purchase t
 C_RATIO = 0.73                                # our C median / our B median, median over the 12 SKUs with 3+ of each
 SALES_PATH = 'logs/sales.jsonl'               # our sales (sku, grade, amount, ts)
 OWN_RECENT_H, OWN_MIN = 24, 3                 # our last 24 h of a grade when 3+, else the whole round when 3+
-# pending-1240 (12/02 12:40 check, 실큰두부 G5c96ee78): 12 of 14 quotes 10:05-12:42 were refused by the break-even
-# ceiling while the expected B price was 3,254-3,449 (the 24 h median, held down by the morning's 3,156-3,349) and every
+# pending-1240 (12/02 12:40 check, 실큰두부 G5c96ee78): 16 quotes 10:05-12:42 were refused by the break-even
+# ceiling (2 passed) while the expected B price was 3,254-3,449 (the 24 h median, held down by the morning's 3,156-3,349) and every
 # B unit since 08:32 sold at 3,550 (8 of 8). The price now follows our latest sales: the median of the last OWN_LAST
 # sales of the grade in the last 24 h (3+), allowed up to RECENT_CAP x the market median (only units that sold count
 # and our price follows our cost, so it is not left open: review r1 I1); the whole-round fallback stays capped at the
@@ -333,12 +333,13 @@ def no_median_base(sku, list_base, now):
     return (PRIOR_UNITS * list_base + sum(got)) / (PRIOR_UNITS + len(got))
 
 
-def expected_sells(sku, units, now, shelf, base):
+def expected_sells(sku, units, now, shelf, base, cap=RECENT_CAP):
     """Expected sale price of each unit: the grade it will have SALE_HOURS (of its grade now) from now. Its grade now is
     the worse of the quote's grade and the one its share of shelf life left gives; the quote's grade alone when the shelf
     life or expiry is unknown (B when both are). Our own price for that SKU and grade when we have one (own_prices):
-    a recent one up to RECENT_CAP x `base`, a whole-round one never above `base` (the market median, or list x 0.6);
-    without one, base, x C_RATIO for C. An A unit is never under our recent B price (pending-1240)."""
+    a recent one up to `cap` x `base`, a whole-round one never above `base` (the market median, or list x 0.6);
+    without one, base, x C_RATIO for C. An A unit is never under our recent B price (pending-1240). cap is 1 for a
+    SKU with no market median (review r2 M1: owner-0910's list x 0.6 rule, where an expired unit counts 0, stays the top)."""
     own, out = None, []
     for u in units:
         grade = u.get('grade') if u.get('grade') in ('A', 'B', 'C') else None
@@ -351,23 +352,23 @@ def expected_sells(sku, units, now, shelf, base):
         if own is None:
             own = own_prices(sku, now)
         price, recent = own.get(grade) or (None, False)
-        sell = min(base * (RECENT_CAP if recent else 1), price) if price is not None else base * (C_RATIO if grade == 'C' else 1)
+        sell = min(base * (cap if recent else 1), price) if price is not None else base * (C_RATIO if grade == 'C' else 1)
         b_price, b_recent = own.get('B') or (None, False)
         if grade == 'A' and b_recent:
-            sell = max(sell, min(base * RECENT_CAP, b_price))
+            sell = max(sell, min(base * cap, b_price))
         out.append(sell)
         _basis.setdefault('grades', []).append(grade)
     return out
 
 
-def lot_sells(sku, qty, quote, now, shelf, base):
+def lot_sells(sku, qty, quote, now, shelf, base, cap=RECENT_CAP):
     """Expected sale price of each of the qty units (units the quote does not describe: base, as before)."""
     outcomes = _basis.get('outcomes')
     _basis.clear()
     if outcomes is not None:
         _basis['outcomes'] = outcomes
     units = [u for u in quote.get('units') or [] if isinstance(u, dict)][:qty]
-    sells = expected_sells(sku, units, now, shelf, base)
+    sells = expected_sells(sku, units, now, shelf, base, cap)
     sells += [base] * (qty - len(sells))
     _basis.update(base=round(base, 1), sells=[round(x, 1) for x in sells])
     return sells
@@ -384,13 +385,13 @@ def goods_break_even(sku, qty, quote, list_price, now, pc, item, dues):
     warranty refund) at the expected sale price; a SKU price_ceiling lacks: list x 0.6 with the same storage and refund."""
     grade = lot_grade(quote)
     if not item:
-        sells = lot_sells(sku, qty, quote, now, None, no_median_base(sku, list_price * 0.6, now))
+        sells = lot_sells(sku, qty, quote, now, None, no_median_base(sku, list_price * 0.6, now), cap=1)
         d = float(pc['DEFECT'][grade]); carrying = 1 + float(pc['STORAGE']) * GOODS_HOLD
         net = sum(s * 0.99 - 210 - d * (s * 0.99 - 210 + 206) for s in sells)
         return with_profit((net - 206 - dues) / qty / carrying) * qty, 'list x0.6 (no price_ceiling data; goods, hold %d h)' % GOODS_HOLD
     base = item[5] if item[5] is not None else \
         no_median_base(sku, item[2] * pc['DATA']['fallback']['sell_list_multiplier'], now)
-    sell = int(sum(lot_sells(sku, qty, quote, now, None, base)) / qty)
+    sell = int(sum(lot_sells(sku, qty, quote, now, None, base, cap=RECENT_CAP if item[5] is not None else 1)) / qty)
     r = pc['quote'](dict(sku=sku, action='buy', cost=quote['goods'] / qty, qty=qty, batch_size=qty, lot_dues=dues, unsold=0,
                          sell=sell, hold_hours=GOODS_HOLD, grade=grade))
     if r['max_buy_cost'] is None:
@@ -410,7 +411,7 @@ def break_even(sku, qty, quote, list_price, now, kind='food'):
     if (item[1] if item else kind) == 'goods':
         return goods_break_even(sku, qty, quote, list_price, now, pc, item, dues)
     if not item:
-        sells = lot_sells(sku, qty, quote, now, None, no_median_base(sku, list_price * 0.6, now))
+        sells = lot_sells(sku, qty, quote, now, None, no_median_base(sku, list_price * 0.6, now), cap=1)
         even = (sum(sells) * 0.99 - 210 * qty - 206 - dues) / qty
         return with_profit(even) * qty, 'list x0.6 (no price_ceiling data)'
     shelf = item[3]
@@ -424,7 +425,7 @@ def break_even(sku, qty, quote, list_price, now, kind='food'):
     goods = quote['goods']
     base = item[5] if item[5] is not None else \
         no_median_base(sku, item[2] * pc['DATA']['fallback']['sell_list_multiplier'], now)
-    sell = int(sum(lot_sells(sku, qty, quote, now, shelf, base)) / qty)     # floored like price_ceiling's own default
+    sell = int(sum(lot_sells(sku, qty, quote, now, shelf, base, cap=RECENT_CAP if item[5] is not None else 1)) / qty)   # floored like price_ceiling's
     r = pc['quote'](dict(sku=sku, action='buy', cost=goods / qty, qty=qty, batch_size=qty, lot_dues=dues, unsold=0, sell=sell,
                          hold_hours=max(HOLD_HOURS, min(SELL_HOURS, remaining * 0.75)), remaining_hours=remaining))
     if r['max_buy_cost'] is None:
