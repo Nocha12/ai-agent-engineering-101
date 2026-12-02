@@ -122,16 +122,34 @@ NOT_SKIP = {'다른', '같은', '이상', '이하', '재고', '없으면', '있�
 NOT_END = ('으며', '으면', '없으면', '있으면', '보이니', '올리신', '하신', '주신', '처럼')
 
 
+CONNECT = re.compile(r'(?:이나|나|이랑|랑|와|과|하고|[,·/])$')
+VERBISH = re.compile(r'(?:요|다|고|며|면|서|니|까|죠|네|음|함|데|는데|게)$')
+
+
 def not_wanted(text, own):
-    """Words the customer said not to want, from the 24 letters before each '말고 / 제외 / 필요 없 / 찾지 않 ..' in text:
-    2+ letter words, particles off, never a word of the ask itself (own: '두부' stays, '연두부' goes) nor a size /
-    generic / stop / degree word. At most 8."""
+    """Words the customer said not to want: the noun phrase right before each '말고 / 제외 / 필요 없 / 찾지 않 ..' in
+    text, not the whole clause (review r1 C1: '한돈 냉장 삼겹살 찾아요 냉동 제외' is 냉동, never 한돈 / 냉장). The last
+    word is the head; words before it join only through 나 / 랑 / 와 / 과 / a comma ('멸균두부나 연두부는'), or as plain
+    modifiers when the head is generic or the ask's own word ('상온 멸균 제품 제외', '냉동 삼겹살 말고'). 2+ letters,
+    particles off, never a word of the ask itself (own: item and wanted) nor a size / generic / stop / degree word. At
+    most 8."""
     out = set()
     for m in NOT_WANT.finditer(str(text)[:600]):
-        for w in re.findall(r'[가-힣]{2,}', m.group(1)):
-            w = PARTICLE.sub('', w)
+        ws = re.findall(r'[가-힣A-Za-z0-9]+[,·/]?', m.group(1))
+        if not ws:
+            continue
+        take, head = [ws[-1]], PARTICLE.sub('', ws[-1].rstrip(',·/'))
+        loose = head in own or head in GENERIC or head in NOT_SKIP
+        for w in reversed(ws[:-1]):
+            bare = w.rstrip(',·/')
+            if CONNECT.search(w) or (loose and not VERBISH.search(bare) and len(take) < 3):
+                take.append(w)
+            else:
+                break
+        for w in take:
+            w = PARTICLE.sub('', re.sub(r'하고$', '', re.sub(r'[^가-힣]', '', w)))
             if (len(w) >= 2 and w not in NOT_SKIP and not w.endswith(NOT_END) and w not in own and w not in STOP and w not in GENERIC and w not in MOD
-                    and not SMALL.search(w) and not any(w == o for o in own)):
+                    and not SMALL.search(w)):
                 out.add(w[:12])
         if len(out) >= 8:
             break
@@ -637,9 +655,9 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
             g['sizes'] |= {_norm(t[2], t[3]) for t in sizes(re.sub(r'(\d)\s*(?:키로|킬로)', r'\1kg', item + ' ' + wanted))
                            if t[3] not in _MULT}
         g['asks'] += 1
-        nw = not_wanted(said, set(_item_words(item)))
+        nw = not_wanted(said, set(_item_words(item)) | set(_item_words(wanted)))
         if nw:
-            c = str(r.get('customer') or ('?%d' % len(g['nots'])))
+            c = str(r.get('customer') or ('?%x' % id(r)))   # r1 M2: unique across merged entries
             g['nots'][c] = g['nots'].get(c, set()) | nw
         if r.get('customer'):
             g['customers'].add(str(r['customer']))
@@ -767,11 +785,11 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         # '봉지라면': one ends with the other) and both or neither ruled out a word of that SKU's name ('찌개용 일반 두부
         # 한 모' with '실큰두부나 연두부는 찾지 않습니다' is not '실큰두부 300g 한 팩', 12/02 08:06); refusing or not, the same
         # item stays one entry (r9 I1)
-        aw = _ask_words(g)
         tname = _plain((by_sku.get(top) or {}).get('name') or (opts[0].get('name') if opts else '') or '')
         ruled = lambda nots: any(w in tname for ws in nots.values() for w in ws)
-        same = next((x for x in seen.get(top, ()) if any(a == b or a.endswith(b) or b.endswith(a) for a in x['_iw'] for b in aw)
-                     and ruled(x['_nots']) == ruled(g['nots'])), None) if opts else None
+        # review r1 I1: words alone do not split ('햇반' / '즉석밥', '사과' / '부사' on one SKU stay one entry)
+        same = next((x for x in seen.get(top, ()) if ruled(x['_nots']) == ruled(g['nots']) and x['_one'] == g['one']),
+                    None) if opts else None
         if same is not None:                            # a refusing ask's first SKU already passed its filter
             e = same
             if g['refused'] and not e.get('substitutes_refused'):
@@ -803,7 +821,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
              '_both': len(both.get(g['key'], ())), '_when': dict(g['when']),
              '_last': g['last'], '_sizes': set(g['sizes']), '_iw': _ask_words(g), '_exact': bool(g['sku']),
              '_must': set(g['must']), '_prefer': set(g['prefer']), '_size': list(g['size']),
-             '_nots': {c: set(ws) for c, ws in g['nots'].items()}, 'buy_options': opts}
+             '_nots': {c: set(ws) for c, ws in g['nots'].items()}, '_one': g['one'], 'buy_options': opts}
         if id(g) in fid:
             e['recent_exact'] = True
         if g['small']:
@@ -834,6 +852,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
     out.sort(key=lambda x: (-max(x['customers'], x.get('_both', 0)), -x['asks']))   # all who asked the item (r10 M2)
     listed = []
     for e in out:
+        e.pop('_one', None)
         nots, who = e.pop('_nots', {}), e.get('_who') or set()
         for o in e.get('buy_options') or []:            # owner-1202-0910: customers of this entry who ruled the name out
             plain = _plain((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '')
@@ -1278,7 +1297,7 @@ def run(args, kit):
                      'near: true는 한 글자로 끝나는 다른 이름(양파 등): 같은 것일 때만 산다. '
                      '수량: customers 1명 1개, 2명 2개, 3명+ 3~4개(customers 0이면 1개). held: 찾은 식품·규격 보유(먼저 판다, 다르면 산다. bought_after_ask: 문의 뒤 산 것), held_maybe: 다른 식품일 수 있는 보유(다르면 산다), '
                      'held_not_fit: 다른 규격 보유(맞는 규격 SKU를 산다, 같은 SKU 재매입 근거 아님). '
-                     'multi_pack: 한 모·낱개 문의에 묶음. not_wanted: 그 옵션을 원치 않은 손님 수(수량에서 뺌). 표시는 매입을 막지 않는다. '
+                     'multi_pack: 한 모·낱개 문의에 묶음. not_wanted: 옵션 이름의 말을 원치 않는다고 한 손님 수. 표시는 매입을 막지 않는다. '
                      'refill: 그 밖의 품목은 qty(다음 %d시간 판매 cover − held, sold_24h로 직접 빼지 않음)만큼만 채우고, qty 0이면 이번 창은 건너뛰고 가진 것을 먼저 판다(asked: true는 손님 항목으로 산 수를 qty에서 뺀다). '
                      'candidates는 카탈로그일 뿐 매입 근거가 아니다(판매·문의 없는 품목은 1개만 시험). '
                      '한 창 3품목·품목당 4개는 최대치이지 채울 목표가 아니다: 근거가 없으면 그 창은 건너뛴다.') % (LOOKBACK_H, COVER_H),

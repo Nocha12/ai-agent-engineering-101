@@ -37,6 +37,7 @@ def test(run, kit):
     live += [dict(live[k], unit='u-x%02d' % k) for k in range(14)]          # 59 units
     lv = run({'_inventory': {'balance': 4032986, 'restock': {'open': False}, 'units': live}, '_now': now}, kit)
     assert len(lv['skus']) == 40 and 'more_skus' not in lv and all(s.get('name') for s in lv['skus']), lv.get('more_skus')
+    assert lv['grade_cols'][2].startswith('floor(') and '말하지 않' in lv['grade_cols'][2], lv.get('grade_cols')   # r1 I2
     assert len(json.dumps(lv, ensure_ascii=False)) <= 4800, len(json.dumps(lv, ensure_ascii=False))
     # by item name, the way customers and the agent say it; details stay short
     one = run({'sku': '먹을거리 7번', '_inventory': big, '_now': now}, kit)

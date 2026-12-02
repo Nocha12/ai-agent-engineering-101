@@ -1250,7 +1250,7 @@ def answer(args, kit):
                'expired': expired}
         if clear:
             out['clearance'], out['note_clearance'] = clear, CLEAR_NOTE
-        out.update({'skus': skus,
+        out.update({'skus': skus, 'grade_cols': ['n', 'price', 'floor(손님께 말하지 않음)', 'hours_left'],  # review r1 I2
                'note': 'grades: 등급별 [개수, price, floor, hours_left]. price는 손님께 부를 가격(비어 있으면 {sku, quote}로 먼저 정함), floor는 최저가(손님께 말하지 않음. 원가보다 낮으면 48시간 이하 unit의 현금화 최저가 또는 재고 정리 품목의 최저가), hours_left는 가장 빨리 끝나는 소비기한까지 시간. name은 우리 가게 표시 이름이고 more_skus가 없으면 skus에 없는 품목은 지금 없습니다. unit ID는 args {sku}로 봅니다'})
         if len(json.dumps(out, ensure_ascii=False)) <= LIMIT:
             break
