@@ -90,6 +90,15 @@ class Chain:
                 "ts": int(block["timestamp"], 16) if block and block.get("timestamp") else None}
 
 
+    def sent_tx(self, tx_hash):
+        """{from, nonce, ok} of a mined transaction, or None while it is not mined (W-20261124-2007 12/01: which
+        nonce of the shop wallet a tx used, so an intent whose nonce another quote spent is known never sent)."""
+        tx, rc = self.call("eth_getTransactionByHash", [tx_hash]), self.call("eth_getTransactionReceipt", [tx_hash])
+        if not tx or not rc:
+            return None
+        return {"from": (tx.get("from") or "").lower(), "nonce": int(tx["nonce"], 16), "value_wei": int(tx["value"], 16),
+                "ok": rc.get("status") == "0x1"}
+
     def receipt_ok(self, tx_hash):
         """True / False by the receipt status of a mined tx, None while the node has no receipt for it."""
         rc = self.call("eth_getTransactionReceipt", [tx_hash])
@@ -752,7 +761,7 @@ def reconcile(d, market, name, chain, address, tolerance, now=None, scan_blocks=
             "the wallet holds less than the ledger: a transfer out the kit did not log, or a supply/settle not on the market ledger yet")}
     if rec["note"] and waiting:
         rec["note"] += "; waiting: " + ", ".join(f"{tx} ({why})" for tx, why in waiting[:5])
-    rec["alerts"] = alerts(d, lines, new, rec, now=now, pending=pending)
+    rec["alerts"] = alerts(d, lines, new, rec, now=now, pending=pending, chain=chain, address=address)
     append(d / "logs" / "reconcile.jsonl", [rec])
     if rec["alerts"]:
         append(d / "logs" / "alerts.jsonl", [{"ts": rec["ts"], "time": rec["time"], **a} for a in rec["alerts"]])
@@ -783,7 +792,91 @@ def sold_already(d, e):
     return None
 
 
-def alerts(d, lines, new, rec, now=None, pending=()):
+def _tx_of(r):
+    return str(r.get("tx_hash") or r.get("tx") or "").lower()
+
+
+def never_sent(d, intent, lines, rec, chain, address):
+    """W-20261124-2007 12/01: a supply intent of logs/sends.jsonl that is known never sent, or None. 11/29 q-f3d6
+    (sends 670, nonce 333) and 12/01 q-ebf4 (sends 1187, nonce 591): the wallet RPC handed back someone else's tx, our
+    nonce did not move, buy_food_lot said "no credits moved", and the next quote sent its lot with that same nonce. They
+    alerted every 10 min until an operator wrote INTENTS_RESOLVED. All of these must hold, or the alert stays:
+    1. no line of sends.jsonl or refunds.jsonl gives this quote a tx;
+    2. its last supply-pending line is failed with a foreign_tx, on nonce k, nonce_later = [latest, pending] = [k, k],
+       and no supply-pending line of the quote has a tx;
+    3. exactly one other quote wrote nonce k in sends.jsonl; that quote wrote no other nonce and one tx T; T is a supply
+       line of the ledger for that quote's amount (not this intent's amount); on chain T is from the shop wallet,
+       nonce k, status 1, and moved that quote's amount;
+    4. the intent line has its own ts; the ledger has no line naming this quote, and every supply or transfer_out line
+       after the intent (or with no time) is a tx another quote or refund of ours sent, whatever its amount (review I1/I2:
+       this quote's lot may be paid on another nonce and recorded late);
+    5. the reconcile diff is 0 (|diff| < 0.5 credits and ok).
+    Any error (an unreadable file, the chain down) is None: the alert stays."""
+    try:
+        return _never_sent(d, intent, lines, rec, chain, address)
+    except Exception:
+        return None
+
+
+def _never_sent(d, intent, lines, rec, chain, address):
+    diff = rec.get("diff")
+    if chain is None or not address or not callable(getattr(chain, "sent_tx", None)) or not rec.get("ok") \
+            or type(diff) not in (int, float) or abs(diff) >= 0.5:
+        return None
+    src = str(intent.get("source") or "")
+    if not src.startswith("sends.jsonl:"):
+        return None
+    sends = dict(jsonl(d / "logs" / "sends.jsonl"))
+    row = sends.get(int(src.split(":", 1)[1])) or {}
+    q, k, amount, t0 = row.get("order"), row.get("nonce"), row.get("amount"), row.get("ts")
+    if not q or str(q) != str(intent.get("order")) or type(k) is not int or _tx_of(row) \
+            or str(row.get("purpose") or "").lower() != "supply" or type(amount) not in (int, float) \
+            or type(t0) not in (int, float):          # no ts: agent_sends falls back to the file mtime (review I2)
+        return None
+    for name in ("sends.jsonl", "refunds.jsonl"):                        # 1
+        if any((r.get("order") or r.get("order_id")) == q and _tx_of(r) for _, r in jsonl(d / "logs" / name)):
+            return None
+    pend = [r for _, r in jsonl(d / "logs" / "supply-pending.jsonl") if r.get("quote") == q]    # 2
+    if not pend or any(_tx_of(r) for r in pend):
+        return None
+    f = pend[-1]
+    if f.get("state") != "failed" or not f.get("foreign_tx") or f.get("nonce") != k \
+            or list(f.get("nonce_later") or ()) != [k, k]:
+        return None
+    others = {r.get("order") for r in sends.values() if r.get("nonce") == k and r.get("order") not in (None, q)}   # 3
+    if len(others) != 1:
+        return None
+    o = next(iter(others))
+    mine = [r for r in sends.values() if r.get("order") == o]
+    txs = {_tx_of(r): r.get("tx_hash") or r.get("tx") for r in mine if _tx_of(r)}
+    if {r.get("nonce") for r in mine if r.get("nonce") is not None} != {k} or len(txs) != 1:
+        return None
+    t = next(iter(txs))
+    o_amount = next((r.get("amount") for r in mine if type(r.get("amount")) in (int, float)), None)
+    if o_amount is None or abs(o_amount - amount) < 0.5:   # equal amounts: the chain cannot tell the two lots apart
+        return None
+    if not any(e.get("kind") == "supply" and _tx_of(e) == t and abs(-(e.get("delta") or 0) - o_amount) < 0.5 for e in lines):
+        return None                                        # review r1 (independent) I1: T is the other quote's lot
+    ours = {_tx_of(r) for r in sends.values() if r.get("order") not in (None, q) and _tx_of(r)}   # 4
+    ours |= {_tx_of(r) for _, r in jsonl(d / "logs" / "refunds.jsonl") if _tx_of(r)}
+    for e in lines:
+        if q in (e.get("order"), e.get("quote"), e.get("checkout_order")) or q in str(e.get("id") or ""):
+            return None
+        ets = e.get("ts")
+        if e.get("kind") in ("supply", "transfer_out") and (type(ets) not in (int, float) or ets >= t0 - 60) \
+                and _tx_of(e) not in ours:
+            return None
+    s = chain.sent_tx(txs[t])
+    if not s or s.get("from") != address.lower() or s.get("nonce") != k or s.get("ok") is not True \
+            or type(s.get("value_wei")) is not int or abs(s["value_wei"] - o_amount * CREDIT_WEI) >= CREDIT_WEI // 2:
+        return None
+    return {"id": f"intent-{src}", "order": q, "nonce": k, "amount": amount,
+            "nonce_used_by": {"order": o, "tx_hash": txs[t]},
+            "why": f"failed with a foreign tx {f.get('foreign_tx')}, nonce {k} unmoved; nonce {k} carried {o}'s lot "
+                   f"(ledger and chain), the reconcile diff is 0: no money left for {q}"}
+
+
+def alerts(d, lines, new, rec, now=None, pending=(), chain=None, address=None):
     """What the operator should hear about: [{kind, id, text}]. id is stable, so a watcher tells each one once."""
     now, out = now or time.time(), []
     if not rec["ok"]:                                # one id per day, direction and hundreds: a standing gap is told once a day
@@ -882,6 +975,10 @@ def alerts(d, lines, new, rec, now=None, pending=()):
         if (i["source"], str(i["order"])) in closed:
             continue                                 # the operator checked it: no money left (INTENTS_RESOLVED)
         if now - ts > INTENT_GRACE:
+            shut = never_sent(d, i, lines, rec, chain, address)
+            if shut:                                 # known never sent: written in the reconcile line, not an alert
+                rec.setdefault("intents_auto_closed", []).append(shut)
+                continue
             out.append({"kind": "intent_without_tx", "id": f"intent-{i['source']}",
                         "text": f"{i['source']}: a transfer intent ({i['purpose'] or '?'}, order {i['order']}) has no tx hash "
                                 f"after {int((now - ts) // 60)} min; money may have left: check the shop wallet's nonce before any retry"})

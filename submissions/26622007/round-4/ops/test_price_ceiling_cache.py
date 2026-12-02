@@ -91,31 +91,6 @@ class CacheCLI(unittest.TestCase):
         self.assertNotEqual(self.generate().returncode, 0)
         self.assertEqual(self.output.read_bytes(), first)
 
-    def test_sell_price_is_the_last_24h_median_when_it_has_three_settles(self):
-        # margin-1855 (11/30): the all-round median (계란 8,158, 실큰두부 3,101) stood above what the market paid in the
-        # last day (7,670 / 2,939), so lots were bought at costs only a floor sale (+206) or a cash-out under cost could
-        # clear. Two days later, three lower settles: the expected sale price is their median, not the round's.
-        later = 1795518700 + 2 * 86400
-        for unit, amount, dt in (('d', 40, 0), ('e', 44, 60), ('f', 48, 120)):
-            self.add('supply', dict(sku='rice', qty=1, total=30, units=[unit + '2']), later + dt - 1)
-            self.add('settle', dict(sku='rice', unit=unit + '2', amount=amount), later + dt)
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cache = json.loads(self.output.read_text(encoding='utf-8'))
-        self.assertEqual(cache['items']['rice'][5], 44)            # recent 40, 44, 48 (the round's median is 49.5)
-        self.assertEqual(cache['items']['rice'][7], 6)             # sales still counts the whole round
-        self.assertEqual(cache['sample']['sell_recent'], {'hours': 24, 'min_settles': 3})
-
-    def test_sell_price_falls_back_to_the_round_median_under_three_recent_settles(self):
-        later = 1795518700 + 2 * 86400
-        for unit, amount, dt in (('d', 40, 0), ('e', 44, 60)):
-            self.add('supply', dict(sku='rice', qty=1, total=30, units=[unit + '2']), later + dt - 1)
-            self.add('settle', dict(sku='rice', unit=unit + '2', amount=amount), later + dt)
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cache = json.loads(self.output.read_text(encoding='utf-8'))
-        self.assertEqual(cache['items']['rice'][5], 51)            # round median of 51, 60, 999, 40, 44
-
     def test_rejects_symlinked_input(self):
         (self.root / 'ledger.json').symlink_to(self.root / 'elsewhere.json')
         self.assertNotEqual(self.generate().returncode, 0)

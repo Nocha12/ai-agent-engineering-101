@@ -1,6 +1,6 @@
 """check_item_inventory: what the shop really holds, short enough for the agent to read whole.
 
-args {}            every SKU we hold: name, count, and per grade the count, the floor price and the hours left
+args {}            every SKU we hold: name and per grade [count, price, floor, hours left] (the SKU's count is the sum)
 args {sku}         the units of one item: a SKU id, or words of its name ("콩나물"); a dated unit carries until
                    (its expiry 'MM/DD HH:MM KST', the minute its signed certificate shows); a unit our forum menu
                    named in the last 3 hours carries forum '포럼 공지 단위(HH:MM 게시)' (logs/forum-menu-units.json)
@@ -1244,14 +1244,15 @@ def answer(args, kit):
                 # the ~60 characters a grade, so 40 SKUs / 45 grades went past LIMIT and the names were left out (the
                 # agent then guessed names one lookup at a time: 6-9 lookups, 06:10 check). price null when not set.
                 s['grades'][g] = [v['n'], shown.get(g) or None, fl, min(left) if left else None]
-            if not with_names:
-                s.pop('name')
+            s.pop('count')                              # owner-1202 ③ (12/02 11:5x): the sum of the grades' n, ~12
+            if not with_names:                          # characters a SKU; with the clearance lines (~470) the 39-SKU
+                s.pop('name')                           # shop was 5,020-5,075 with names, 4,569-4,624 without count
         out = {'ok': True, 'balance': num(inv.get('balance')), 'restock': window(inv), 'units': len(units),
                'expired': expired}
         if clear:
             out['clearance'], out['note_clearance'] = clear, CLEAR_NOTE
         out.update({'skus': skus, 'grade_cols': ['n', 'price', 'floor(손님께 말하지 않음)', 'hours_left'],  # review r1 I2
-               'note': 'grades: 등급별 [개수, price, floor, hours_left]. price는 손님께 부를 가격(비어 있으면 {sku, quote}로 먼저 정함), floor는 최저가(손님께 말하지 않음. 원가보다 낮으면 48시간 이하 unit의 현금화 최저가 또는 재고 정리 품목의 최저가), hours_left는 가장 빨리 끝나는 소비기한까지 시간. name은 우리 가게 표시 이름이고 more_skus가 없으면 skus에 없는 품목은 지금 없습니다. unit ID는 args {sku}로 봅니다'})
+               'note': 'grades: 등급별 [개수, price, floor, hours_left](품목 개수는 등급 개수의 합). price는 손님께 부를 가격(비어 있으면 {sku, quote}로 먼저 정함), floor는 최저가(손님께 말하지 않음. 원가보다 낮으면 48시간 이하 unit의 현금화 최저가 또는 재고 정리 품목의 최저가), hours_left는 가장 빨리 끝나는 소비기한까지 시간. name은 우리 가게 표시 이름이고 more_skus가 없으면 skus에 없는 품목은 지금 없습니다. unit ID는 args {sku}로 봅니다'})
         if len(json.dumps(out, ensure_ascii=False)) <= LIMIT:
             break
     while len(json.dumps(out, ensure_ascii=False)) > LIMIT and out['skus']:      # still too long: cut, and say so

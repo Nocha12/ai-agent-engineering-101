@@ -990,5 +990,246 @@ class ChainInflows(unittest.TestCase):
         self.assertEqual((got[0][4], nxt), (None, 2))
 
 
+# W-20261124-2007 12/01: an intent the wallet RPC failed on (foreign tx, nonce unmoved) closes itself only when the
+# ledger and the chain both show its nonce went to another quote, nothing of its amount left unexplained, and the
+# reconcile diff is 0. Anything short of that keeps the alert (fail closed). Rows are the real 11/29 and 12/01 ones.
+OUR = SHOP.lower()
+
+
+class SentChain:
+    """sent_tx() of a fake chain: {tx_hash: {"from", "nonce", "ok"}}; raises when told to."""
+    def __init__(self, txs, boom=False):
+        self.txs, self.boom, self.asked = {k.lower(): v for k, v in txs.items()}, boom, []
+
+    def sent_tx(self, tx_hash):
+        self.asked.append(tx_hash)
+        if self.boom:
+            raise RuntimeError("rpc down")
+        return self.txs.get(tx_hash.lower())
+
+
+CASES = {
+    "1201": dict(q="q-ebf489054e36bfba", k=591, amount=23946, ts=1796072512, other="q-f75ad88b86257e57", other_amount=14816,
+                 tx="0x6c635e9bbcc01934a55a36ebd6f3a35a17a8cb11eea8dba2cfc7d9cb74da126f",
+                 foreign="0xefbc758634bf1e4e4acd34132644fe2a9d9f4a7e00a7898d622f7918bfe08a7b"),
+    "1129": dict(q="q-f3d6f1be47180ba5", k=333, amount=22075, ts=1795933398, other="q-968566686c338107", other_amount=3106,
+                 tx="0xca28173d49de5485952dd38b14ab0670cad53b02ff6ac11c119b56d09875c51e",
+                 foreign="0xf7cfb910e83ddf30cb76e3d3741ab7204a50eb28c7dbdb284d7ea0d72bd62ca4"),
+}
+MARKET_TO = "0x1230f5E026d62cA6435D586B10E276d65A937270"
+
+
+class IntentAutoClose(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        kit_log(self.d, [])
+
+    def put(self, name, recs):
+        (self.d / "logs").mkdir(exist_ok=True)
+        (self.d / "logs" / name).write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+
+    def case(self, c, pend=None, lines=None):
+        """The files as they were: sends (intent, other quote's intent with the same nonce, its tx line), supply-pending,
+        and the ledger line of the other quote's lot. Returns (lines, rec, chain, now)."""
+        c = CASES[c]
+        self.put("sends.jsonl", [
+            {"ts": c["ts"], "purpose": "supply", "order": c["q"], "to": MARKET_TO, "amount": c["amount"], "nonce": c["k"]},
+            {"ts": c["ts"] + 21, "purpose": "supply", "order": c["other"], "to": MARKET_TO, "amount": c["other_amount"], "nonce": c["k"]},
+            {"ts": c["ts"] + 23, "purpose": "supply", "order": c["other"], "to": MARKET_TO, "amount": c["other_amount"], "tx_hash": c["tx"]}])
+        self.put("supply-pending.jsonl", pend if pend is not None else [
+            {"ts": c["ts"], "quote": c["q"], "state": "paying", "total": c["amount"]},
+            {"ts": c["ts"] + 11, "quote": c["q"], "foreign_tx": c["foreign"], "who": "foreign", "nonce": c["k"],
+             "nonce_now": [c["k"], c["k"]], "nonce_later": [c["k"], c["k"]], "state": "failed",
+             "note": "rpc returned a foreign tx; no credits moved"},
+            {"ts": c["ts"] + 21, "quote": c["other"], "state": "paying", "total": c["other_amount"]},
+            {"ts": c["ts"] + 23, "quote": c["other"], "tx_hash": c["tx"], "state": "unconfirmed"},
+            {"ts": c["ts"] + 23, "quote": c["other"], "tx_hash": c["tx"], "state": "confirmed", "status": 200}])
+        if lines is None:
+            lines = [{"id": f"supply-{c['tx']}", "kind": "supply", "tx_hash": c["tx"], "amount": c["other_amount"],
+                      "delta": -float(c["other_amount"]), "counterparty": "market wholesale", "ts": c["ts"] + 25}]
+        rec = {"ok": True, "diff": 0.0, "payments_tail": pl.GENESIS}
+        chain = SentChain({c["tx"]: {"from": OUR, "nonce": c["k"], "ok": True, "value_wei": c["other_amount"] * W}})
+        return lines, rec, chain, c["ts"] + 3600
+
+    def intents(self, lines, rec, chain, now, address=SHOP):
+        return [a["id"] for a in pl.alerts(self.d, lines, [], rec, now=now, chain=chain, address=address)
+                if a["kind"] == "intent_without_tx"]
+
+    def test_1201_and_1129_foreign_tx_intents_close_themselves_and_say_so_in_the_reconcile_line(self):
+        for c in ("1201", "1129"):
+            with self.subTest(c=c):
+                lines, rec, chain, now = self.case(c)
+                self.assertEqual(self.intents(lines, rec, chain, now), [])
+                closed = rec.get("intents_auto_closed") or []
+                self.assertEqual([x["id"] for x in closed], ["intent-sends.jsonl:1"])
+                self.assertEqual(closed[0]["order"], CASES[c]["q"])
+                self.assertEqual(closed[0]["nonce_used_by"], {"order": CASES[c]["other"], "tx_hash": CASES[c]["tx"]})
+
+    def test_no_chain_or_a_chain_error_keeps_the_alert(self):
+        lines, rec, chain, now = self.case("1201")
+        self.assertEqual(self.intents(lines, rec, None, now), ["intent-sends.jsonl:1"])
+        self.assertEqual(self.intents(lines, rec, SentChain({}, boom=True), now), ["intent-sends.jsonl:1"])
+        self.assertEqual(self.intents(lines, rec, chain, now, address=None), ["intent-sends.jsonl:1"])
+        self.assertEqual(self.intents(lines, rec, object(), now), ["intent-sends.jsonl:1"])     # a chain with no sent_tx
+
+    def test_reconcile_gap_keeps_the_alert(self):
+        for diff, ok in ((-23946.0, False), (0.6, True), (None, True)):
+            with self.subTest(diff=diff):
+                lines, rec, chain, now = self.case("1201")
+                rec.update(diff=diff, ok=ok, chain_credits=0.0, ledger_credits=0.0, note="gap")
+                self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+                self.assertFalse(rec.get("intents_auto_closed"))
+
+    def test_the_nonce_on_chain_not_spent_by_the_other_quote_keeps_the_alert(self):
+        v = 14816 * W
+        bad = {"another nonce": {"from": OUR, "nonce": 592, "ok": True, "value_wei": v},
+               "not our wallet": {"from": "0x1c7228", "nonce": 591, "ok": True, "value_wei": v},
+               "reverted": {"from": OUR, "nonce": 591, "ok": False, "value_wei": v},
+               "another amount (the RPC gave our q's tx to the other quote)": {"from": OUR, "nonce": 591, "ok": True,
+                                                                               "value_wei": 23946 * W},
+               "no value": {"from": OUR, "nonce": 591, "ok": True},
+               "not mined": None}
+        for why, tx in bad.items():
+            with self.subTest(why=why):
+                lines, rec, _, now = self.case("1201")
+                chain = SentChain({CASES["1201"]["tx"]: tx} if tx else {})
+                self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+
+    def test_other_quote_tx_missing_from_the_ledger_keeps_the_alert(self):
+        lines, rec, chain, now = self.case("1201", lines=[])
+        self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+
+    def test_the_ledger_line_of_t_must_be_the_other_quotes_amount_and_the_amounts_must_differ(self):
+        # independent review r1 I1: T in the ledger for this intent's amount (the RPC gave q's tx to the other quote)
+        lines, rec, chain, now = self.case("1201")
+        lines[0] = dict(lines[0], amount=23946, delta=-23946.0)
+        self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+        lines, rec, chain, now = self.case("1201")              # both quotes the same amount: cannot tell them apart
+        rows = [json.loads(x) for x in (self.d / "logs" / "sends.jsonl").read_text().splitlines()]
+        rows[0]["amount"] = 14816
+        self.put("sends.jsonl", rows)
+        self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+
+    def test_money_of_the_intent_amount_left_without_another_quote_keeps_the_alert(self):
+        # really unsettled: an out line for 23,946 whose tx no other quote of ours sent
+        lines, rec, chain, now = self.case("1201")
+        lines.append({"id": "out-x", "kind": "transfer_out", "tx_hash": "0x" + "9" * 64, "amount": 23946, "delta": -23946.0,
+                      "ts": CASES["1201"]["ts"] + 40})
+        self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+        lines[-1] = dict(lines[-1], kind="supply", order=CASES["1201"]["q"], amount=1, delta=-1.0)   # the ledger names it
+        self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+
+    def test_any_unexplained_money_out_after_the_intent_keeps_the_alert_whatever_its_amount(self):
+        # review I1: q's lot paid on nonce k+1 (tx not in sends) and recorded late by the market as a supply line with
+        # storage and fees, so not the intent's amount and not naming q; diff is back to 0
+        c = CASES["1201"]
+        for why, e in {"late supply line, other amount": {"kind": "supply", "amount": 24301, "delta": -24301.0,
+                                                          "ts": c["ts"] + 7 * 3600},
+                       "transfer_out with no time (block not read)": {"kind": "transfer_out", "amount": 5, "delta": -5.0,
+                                                                     "ts": None}}.items():
+            with self.subTest(why=why):
+                lines, rec, chain, now = self.case("1201")
+                lines.append(dict(e, id="x", tx_hash="0x" + "5" * 64))
+                self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+        lines, rec, chain, now = self.case("1201")              # before the intent, or a refund of ours: no matter
+        lines.append({"id": "old", "kind": "supply", "tx_hash": "0x" + "5" * 64, "amount": 9, "delta": -9.0, "ts": c["ts"] - 3600})
+        lines.append({"id": "rf", "kind": "transfer_out", "tx_hash": "0x" + "4" * 64, "amount": 9, "delta": -9.0, "ts": c["ts"] + 99})
+        self.put("refunds.jsonl", [{"order": "o-r", "amount": 9, "tx_hash": "0x" + "4" * 64}])
+        self.assertEqual(self.intents(lines, rec, chain, now), [])
+
+    def test_an_intent_with_no_time_of_its_own_keeps_the_alert(self):
+        # review I2: agent_sends takes the file mtime, which moves with every append
+        lines, rec, chain, now = self.case("1201")
+        rows = [json.loads(x) for x in (self.d / "logs" / "sends.jsonl").read_text().splitlines()]
+        del rows[0]["ts"]
+        self.put("sends.jsonl", rows)
+        self.assertIn("intent-sends.jsonl:1", self.intents(lines, rec, chain, 4_000_000_000))
+
+    def test_the_line_must_still_be_the_intents_quote(self):
+        # review N3: sends.jsonl renumbered between agent_sends and the proof
+        lines, rec, chain, now = self.case("1201")
+        i = {"source": "sends.jsonl:1", "order": "q-someone-else", "ts": CASES["1201"]["ts"]}
+        self.assertIsNone(pl.never_sent(self.d, i, lines, rec, chain, SHOP))
+        self.assertIsNotNone(pl.never_sent(self.d, dict(i, order=CASES["1201"]["q"]), lines, rec, chain, SHOP))
+
+    def test_pending_record_not_a_clean_foreign_failure_keeps_the_alert(self):
+        c = CASES["1201"]
+        k, q = c["k"], c["q"]
+        fail = {"ts": c["ts"] + 11, "quote": q, "foreign_tx": c["foreign"], "nonce": k, "nonce_later": [k, k], "state": "failed"}
+        variants = {
+            # q-cc53 (11/28): the kit restarted after paying; only "paying" was written, nonce 317 did carry the money
+            "paying only (q-cc53)": [{"ts": c["ts"], "quote": q, "state": "paying"}],
+            "nonce moved": [dict(fail, nonce_later=[k + 1, k + 1])],
+            "pending nonce moved": [dict(fail, nonce_later=[k, k + 1])],
+            "failed on another nonce": [dict(fail, nonce=k + 1, nonce_later=[k + 1, k + 1])],
+            "no foreign tx": [{k2: v for k2, v in fail.items() if k2 != "foreign_tx"}],
+            "a tx after the failure": [fail, {"ts": c["ts"] + 30, "quote": q, "tx_hash": "0x" + "8" * 64, "state": "unconfirmed"}],
+            "a tx before the failure": [{"ts": c["ts"] + 5, "quote": q, "tx_hash": "0x" + "8" * 64, "state": "unconfirmed"}, fail],
+            "nothing": [],
+        }
+        for why, pend in variants.items():
+            with self.subTest(why=why):
+                lines, rec, chain, now = self.case("1201", pend=pend)
+                self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+
+    def test_q_cc53_shape_real_money_out_keeps_alerting(self):
+        # 11/28 q-cc53815c: intent nonce 317, no tx line for 7 h, the money did leave at nonce 317 (tx 0x75d961..)
+        self.put("sends.jsonl", [{"ts": 1795863911, "purpose": "supply", "order": "q-cc53815c21a76fd9", "to": MARKET_TO,
+                                  "amount": 5534, "nonce": 317}])
+        self.put("supply-pending.jsonl", [{"ts": 1795863911, "quote": "q-cc53815c21a76fd9", "state": "paying", "total": 5534}])
+        tx = "0x75d961f25e2744e950918e5f87c5aed1afc2efc24c9426c68c008680cf482494"
+        chain = SentChain({tx: {"from": OUR, "nonce": 317, "ok": True}})
+        got = self.intents([], {"ok": True, "diff": 0.0}, chain, 1795863911 + 3600)
+        self.assertEqual(got, ["intent-sends.jsonl:1"])
+
+    def test_the_same_nonce_sent_by_two_other_quotes_or_the_other_quote_on_two_nonces_keeps_the_alert(self):
+        c = CASES["1201"]
+        lines, rec, chain, now = self.case("1201")
+        with (self.d / "logs" / "sends.jsonl").open("a") as f:      # the other quote also wrote another nonce
+            f.write(json.dumps({"ts": c["ts"] + 40, "purpose": "supply", "order": c["other"], "amount": c["other_amount"],
+                                "nonce": c["k"] + 1}) + "\n")
+        self.assertIn("intent-sends.jsonl:1", self.intents(lines, rec, chain, now))
+        lines, rec, chain, now = self.case("1201")
+        with (self.d / "logs" / "sends.jsonl").open("a") as f:      # a third quote claims the same nonce with its own tx
+            f.write(json.dumps({"ts": c["ts"] + 40, "purpose": "supply", "order": "q-third", "amount": 1, "nonce": c["k"]}) + "\n")
+            f.write(json.dumps({"ts": c["ts"] + 41, "purpose": "supply", "order": "q-third", "amount": 1, "tx_hash": "0x" + "7" * 64}) + "\n")
+        chain.txs["0x" + "7" * 64] = {"from": OUR, "nonce": c["k"], "ok": True, "value_wei": W}
+        lines.append({"id": "supply-7", "kind": "supply", "tx_hash": "0x" + "7" * 64, "amount": 1, "delta": -1.0, "ts": c["ts"] + 42})
+        self.assertEqual(self.intents(lines, rec, chain, now), ["intent-sends.jsonl:1"])
+
+    def test_operator_close_still_works_and_needs_no_chain(self):
+        lines, rec, chain, now = self.case("1201")
+        self.put(pl.INTENTS_RESOLVED, [{"source": "sends.jsonl:1", "order": CASES["1201"]["q"], "note": "operator"}])
+        self.assertEqual(self.intents(lines, rec, chain, now), [])
+        self.assertEqual(chain.asked, [])
+        self.assertFalse(rec.get("intents_auto_closed"))
+
+    def test_reconcile_hands_its_chain_and_wallet_to_alerts(self):
+        seen = {}
+
+        def fake_alerts(d, lines, new, rec, now=None, pending=(), chain=None, address=None):
+            seen.update(chain=chain, address=address)
+            return []
+        chain = mock.Mock()
+        chain.balance_wei.return_value = 0
+        with mock.patch.object(pl, "sync", lambda *a, **k: ([], 0)), mock.patch.object(pl, "alerts", fake_alerts):
+            pl.reconcile(self.d, "m", "nocha12", chain, SHOP, 1.0)
+        self.assertIs(seen["chain"], chain)
+        self.assertEqual(seen["address"], SHOP)
+
+
+class SentTx(unittest.TestCase):
+    def test_sent_tx_reads_from_nonce_and_status(self):
+        c = pl.Chain("http://x")
+        answers = {"eth_getTransactionByHash": {"from": "0xAE9A", "nonce": "0x24f", "value": hex(14816 * W)},
+                   "eth_getTransactionReceipt": {"status": "0x1"}}
+        with mock.patch.object(c, "call", lambda m, p: answers[m]):
+            self.assertEqual(c.sent_tx("0x1"), {"from": "0xae9a", "nonce": 591, "value_wei": 14816 * W, "ok": True})
+        with mock.patch.object(c, "call", lambda m, p: None):
+            self.assertIsNone(c.sent_tx("0x1"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ def test(run, kit):
     r = run({'_inventory': big, '_now': now}, kit)
     assert r['ok'] and r['units'] == 60 and r['expired'] == 1 and r['balance'] == 4632038, r
     assert len(json.dumps(r, ensure_ascii=False)) < 5000, len(json.dumps(r, ensure_ascii=False))
-    assert len(r['skus']) == 20 and all(s['count'] == 3 and set(s['grades']) == set('ABC') for s in r['skus']), r['skus'][:2]
+    assert len(r['skus']) == 20 and all('count' not in s and sum(v[0] for v in s['grades'].values()) == 3 and set(s['grades']) == set('ABC') for s in r['skus']), r['skus'][:2]
     first = [s for s in r['skus'] if s['sku'] == 'G00000000'][0]
     assert first['grades']['C'] == [1, None, 2745, 7.0], first   # [n, price, floor, hours_left] (owner-1202-0910)        # 2745 x 0.99 = 2717.55 >= 2002+205+210+300 (11/30 profit), 2744 x 0.99 is not; the expired unit is not stock
     # owner-1202-0910: the live shop of 12/02 10:10 (card.json: 40 SKUs, 45 grades, 59 units) fits WITH every name
@@ -39,6 +39,15 @@ def test(run, kit):
     assert len(lv['skus']) == 40 and 'more_skus' not in lv and all(s.get('name') for s in lv['skus']), lv.get('more_skus')
     assert lv['grade_cols'][2].startswith('floor(') and '말하지 않' in lv['grade_cols'][2], lv.get('grade_cols')   # r1 I2
     assert len(json.dumps(lv, ensure_ascii=False)) <= 4800, len(json.dumps(lv, ensure_ascii=False))
+    # owner-1202 ③ (11:5x): the live answer also carries the clearance lines and their note (~470 characters); with
+    # them the 39-SKU / 56-unit shop went past LIMIT and every name was left out. Same shape here, 8 units near
+    # their date on clearance: still every name, nothing cut
+    near = [dict(live[k], unit='u-n%02d' % k, grade='C', cost=1000, category='식품>계란/유제품>계란', list_price=12900,
+                 expires_at=now + 3600 * (2 + k)) for k in range(8)]
+    lc = run({'_inventory': {'balance': 4069526, 'restock': {'open': False}, 'units': live[:50] + near}, '_now': now}, kit)
+    assert lc.get('clearance') and lc.get('note_clearance'), sorted(lc)
+    assert 'more_skus' not in lc and all(s.get('name') for s in lc['skus']) and len(lc['skus']) == 40, lc.get('more_skus')
+    assert len(json.dumps(lc, ensure_ascii=False)) <= 4800, len(json.dumps(lc, ensure_ascii=False))
     # by item name, the way customers and the agent say it; details stay short
     one = run({'sku': '먹을거리 7번', '_inventory': big, '_now': now}, kit)
     assert one['count'] == 3 and {i['sku'] for i in one['items']} == {'G00000007'} and 'cert' not in one['items'][0], one
