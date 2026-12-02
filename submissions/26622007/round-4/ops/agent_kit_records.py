@@ -1229,12 +1229,14 @@ def install(ak, logs, checkout=False):
             # review survey3 r2 I-A: a model line taken out does not cost the kit its own moments below
             if (asked is None and survey_trigger is not None and ev is not None and getattr(ev, 'kind', None) == 'a2a'
                     and not ev.done.is_set() and (args or {}).get('state') != 'failed'):
-                # the checkout always first (review I2): after a checkout in this reply (compose puts its terms before
-                # the text), after one earlier in this conversation, or in the conversation the survey is about
+                # the checkout always first (review I2): after one earlier in this conversation, or in the conversation
+                # the survey is about; survey-1202: a '산' of the same KST day also elsewhere, with the item named.
+                # Never in a reply that carries a checkout (pending-1240).
                 got = survey_trigger.take_for_reply(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
                                                     str((effective or {}).get('text') or ''), getattr(ev, 'text', ''),
                                                     checkout_now=live,
-                                                    had_checkout=lambda: _had_checkout(logs, str(getattr(ev, 'task', ''))))
+                                                    had_checkout=lambda: _had_checkout(logs, str(getattr(ev, 'task', ''))),
+                                                    item_name=NAMES.get)   # survey-1202: a '산' ask names the item
                 if got:
                     effective = dict(effective, text=str(effective.get('text') or '').rstrip() + got[0])
                     asked = got[1]
