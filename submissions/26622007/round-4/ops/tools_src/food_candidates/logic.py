@@ -115,7 +115,7 @@ def multi_pack(name):
     return bool(MULTI.search(str(name)[:160]))
 # words the customer said they do not want ('멸균두부나 연두부는 필요 없고', '연두부 말고', '상온 멸균 제품 제외',
 # '실큰두부나 연두부, 두부면은 찾지 않습니다'): an option named with one is marked not_wanted (owner-1202-0910)
-NOT_WANT = re.compile(r'([^.!?\n]{1,24}?)\s*(?:말고|빼고|제외|불필요|필요\s*없|찾지\s*않|찾는\s*게\s*아니|원치\s*않|원하지\s*않)')
+NOT_WANT = re.compile(r'([^.!?\n]{1,24}?)\s*(?:(?:말고|빼고)(?!\s*(?:는|은|다른\s*(?:건|거|것|걸|상품|제품|물건)|외))|제외|불필요|필요\s*없|찾지\s*않|찾는\s*게\s*아니|원치\s*않|원하지\s*않)')
 PARTICLE = re.compile(r'(?:이나|은|는|나|도|랑|이랑|와|과|이|가|을|를)$')
 NOT_SKIP = {'다른', '같은', '이상', '이하', '재고', '없으면', '있으면', '결제서', '가격', '방금', '찾고', '있으며', '대체품', '여러',
             '많은', '분량', '대량', '주문번호', '기한', '짧은', '처럼', '상품', '제품', '물건', '품목', '거기', '오늘', '지금'}
@@ -135,6 +135,8 @@ def not_wanted(text, own):
     most 8."""
     out = set()
     for m in NOT_WANT.finditer(str(text)[:600]):
+        if re.search(r'(?:말고|빼고|외에|외|밖에)\s*(?:는|은|도)?\s*$|[가-힣]만\s*$', m.group(1)):
+            continue                                    # 'X 말고는 필요 없어요' / 'X만': only X, nothing ruled out (r2 I1)
         ws = re.findall(r'[가-힣A-Za-z0-9]+[,·/]?', m.group(1))
         if not ws:
             continue
@@ -788,7 +790,8 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         tname = _plain((by_sku.get(top) or {}).get('name') or (opts[0].get('name') if opts else '') or '')
         ruled = lambda nots: any(w in tname for ws in nots.values() for w in ws)
         # review r1 I1: words alone do not split ('햇반' / '즉석밥', '사과' / '부사' on one SKU stay one entry)
-        same = next((x for x in seen.get(top, ()) if ruled(x['_nots']) == ruled(g['nots']) and x['_one'] == g['one']),
+        same = next((x for x in seen.get(top, ()) if ruled(x['_nots']) == ruled(g['nots'])
+                     and (x['_one'] == g['one'] or not multi_pack(tname))),
                     None) if opts else None
         if same is not None:                            # a refusing ask's first SKU already passed its filter
             e = same
@@ -1176,6 +1179,10 @@ def held_fit(e, by_sku, asked_sizes):
             why = 'other_size'
         elif e.get('small_pack_asked') and not small_pack(name):
             why = 'not_small_pack'
+        elif o.get('multi_pack'):                       # review r2 I2: 5팩 held for a one-package ask
+            why = 'multi_pack'
+        elif o.get('not_wanted'):                       # a name the customers ruled out ('연두부는 필요 없고')
+            why = 'not_wanted'
         h = {'sku': o.get('sku'), 'pack': o.get('pack'), 'we_hold': n}
         if why:
             h['why'] = why

@@ -543,6 +543,13 @@ def _test_tofu_unit_1202(g, K, now):
     assert nw('한돈 냉장 삼겹살 찾아요 냉동 제외', {'삼겹살'}) == {'냉동'}
     assert nw('흰우유 1L 있나요 저지방 말고', {'우유'}) == {'저지방'}
     assert nw('실큰두부나 연두부, 두부면은 찾지 않습니다', {'두부'}) == {'실큰두부', '연두부', '두부면'}
+    # review r2 I1: 'X 말고는 / X 말고 다른 건' is only X: nothing ruled out
+    assert nw('한돈 냉장 삼겹살 말고는 필요 없어요', {'삼겹살'}) == set() and nw('연두부 말고 다른 건 안 사요', {'두부'}) == set()
+    assert nw('한돈 외에는 원치 않아요', {'삼겹살'}) == set() and nw('연두부 말고 다른 두부', {'두부'}) == {'연두부'}
+    # review r2 I2: a plain one-block ask alone, the 5팩 held: held_not_fit (multi_pack), never held
+    e = g['asked_out_of_stock']([row('p', '두부 한 모', '두부 한 모 있나요? 연두부는 필요 없고요')], LIVE, {'Gd0204ca5': 8}, now, {})
+    assert len(e) == 1 and not any(h['sku'] == 'Gd0204ca5' for h in e[0].get('held', [])), e
+    assert [(h['sku'], h['why']) for h in e[0]['held_not_fit']] == [('Gd0204ca5', 'multi_pack')], e
     # review r1 I1: other words for the same first SKU stay one entry
     RICE = [f('G-rice', 'CJ 햇반 즉석밥 210g 1개')]
     es = g['asked_out_of_stock']([row('x', '햇반', '햇반 있나요'), row('y', '즉석밥', '즉석밥 있나요')], RICE, {}, now, {})
