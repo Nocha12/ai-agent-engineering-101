@@ -59,6 +59,8 @@ NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (re
 # (review r2 I1): '산' asks become rare. None of today's 8 would qualify; after_checkout (take_now) asks '산' only when
 # the payment is in before the next reply (0 of its 5 today) and contact_book sent none. That is the owner's rule
 # (대표님 #14913, 12:40 후보 2: the buyer is asked at the payment or not at all), not a fault.
+# Scope (review r3 m2): SALE_REPLY_TTL covers owed asks in take_for_reply only; after_checkout may still ask '산' up to
+# its own window after the sale and contact_book within a day, never in a checkout reply. Left as is (minimal guards).
 SALE_REPLY_TTL = 30 * 60
 LEFT_AFTER = 20 * 60             # a first no, then nothing for this long: the customer left
 EARLY = 600                      # an ask up to this long before the event (op bought in the same turn) covers it
@@ -410,7 +412,7 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
     The checkout always comes first (review I2): only in a conversation that already had one (had_checkout(): the kit
     reads logs/checkouts.jsonl) or in the very conversation the survey is about, never in a stock or price answer before
     that conversation's checkout. pending-1240: never in a reply that carries a checkout (the line used to go after it:
-    8 of 8 '산' asks went with the next purchase, 0 answered), and a '산' ask only within SALE_REPLY_TTL of the sale."""
+    8 of 8 '산' asks went with the next purchase, none answered about its sale; 김진자's reply was re-filed by survey-fix), and a '산' ask only within SALE_REPLY_TTL of the sale."""
     now = time.time() if now is None else now
     if SURVEY_Q in str(text or '') or APP in str(frm or '') or is_stop(said):
         return None

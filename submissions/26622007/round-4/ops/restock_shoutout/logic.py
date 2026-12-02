@@ -1331,13 +1331,14 @@ def _last_ask(kit, key, conv):
 
 def _open_ask(kit, key, conv, now):
     """pending-1240: the last ask when it is under ASK_ANSWERED_IN old and not answered or stopped yet (review r1 M1:
-    a second answer is not linked to an ask already closed); else None."""
+    a second answer is not linked to an ask already closed); else None. A survey_harness row does not close it (review r3
+    m1): the model's own record of the same answer still takes the ask's kind, and counted() then drops the harness row."""
     ask = _last_ask(kit, key, conv)
     if ask is None or ask.get('kind') not in SURVEY_KINDS or not 0 <= now - _num(ask.get('ts')) < ASK_ANSWERED_IN:
         return None
     t = _num(ask.get('ts'))
     for r in _survey_rows(kit, ('"answered"', '"opt_out"')):
-        if r.get('status') in ('answered', 'opt_out') and _num(r.get('ts')) >= t and (
+        if r.get('status') in ('answered', 'opt_out') and _num(r.get('ts')) >= t and r.get('by') != 'survey_harness' and (
                 (key and r.get('customer') == key) or (not key and conv and r.get('conversation') == conv)):
             return None
     return ask

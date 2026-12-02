@@ -328,7 +328,7 @@ class BuyPriceKnowsGradeAndTimeLeft(unittest.TestCase):
 
     def test_recent_sales_set_the_price_above_the_market_latest_first(self):
         """pending-1240 (12/02 실큰두부): B sold 3,156-3,349 in the morning, then 3,550 x 8 from 08:32; the expected B price
-        was the 24 h median 3,449.5 under the market's 3,538 and 12 of 14 quotes were refused. The last 5 of the day count,
+        was the 24 h median 3,449.5 under the market's 3,538 and 16 quotes 10:05-12:42 were refused (2 passed). The last 5 of the day count,
         above the market median too; an A unit with too few A sales is never under that B price."""
         import json, time
         now = time.time()

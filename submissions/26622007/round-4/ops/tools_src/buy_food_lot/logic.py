@@ -61,7 +61,7 @@ OWN_RECENT_H, OWN_MIN = 24, 3                 # our last 24 h of a grade when 3+
 # sales of the grade in the last 24 h (3+), allowed up to RECENT_CAP x the market median (only units that sold count
 # and our price follows our cost, so it is not left open: review r1 I1); the whole-round fallback stays capped at the
 # median. An A unit is never expected under our recent B price. Replay of the 16 refused 실큰두부 quotes (review r1 I2):
-# 3 would pass (B/C lots), the A lots and the 1-unit lot stay refused, the market cap did nothing here (+6). The profit
+# 3 would pass (B/C lots), the A lots and the 1-unit lot stay refused, the market cap did not bind here (the recent 3,550 is 1.003 x the market's 3,538). The profit
 # line (#14522 PROFIT_MIN, PROFIT_RATE, with_profit) is unchanged: only the price.
 OWN_LAST = 5
 RECENT_CAP = 1.10

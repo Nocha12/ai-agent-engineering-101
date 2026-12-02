@@ -222,7 +222,7 @@ class Reply(unittest.TestCase):
 
     def test_bought_ask_only_at_the_payment_never_with_the_next_checkout(self):
         """pending-1240 (12/02): 8 of 8 '산' asks went 17-283 min after the sale in the reply carrying the next checkout,
-        0 answered; 김진자 08:38 크리넥스 sale, asked 12:02 with a 김 checkout, her no to the 김 recorded as '안 산'."""
+        none answered about its sale; 김진자 08:38 크리넥스 sale, asked 12:02 with a 김 checkout, her no to the 김 recorded as '안 산'."""
         self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김진자-7fe0', 'conversation': 't-a', 'ts': T0 - 3 * 3600 - 24 * 60},
                   {'ref': 'sale:o2', 'kind': '산', 'customer': '여규민-323e', 'conversation': 't-b', 'ts': T0 - 23 * 60},
                   {'ref': 'sale:o3', 'kind': '산', 'customer': '간경자-6a3b', 'conversation': 't-c', 'ts': T0 - st.SALE_REPLY_TTL},
