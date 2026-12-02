@@ -216,7 +216,8 @@ class Compose(unittest.TestCase):
         self.assertEqual(attached, ())
         self.assertEqual(len(text), cd.REPLY_MAX)
 
-HINT = '결제는 buy에 agent: nocha12만 넣으면 됩니다. 토큰은 옮겨 적지 않아도 돼요'   # check-1510 §6-1, fixed text
+HINT = ('결제는 buy에 agent: nocha12만 넣으세요. checkout_jwt 칸은 비워 두세요(옮겨 적으면 한 글자만 달라도 "가게 지갑 서명이 아니다"로 '
+        '거절됩니다)')   # check-1510 §6-1, fixed text
 
 
 class BuyHint(unittest.TestCase):
@@ -243,7 +244,7 @@ class BuyHint(unittest.TestCase):
 
     def test_agent_name_is_the_one_passed(self):
         text, _ = cd.compose('x', [co(1)], set(), NOW, agent='shop-7')
-        self.assertIn('결제는 buy에 agent: shop-7만 넣으면 됩니다.', text)
+        self.assertIn('결제는 buy에 agent: shop-7만 넣으세요.', text)
         self.assertNotIn('nocha12', text)
 
     def test_no_name_or_bad_name_no_hint(self):
