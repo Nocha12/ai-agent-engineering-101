@@ -106,7 +106,7 @@ SMALL = re.compile(r'소량|소포장|작은|조금|혼자|(?<!\d)1\s?인|한\s?
 # owner-1202-0910: '두부 한 모', '한 팩', '낱개' ask for one package (12/02: of 100 tofu asks in 24 h most said 한 모 /
 # 한 팩 / 낱개; the 300g×5팩 연두부 came first and was bought 4 at a time, 8 unsold). Not a small-pack ask ('생수 6병 한
 # 팩' is one 12 L pack): it only ranks a name of 2+ packs (5팩, ×4팩) after one of a single pack, and marks it multi_pack
-ONE = re.compile(r'낱개(?!\s?포장)|한\s?(?:모|팩)(?!금|든|씩|양)|(?<![\d.])1\s?(?:모|팩)(?!\s?(?:짜리|씩|입|들이|세트|묶음)|[\d])')   # r4 I1: 1모, 두부한모   # not 한두 모 / 낱개포장 (review r3 I3)
+ONE = re.compile(r'낱개(?!\s?포장)|한\s?(?:모|팩)(?=$|[^가-힣]|짜리|[만요이은는을를도에로주])|(?<![\d.+])1\s?(?:모|팩)(?!\s?(?:씩|입|들이|세트|묶음)|[\d])')   # r4 I1: 1모, 두부한모   # not 한두 모 / 낱개포장 (review r3 I3)
 MULTI = re.compile(r'(?<![\d.])([2-9]|[1-9]\d{1,2})\s?(?:팩|모)(?![가-힣])')
 
 
@@ -868,10 +868,24 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
     listed = []
     for e in out:
         e.pop('_one', None)
-        ow, aw1 = e.pop('_one_who', set()), e.pop('_all_who', set())
+        open_who = e.get('_who') or set()               # review r5 I2: only the open askers (anon rows stay)
+        aw1 = {k for k in e.pop('_all_who', set()) if k in open_who or k.startswith('?')}
+        ow = e.pop('_one_who', set()) & aw1
         one = bool(ow) and 2 * len(ow) >= len(aw1)      # review r3 M1 / r4 I2: after the merges, whatever the order
-        for o in e.get('buy_options') or []:
-            if one and multi_pack(str((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '')):
+        bo = e.get('buy_options') or []
+        mp = lambda o: multi_pack(str((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or ''))
+        if one and bo and mp(bo[0]):                    # review r5 I2: a single pack first when one is offered
+            k = next((i for i, o in enumerate(bo) if not mp(o)), None)
+            if k:
+                full = {f: bo[0].pop(f, None) for f in ('list_price', 'shelf_hours', 'pack_size')}
+                bo[0] = {f: v for f, v in bo[0].items() if v not in (None, 0)}
+                x = by_sku.get(bo[k].get('sku')) or {}
+                first = bo.pop(k)
+                first.update(name=str(x.get('name') or first.get('name'))[:60], list_price=x.get('list_price'),
+                             shelf_hours=x.get('shelf_hours'))
+                bo.insert(0, first)
+        for o in bo:
+            if one and mp(o):
                 o['multi_pack'] = True
             else:
                 o.pop('multi_pack', None)

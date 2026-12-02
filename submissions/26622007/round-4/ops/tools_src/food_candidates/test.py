@@ -568,12 +568,16 @@ def _test_tofu_unit_1202(g, K, now):
     assert not any(o.get('multi_pack') for o in e[0]['buy_options']), e
     e = g['asked_out_of_stock']([row('a1', '찌개용 두부', '찌개용 두부 1모요'), row('a2', '두부', '두부한모 주세요')], LIVE, {'Gd0204ca5': 8}, now, {})
     assert e[0]['buy_options'][0]['sku'] == 'G5c96ee78' and [h['sku'] for h in e[0]['held_not_fit']] == ['Gd0204ca5'], e
+    # review r5 I2: served customers do not count; the 한 모 askers met, a plain asker left: the 5팩 is held again
+    plain_left = [row('m1', '두부', '두부 한 모 주세요'), row('m2', '두부', '두부 한모요'), row('m3', '두부', '두부 있나요')]
+    e = g['asked_out_of_stock'](plain_left, LIVE, {'Gd0204ca5': 8}, now, {}, served_to={'m1': [(now, 'G5c96ee78')], 'm2': [(now, 'G5c96ee78')]})
+    assert e and not any(o.get('multi_pack') for o in e[0]['buy_options']) and not e[0].get('held_not_fit'), e
     # review r1 I1: other words for the same first SKU stay one entry
     RICE = [f('G-rice', 'CJ 햇반 즉석밥 210g 1개')]
     es = g['asked_out_of_stock']([row('x', '햇반', '햇반 있나요'), row('y', '즉석밥', '즉석밥 있나요')], RICE, {}, now, {})
     assert len(es) == 1 and es[0]['customers'] == 2, es
     for t, one in (('두부 한 모', True), ('한두 모', False), ('낱개포장 두부', False), ('두부 한 팩이나 계란', True), ('낱개로', True),
-                   ('21팩', False), ('30구 한 판', False), ('한 팩씩 4개', False), ('두부', False), ('한 모금', False), ('찌개용 두부 1모요', True), ('두부 1팩만', True), ('두부한모 주세요', True), ('21팩', False), ('두부 한 모양', False)):
+                   ('21팩', False), ('30구 한 판', False), ('한 팩씩 4개', False), ('두부', False), ('한 모금', False), ('찌개용 두부 1모요', True), ('두부 1팩만', True), ('두부한모 주세요', True), ('21팩', False), ('두부 한 모양', False), ('찌개용 두부 1모짜리 주세요', True), ('간단한 모임용 두부', False), ('신선한 모짜렐라', False), ('확실한 팩트', False), ('두부 한모요', True), ('1+1팩', False)):
         assert bool(g['ONE'].search(t)) == one, t
     for name, multi in (('[농협] 안동생명콩 국산콩 연두부 300g×5팩', True), ('실큰두부 300g 4팩 상온보관', True),
                         ('실큰두부 300g 1팩', False), ('몽베스트 생수 2Lx6병(1팩)', False), ('두부 2모', True), ('콩 12팩입', False)):
