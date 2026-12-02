@@ -106,7 +106,7 @@ SMALL = re.compile(r'소량|소포장|작은|조금|혼자|(?<!\d)1\s?인|한\s?
 # owner-1202-0910: '두부 한 모', '한 팩', '낱개' ask for one package (12/02: of 100 tofu asks in 24 h most said 한 모 /
 # 한 팩 / 낱개; the 300g×5팩 연두부 came first and was bought 4 at a time, 8 unsold). Not a small-pack ask ('생수 6병 한
 # 팩' is one 12 L pack): it only ranks a name of 2+ packs (5팩, ×4팩) after one of a single pack, and marks it multi_pack
-ONE = re.compile(r'낱개|한두\s?모|(?<![가-힣])한\s?(?:모|팩)(?!금|든|씩)')
+ONE = re.compile(r'낱개(?!\s?포장)|(?<![가-힣])한\s?(?:모|팩)(?!금|든|씩)')   # not 한두 모 / 낱개포장 (review r3 I3)
 MULTI = re.compile(r'(?<![\d.])([2-9]|[1-9]\d{1,2})\s?(?:팩|모)(?![가-힣])')
 
 
@@ -134,7 +134,11 @@ def not_wanted(text, own):
     particles off, never a word of the ask itself (own: item and wanted) nor a size / generic / stop / degree word. At
     most 8."""
     out = set()
-    for m in NOT_WANT.finditer(str(text)[:600]):
+    text = str(text)[:600]
+    for m in NOT_WANT.finditer(text):
+        if re.match(r'\s*(?:말고|빼고)', text[m.end(1):]) and re.search(r'^[^.!?\n]{0,16}?다른[^.!?\n]{0,14}?(?:필요\s*없|안\s|원치|원하지|싫|찾지\s*않)',
+                                                                   text[m.end():m.end() + 40]):
+            continue                                    # 'X 말고 다른 X는 필요 없어요': only X (review r3 I2)
         if re.search(r'(?:말고|빼고|외에|외|밖에)\s*(?:는|은|도)?\s*$|[가-힣]만\s*$', m.group(1)):
             continue                                    # 'X 말고는 필요 없어요' / 'X만': only X, nothing ruled out (r2 I1)
         ws = re.findall(r'[가-힣A-Za-z0-9]+[,·/]?', m.group(1))
@@ -649,7 +653,9 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         g['prefer'] |= set(_spec(wanted + ' ' + str(r.get('last_message') or ''))) - set(must)
         g['size'] = list(dict.fromkeys(g['size'] + r['_size']))[:3]
         g['small'] = g['small'] or bool(SMALL.search(said))
-        g['one'] = g['one'] or bool(ONE.search(item + ' ' + wanted + ' ' + str(r.get('last_message') or '')[:400]))
+        # review r3 I3: an ask naming a multi-pack itself ('연두부 300g×5팩 한 팩') is not a one-package ask
+        g['one'] = g['one'] or (bool(ONE.search(item + ' ' + wanted + ' ' + str(r.get('last_message') or '')[:400]))
+                                and not multi_pack(item + ' ' + wanted))
         g['heads'] |= set(_item_words(item)[-1:])       # the thing itself: the last word of the item ('유기농 무': 무)
         if len(g['words']) < 16:                        # the customer's own words / sizes (item and wanted, not the chat)
             g['words'] = list(dict.fromkeys(g['words'] + tokens(_clean(item)) + tokens(_clean(wanted))))[:16]
@@ -808,6 +814,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
                 e['_when'][c] = max(e['_when'].get(c, 0), t)
             e['_sizes'] |= g['sizes']
             e['_iw'] |= _ask_words(g)
+            e['_one'] = e['_one'] or g['one']             # review r3 M1: order-free
             e['_exact'] = e['_exact'] and bool(g['sku'])
             e['_must'] |= g['must']
             e['_prefer'] |= g['prefer']
@@ -855,7 +862,10 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
     out.sort(key=lambda x: (-max(x['customers'], x.get('_both', 0)), -x['asks']))   # all who asked the item (r10 M2)
     listed = []
     for e in out:
-        e.pop('_one', None)
+        if e.pop('_one', False):                        # review r3 M1: marked after the merges, whatever the order
+            for o in e.get('buy_options') or []:
+                if multi_pack(str((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '')):
+                    o['multi_pack'] = True
         nots, who = e.pop('_nots', {}), e.get('_who') or set()
         for o in e.get('buy_options') or []:            # owner-1202-0910: customers of this entry who ruled the name out
             plain = _plain((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '')
@@ -1181,8 +1191,6 @@ def held_fit(e, by_sku, asked_sizes):
             why = 'not_small_pack'
         elif o.get('multi_pack'):                       # review r2 I2: 5팩 held for a one-package ask
             why = 'multi_pack'
-        elif o.get('not_wanted'):                       # a name the customers ruled out ('연두부는 필요 없고')
-            why = 'not_wanted'
         h = {'sku': o.get('sku'), 'pack': o.get('pack'), 'we_hold': n}
         if why:
             h['why'] = why
