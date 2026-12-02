@@ -14,3 +14,4 @@ logs/messages.jsonl
 logs/decisions.jsonl
 logs/talk.jsonl
 app-data/
+logs/ax-memory/

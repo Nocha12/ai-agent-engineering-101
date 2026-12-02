@@ -34,6 +34,7 @@ CLI (market host, not inside the kit):
   python3 ops/ax_memory.py eval --dir <round-4>       replay: repurchase prediction on past data (numbers for the report)
   python3 ops/ax_memory.py recall --dir <round-4> --customer NAME
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -313,9 +314,26 @@ class Memory:
 
     # ---- the periodic job ----------------------------------------------------------------------------------------
     def tick(self, pages=TICK_PAGES, force=False):
-        """Read what is new (every INGEST_EVERY s), consolidate (every CONSOLIDATE_EVERY s). Returns a small report."""
+        """Read what is new (every INGEST_EVERY s), consolidate (every CONSOLIDATE_EVERY s). Returns a small report.
+        One writer at a time (review r1 M2): the kit's thread and a CLI run share logs/ax-memory/.lock; the one that
+        finds it taken skips this round instead of appending with its own key set."""
         now = self.clock()
-        self.load()
+        if not force and now - self.ingest_at < INGEST_EVERY and now - self.consolidate_at < CONSOLIDATE_EVERY:
+            return {}
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.dir / '.lock', 'a') as lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return {'skipped': 'another writer holds logs/ax-memory/.lock'}
+            try:
+                self.keys = None                       # another writer may have appended since: reload the keys
+                self.load()
+                return self._tick(now, pages, force)
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+
+    def _tick(self, now, pages, force):
         rep = {}
         if force or now - self.ingest_at >= INGEST_EVERY:
             self.ingest_at = now

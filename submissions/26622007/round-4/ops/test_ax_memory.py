@@ -292,6 +292,23 @@ class ContactBookHook(Base):
         self.assertTrue((self.root / 'logs' / 'contact-book.json').exists())
 
 
+class OneWriter(Base):
+    def test_a_held_lock_skips_the_round(self):
+        import fcntl
+        self.write_logs()
+        d = self.root / 'logs' / 'ax-memory'
+        d.mkdir(parents=True)
+        with open(d / '.lock', 'a') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            import subprocess
+            code = ("import sys;sys.path.insert(0,%r);import ax_memory as M;"
+                    "print(M.Memory(%r,get=lambda u:[]).tick(force=True))") % (str(OPS), str(self.root))
+            out = subprocess.run([sys.executable, '-I', '-c', code], capture_output=True, text=True, timeout=60).stdout
+        self.assertIn('skipped', out)
+        self.assertFalse((d / 'edges.jsonl').exists())
+        self.assertIn('views', self.mem(Feed([])).tick(force=True))
+
+
 class Py39(unittest.TestCase):
     def test_parses_with_the_system_python(self):
         import ast
