@@ -241,7 +241,21 @@ def test(run, kit):
         g['post'] = market([(200, {'units': ['u-1', 'u-2']})])
         g['break_even'] = lambda *a, **k: (8999, 'test')
         r = run({'sku': 'egg', 'qty': 2}, Wallet())
-        assert 'break-even' in r['error'] and r['max_goods'] == 8999, r
+        assert 'break-even' in r['error'] and r['max_goods'] == 8999 and 'retry' not in r, r   # no grades: no hint
+        # owner-1202-0910 (#14522 tofu): a lot refused for its C units says the qty without them, when that passes
+        mixed = dict(QUOTE, units=[{'unit': 'u-%d' % i, 'grade': gr} for i, gr in enumerate('ACBC')])
+        g['post'] = lambda c, url, obj, headers: (402, mixed) if 'sku' in obj else (200, {'units': ['u-0']})
+        for per2, hint in ((4600, True), (4400, False)):     # 2 of 4 at 9000/4 each = 4500
+            g['break_even'] = lambda s, q, *a, per2=per2, **k: ((8999 if q == 4 else per2 if q == 2 else 0), 'test')
+            w = Wallet()
+            r = run({'sku': 'egg', 'qty': 4}, w)
+            assert 'break-even' in r['error'] and r['max_goods'] == 8999 and not w.paid, r
+            assert ('qty: 2}' in r.get('retry', '') and 'C 등급 2개' in r['retry']) == hint, (per2, r)
+        one_ok = dict(QUOTE, units=[{'unit': 'u-%d' % i, 'grade': gr} for i, gr in enumerate('CCBC')])
+        g['post'] = lambda c, url, obj, headers: (402, one_ok) if 'sku' in obj else (200, {'units': ['u-0']})
+        g['break_even'] = lambda s, q, *a, **k: ((8999 if q == 4 else 10 ** 9), 'test')
+        assert 'retry' not in run({'sku': 'egg', 'qty': 4}, Wallet())     # one unit left: the gas alone, no hint
+        g['post'] = market([(200, {'units': ['u-1', 'u-2']})])
         g['break_even'] = lambda *a, **k: (9000, 'test')
         INV['balance'] = 9000 + 1000 - 1
         w = Wallet()

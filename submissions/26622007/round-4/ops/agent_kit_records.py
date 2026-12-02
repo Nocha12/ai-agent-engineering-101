@@ -456,10 +456,11 @@ def told_from(res, by_id=False):
     for s in res.get('skus') or []:
         if isinstance(s, dict) and isinstance(s.get('sku'), str):
             g = s.get('grades') if isinstance(s.get('grades'), dict) else {}
+            # owner-1202-0910: a grade is [n, price, floor, hours_left] now (names fit); the old {'price': ..} still read
+            price = lambda v: (v.get('price') if isinstance(v, dict) else v[1] if isinstance(v, list) and len(v) > 1 else None)
             out[s['sku']] = {'name': s.get('name') if isinstance(s.get('name'), str) else None,
                              'count': s.get('count') if type(s.get('count')) is int else None,
-                             'prices': {str(k): v['price'] for k, v in g.items()
-                                        if isinstance(v, dict) and type(v.get('price')) is int}}
+                             'prices': {str(k): price(v) for k, v in g.items() if type(price(v)) is int}}
     asked = res.get('sku') if isinstance(res.get('sku'), str) else None
     items = [i for i in res.get('items') or [] if isinstance(i, dict) and isinstance(i.get('sku'), str)]
     one = asked is not None and all(i['sku'] == asked for i in items) and type(res.get('count')) is int
