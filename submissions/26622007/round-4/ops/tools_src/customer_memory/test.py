@@ -26,6 +26,9 @@ def test(run, kit):
         with open(p,encoding='utf-8') as f: db=json.load(f)
         assert [x.split(':',1)[-1] for x in db['민지']['개인 맥락'][-3:]]==['소포장 선호','아이 둘','주말 장보기'], db['민지']['개인 맥락']
         assert len(db['민지']['개인 맥락'])==len(set(db['민지']['개인 맥락'])), db['민지']['개인 맥락']   # review M4: get echoed back
+        run({'op':'update','customer':'민지','fields':{'불만·환불':'포장 상태 문의'}},K())                   # a complaint again counts
+        with open(p,encoding='utf-8') as f: db=json.load(f)
+        assert db['민지']['불만·환불'].count(db['민지']['불만·환불'][-1])==2, db['민지']['불만·환불']
         assert run({'op':'update','customer':'민지','fields':{'개인 맥락 키워드x':'?'}},K())['unknown']==['개인 맥락 키워드x']
         run({'op':'update','customer':'수진','fields':{'선호 품목':['쌀']}},K())
         with open(p,encoding='utf-8') as f: db=json.load(f)

@@ -772,6 +772,14 @@ def test(run, kit):
         r5 = run(dict(ra, unit='u-ro6', order='o-ro5', inquiry_task='t-ro5', task='t-ro5',
                       _inventory=dict(inv, units=[ro4, rw])), kit)  # offered unit held by o-ro4: as asked
         assert r5['ok'] and (r5['payload']['price'], r5['payload']['unit']) == (78675, 'u-ro6'), r5
+        rd = dict(rx, sku='Grd', unit='u-rd1', cert={'unit': 'u-rd1', 'grade': 'B'})    # review r3 M1: pins r2 I1
+        with open('logs/regular-offers.test.jsonl', 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'ts': int(tn - 60), 'customer': '장정열-59c6', 'sku': 'Grd', 'unit': 'u-rd1', 'grade': 'B',
+                                'price': 70000, 'floor': 0}) + '\n')
+        d1 = run(dict(ra, unit='u-rd1', order='o-rd1', inquiry_task='t-rd', task='t-rd', _inventory=dict(inv, units=[rd])), kit)
+        d2 = run(dict(ra, unit='u-rd1', order='o-rd2', inquiry_task='t-rd', task='t-rd 2', _inventory=dict(inv, units=[rd])), kit)
+        assert d1['ok'] and d1['payload']['price'] == 70000 and 'duplicate_of' not in d1, d1
+        assert d2['ok'] and d2.get('duplicate_of') == 'o-rd1', d2                       # same unit, same inquiry: flagged
         rs = dict(ro, unit='u-ro9', cert={'unit': 'u-ro9', 'grade': 'B'})            # review r1 M2: offered unit sold,
         ra2 = dict(rx, unit='u-roa', cert={'unit': 'u-roa', 'grade': 'B'})           # another one whose floor allows it
         r5b = run(dict(ra, unit='u-roa', order='o-ro5b', inquiry_task='t-ro5b', task='t-ro5b',
