@@ -16,8 +16,8 @@ customer who says no once gets one re-offer and usually leaves, so the second no
    - a buyer with an A2A card: ops/contact_book.py sends it (its own one-a-day rules);
    - anyone else: take_for_reply() is called by the kit (ops/agent_kit_records.py) right before a reply goes to that
      customer (named: any conversation; anonymous: the same conversation) and puts the sentence at the very end.
-     Never in a reply that carries a checkout: the checkout always comes first, the survey in a later reply. A '산'
-     ask goes in a reply only within SALE_REPLY_TTL of the sale and never in a reply carrying a checkout (pending-1240).
+     Never in a reply that carries a checkout (pending-1240: the line used to go after the checkout), the survey in a
+     later reply; a '산' ask only within SALE_REPLY_TTL of the sale.
 2b. 12/02 (owner 1202, 대표님 다섯 조건 ①·④): two more moments decided in the kit's own reply, take_now():
    - after_checkout: the reply right after the one that carried a checkout in the same conversation
      (checkout_reply_before(): its delivery_bound row in logs/checkouts.jsonl, that reply out in logs/messages.jsonl,
@@ -54,7 +54,9 @@ NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (re
 # pending-1240 (12/02 12:40 check): all 8 '산' asks of the day went 17-283 min after the sale, each in the reply that
 # carried that customer's next checkout, and 0 of 8 were answered; 김진자 12:02 got the 08:38 크리넥스 ask with a 김
 # checkout and her no to the 김 was recorded as a '안 산' answer. A '산' ask now goes in a reply only at the payment:
-# within SALE_REPLY_TTL of the sale and never in a reply that carries a checkout (A2A card holders: contact_book, as before).
+# within SALE_REPLY_TTL of the sale; and no owed ask of any kind rides a reply that carries a checkout (review r1 I3: a
+# '안 산' ask there mixes the same way). In practice the '산' next-reply path rarely fires now (0 of today's 8 would
+# qualify, review r1 M6): the buyers are asked by after_checkout (take_now) and, with an A2A card, by contact_book.
 SALE_REPLY_TTL = 30 * 60
 LEFT_AFTER = 20 * 60             # a first no, then nothing for this long: the customer left
 EARLY = 600                      # an ask up to this long before the event (op bought in the same turn) covers it
@@ -403,10 +405,10 @@ def _shoutout(root):
 def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False, had_checkout=None):
     """(line to add at the end of the reply, ask row) when a pending survey is owed to this customer and may be asked
     now; else None. The ask row is written first (under LOCK): a reply that then fails is withdrawn().
-    The checkout always comes first (review I2): only in a reply that carries a checkout (the line goes after it), in a
-    conversation that already had one (had_checkout(): the kit reads logs/checkouts.jsonl), or in the very conversation
-    the survey is about. Never in a stock or price answer before that conversation's checkout. A '산' ask only at the
-    payment (pending-1240): within SALE_REPLY_TTL of the sale, never in a reply that carries a checkout."""
+    The checkout always comes first (review I2): only in a conversation that already had one (had_checkout(): the kit
+    reads logs/checkouts.jsonl) or in the very conversation the survey is about, never in a stock or price answer before
+    that conversation's checkout. pending-1240: never in a reply that carries a checkout (the line used to go after it:
+    8 of 8 '산' asks went with the next purchase, 0 answered), and a '산' ask only within SALE_REPLY_TTL of the sale."""
     now = time.time() if now is None else now
     if SURVEY_Q in str(text or '') or APP in str(frm or '') or is_stop(said):
         return None
@@ -417,10 +419,10 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
         return None
     pend = [p for p in read_pending(root) if now - _num(p.get('ts')) < NEXT_REPLY_TTL
             and ((name and p.get('customer') == name) or (not p.get('customer') and conv and p.get('conversation') == conv))
-            and not (p.get('kind') == '산' and (checkout_now or now - _num(p.get('ts')) >= SALE_REPLY_TTL))]
-    if not pend:
-        return None
-    if not checkout_now and not any(p.get('conversation') == conv for p in pend):
+            and not (p.get('kind') == '산' and now - _num(p.get('ts')) >= SALE_REPLY_TTL)]
+    if not pend or checkout_now:
+        return None                                     # pending-1240 (review r1 I3): never with a checkout
+    if not any(p.get('conversation') == conv for p in pend):
         try:
             if not (had_checkout is not None and had_checkout()):
                 return None                             # this conversation's checkout has not come yet

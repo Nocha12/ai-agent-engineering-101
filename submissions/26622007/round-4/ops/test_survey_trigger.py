@@ -233,8 +233,10 @@ class Reply(unittest.TestCase):
         self.assertIsNone(st.take_for_reply(self.d, FROM % '간경자-6a3b', 't-c', '네', '잘 받았어요', T0))   # 30 min: over
         got = st.take_for_reply(self.d, FROM % '여규민-323e', 't-b', '네, 고마워요.', '결제했어요', T0)    # 23 min, no checkout
         self.assertEqual((got[1]['kind'], got[1]['ref']), ('산', 'sale:o2'))
-        got = st.take_for_reply(self.d, FROM % '한씨-0003', 't-n', '두부 B 결제서예요.', '두부 주세요', T0, checkout_now=True)
-        self.assertEqual(got[1]['kind'], '안 산')                          # the other kinds: as before
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '한씨-0003', 't-n', '두부 B 결제서예요.', '두부 주세요', T0,
+                                            checkout_now=True))           # review r1 I3: no kind rides a checkout
+        got = st.take_for_reply(self.d, FROM % '한씨-0003', 't-n', '네', '고마워요', T0, had_checkout=lambda: True)
+        self.assertEqual(got[1]['kind'], '안 산')                          # a later reply: as before
 
     def test_anonymous_only_in_its_own_conversation_app_guest_never(self):
         self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': None, 'conversation': 't-anon', 'ts': T0 - 600})

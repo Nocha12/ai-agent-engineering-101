@@ -1183,6 +1183,9 @@ class Live(unittest.TestCase):
         last = self.survey_rows()[-1]
         self.assertEqual((last['kind'], last['ref'], last['asked_ts'], last['said_kind'], last['sku'], last['ask_sku']),
                          ('산', 'sale:o-2c13', T0 - 31, '안 산', 'GIM', 'TISSUE'))
+        c = self.call(op='survey', customer='김진자-7fe0', kind='안 산', sku='GIM', answer='김은 그래도 비싸요')
+        last = self.survey_rows()[-1]                     # review r1 M1: the ask is answered already: not linked again
+        self.assertEqual((last['kind'], 'ref' in last, 'said_kind' in last), ('안 산', False, False))
         self.at(T0 + 3 * 3600)
         b = self.call(op='survey', customer='김진자-7fe0', kind='안 산', sku='GIM', answer='김은 비싸요')
         last = self.survey_rows()[-1]
