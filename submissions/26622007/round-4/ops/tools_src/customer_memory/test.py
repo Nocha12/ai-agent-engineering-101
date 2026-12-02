@@ -25,6 +25,7 @@ def test(run, kit):
         assert r.get('ok') is True, r
         with open(p,encoding='utf-8') as f: db=json.load(f)
         assert [x.split(':',1)[-1] for x in db['민지']['개인 맥락'][-3:]]==['소포장 선호','아이 둘','주말 장보기'], db['민지']['개인 맥락']
+        assert len(db['민지']['개인 맥락'])==len(set(db['민지']['개인 맥락'])), db['민지']['개인 맥락']   # review M4: get echoed back
         assert run({'op':'update','customer':'민지','fields':{'개인 맥락 키워드x':'?'}},K())['unknown']==['개인 맥락 키워드x']
         run({'op':'update','customer':'수진','fields':{'선호 품목':['쌀']}},K())
         with open(p,encoding='utf-8') as f: db=json.load(f)

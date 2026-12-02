@@ -937,20 +937,30 @@ def _create(args, kit, box):
         price = shown
     kept = kept if kept is not None and price == kept['price'] and asked is None else None
     reg = regular_offer_for(kit, args.get('buyer'), sku, grade, now) if not cl and cash is None else None
+    reg_moved = None
     if reg is not None and price > reg['price']:      # pending-1540: the regular price named to this buyer
         if reg['price'] >= low:
             price = reg['price']
-        else:
-            x = unit_now(inv, reg.get('unit'))
-            if x and x.get('sku') == sku and x.get('grade') == grade and cert_grade(x.get('cert')) in (None, grade) \
-                    and x.get('unit') not in paid_units and unit_cash(qs, x, now) is None and not _on_clear(x, shown, now) \
+        else:                                        # under this unit's floor: a unit whose own floor allows it, the
+            # offered one first (review r1 M2: any of the SKU and grade), never one with a live checkout of anyone,
+            # this inquiry's too (review r1 I1: two creates must not land on one unit), never clearance or cash-out
+            def fits_reg(x):
+                return isinstance(x, dict) and x.get('sku') == sku and x.get('grade') == grade \
+                    and unit_now(inv, x.get('unit')) and cert_grade(x.get('cert')) in (None, grade) \
+                    and x.get('unit') not in paid_units and unit_cash(qs, x, now) is None \
+                    and not _on_clear(x, shown, now) \
                     and floor_price(_cost(x.get('cost')), bool(args.get('endgame')), x, now) <= reg['price'] \
-                    and not open_hold(kit, x.get('unit'), order, now, holder and str(holder)):
-                u, unit_id, price = x, x.get('unit'), reg['price']
+                    and not open_hold(kit, x.get('unit'), order, now)
+            regs = sorted((x for x in inv.get('units') or [] if fits_reg(x)),
+                          key=lambda x: (x.get('unit') != reg.get('unit'), _short(x, now), _hours_left(x, now) is None,
+                                         _hours_left(x, now) or 0, str(x.get('unit'))))
+            if regs:
+                reg_moved = {'unit': unit_id, 'floor': low}
+                u, unit_id, price = regs[0], regs[0].get('unit'), reg['price']
                 low = floor_price(_cost(u.get('cost')), bool(args.get('endgame')), u, now)
         kept = None if price == reg['price'] else kept
     reg = reg if reg is not None and price == reg['price'] else None
-    moved = None
+    moved = reg_moved                                # review r1 I1: the reply is told the unit changed
     if price < low and not cl and cash is None:
         # owner-0910 D1 (김치 Gee21123c B: one unit at cost 7,816 lifted the whole grade to 9,105 and none sold): the
         # shown price now clears the grade's cheapest unit only. Under this unit's own floor, another unit of the same
@@ -1006,6 +1016,7 @@ def _create(args, kit, box):
                  and unit_now(inv, x.get('unit')) and x.get('sku') == u.get('sku') and x.get('grade') == grade
                  and (cert_grade(x.get('cert')) in (None, grade))
                  and price >= unit_floor(x, bool(args.get('endgame')), now, shown, unit_cash(qs, x, now))
+                 and not (reg is not None and (unit_cash(qs, x, now) is not None or _on_clear(x, shown, now)))   # 1540 M5
                  and x.get('unit') not in paid_units                                      # review-v2 I1
                  and not open_hold(kit, x.get('unit'), order, now, holder, rows)]
         # review floor-r2 I1: the shown price clears only the grade's cheapest unit now, so a stand-in is picked by the
@@ -1089,7 +1100,8 @@ def _create(args, kit, box):
             f'요청한 단위({moved["unit"]})는 원가가 높아 이 가격으로 낼 수 없어 같은 품목·등급의 {unit_id}로 냈습니다'
             if 'raised_from' not in moved else
             f'이 단위는 원가가 높아 안내가 {moved["raised_from"]:,}로 낼 수 없어 이 단위 하한 {price:,}로 냈습니다'))
-    if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear and kept is None:   # r1 I2
+    if shown is None and not args.get('endgame') and not cl and not cl0 and not auto_clear and kept is None \
+            and reg is None:                         # r1 I2; pending-1540 review r1 M1: a regular price is never the quote
         try:                                         # the first price used becomes the shown price; never blocks
             # owner-0910 (12/1 01:54 단팥빵 G78043c87 B 8,175 stored as 7,573 under a stale A 7,464): a price that
             # quote_fit would cut to a higher grade's stored quote is not stored; this checkout keeps the agreed price
