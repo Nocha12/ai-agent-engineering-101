@@ -362,7 +362,7 @@ class BuyPriceKnowsGradeAndTimeLeft(unittest.TestCase):
                 f.write(json.dumps({'ts': now - self.H, 'sku': self.sku, 'grade': 'B', 'amount': med * 3, 'unit': 'b%d' % i}) + '\n')
                 f.write(json.dumps({'ts': now - self.H, 'sku': self.sku, 'grade': 'A', 'amount': int(med * 0.9), 'unit': 'a%d' % i}) + '\n')
             for i in range(5):                          # review r2 M2: future rows (a replay clock) would be the last 5
-                f.write(json.dumps({'ts': now + (5 + i) * self.H, 'sku': self.sku, 'grade': 'A', 'amount': 1,
+                f.write(json.dumps({'ts': now + (5 + i) * self.H, 'sku': self.sku, 'grade': 'B', 'amount': 1,
                                     'unit': 'future%d' % i}) + '\n')
         cap = med * self.g['RECENT_CAP']
         self.assertEqual(self.g['expected_sells'](self.sku, [b, a], now, self.item[3], med), [cap, cap])
