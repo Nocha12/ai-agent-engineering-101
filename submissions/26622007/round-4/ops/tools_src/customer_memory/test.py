@@ -4,6 +4,7 @@ class K:
 
 def test(run, kit):
     p='customers.test.json'
+    M='logs/ax-memory/'
     try:
         if os.path.exists(p): os.remove(p)
         full="A2A message from customer says it is '민지'"
@@ -34,6 +35,24 @@ def test(run, kit):
         assert not any('app' in k.lower() or 'guest' in k.lower() for k in db)
         assert run({'op':'get','customer':'Customer did not say who it is'},K())=={'anonymous':True}
         assert 'known_fields' in run({'op':'update','customer':'민지','fields':{'잘못된 칸':1}},K())
+        assert '기억' not in run({'op':'get','customer':'민지'},K()) and run({'op':'due'},K())['items']==[]
+        os.makedirs(M, exist_ok=True)
+        with open(M+'customers.test.md','w',encoding='utf-8') as f:
+            f.write('# t\n\n## 민지\n<!-- observed: 2026-12-02 | status: active -->\n- Prefer 작은 포장이나 1개 단위를 먼저 권한다(우리 가게 거절 이유 양 2회)\n'
+                    '<!-- observed: 2026-12-01 | status: superseded -->\n- Always 입고·재구매 알림을 원한다(동의 12/01)\n\n'
+                    '## 수진\n<!-- observed: 2026-12-02 | status: active -->\n- Never 먼저 연락하지 않는다(수신 거부 12/02)\n')
+        with open(M+'views.test.json','w',encoding='utf-8') as f:
+            json.dump({'ts':1,'mine':{'민지':[{'sku':'G1','name':'[브랜드] 우유 1L','eta_h':2.0,'every_h':30.0}]},'decl':{'민지':'qty'},
+                       'persuade':{'qty':{'step':'reoffer','n':4,'won':2}},'sku_due':[{'sku':'G1','name':'[브랜드] 우유 1L','due':5,'ours_due':3}]},f,ensure_ascii=False)
+        g=run({'op':'get','customer':full},K())['기억']
+        assert g[0].startswith('Prefer 작은 포장') and not any(x.startswith(('Always','Never')) for x in g), g
+        assert any('우유 1L' in x and '30시간마다' in x and '약 2시간 뒤' in x for x in g) and any("'한 번 다시 권함'" in x and '2/4' in x for x in g), g
+        assert run({'op':'get','customer':'수진'},K())['기억']==['Never 먼저 연락하지 않는다(수신 거부 12/02)']
+        assert run({'op':'get','customer':'새손님'},K())=={'new':True}
+        assert run({'op':'due'},K())['items']==[{'sku':'G1','name':'우유 1L','due':5,'our_customers_due':3}]
         return 'ok'
     finally:
-        if os.path.exists(p): os.remove(p)
+        for q in (p, M+'customers.test.md', M+'views.test.json'):
+            if os.path.exists(q): os.remove(q)
+        try: os.rmdir(M)   # only when the test made it (empty); a shop's real memory stays
+        except OSError: pass

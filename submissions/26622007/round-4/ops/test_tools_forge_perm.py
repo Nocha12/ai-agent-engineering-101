@@ -20,7 +20,7 @@ sys.path.insert(0, str(OPS))
 import install_restock_shoutout  # noqa: E402  (stdlib at import; the kit is imported only in main())
 import install_tools  # noqa: E402
 
-TOOLS = ['private_checkout', 'check_item_inventory', 'write_shop_card', 'refresh_full_card', 'restock_shoutout']
+TOOLS = ['private_checkout', 'check_item_inventory', 'write_shop_card', 'refresh_full_card', 'restock_shoutout', 'customer_memory']   # G 12/02: its test writes logs/ax-memory fixtures
 MARK = '@@forge-result@@ '
 
 

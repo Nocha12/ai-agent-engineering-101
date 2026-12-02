@@ -53,6 +53,10 @@ SURVEY_LOST_WINDOW = 6 * 3600    # an unpaid checkout ('안 산') is asked about
 SURVEY_PENDING_TTL = 24 * 3600   # a survey owed (logs/survey-pending.json) is sent within this long of its event
 PHONE = re.compile(r'(?<!\d)(?:0\d{1,2}[- .]?\d{3,4}[- .]?\d{4})(?!\d)')
 EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
+try:                                                    # 12/02 G: the memory graph (ops/ax_memory.py), read on this thread
+    import ax_memory as _axm
+except Exception:                                       # missing or broken: the book and the pushes go on without it
+    _axm = None
 try:                                                    # 12/01 survey trigger: pending surveys, the narrow stop (review N1)
     import survey_trigger as _st
 except Exception:                                       # missing or broken: no pending surveys, the old stop words
@@ -249,6 +253,7 @@ class Book:
         self.book_at = self.card_at = 0.0
         self.log = self.dir / 'logs' / 'contact-push.jsonl'
         self.state_path = self.dir / 'logs' / 'contact-push.json'
+        self.mem = None
 
     def base(self):
         b = getattr(self.market, 'base', None)
@@ -345,6 +350,15 @@ class Book:
             b = build_book(self.dir, now)
             write_json(str(self.dir / 'logs' / 'contact-book.json'), b)
             self._write({'ts': now, 'book': len(b['buys']), 'skus': sum(len(v) for v in b['buys'].values())})
+        if _axm is not None:                            # G: new ledger/talk/log rows every 10 min, consolidation every 30
+            try:
+                if self.mem is None:
+                    self.mem = _axm.Memory(self.dir, get=lambda url: self.get_json(url, timeout=20)[1], clock=self.clock)
+                rep = self.mem.tick()
+                if rep:
+                    self._write({'ts': now, 'memory': rep})
+            except Exception as e:                      # noqa: BLE001  the book and the pushes go on without it
+                self._write({'ts': now, 'memory_error': f'{type(e).__name__}: {str(e)[:200]}'})
         if now - self.card_at < CARD_EVERY:
             return
         self.card_at = now
@@ -353,6 +367,11 @@ class Book:
             self._write({'ts': now, 'cards': None, 'status': st})
             return
         cards = card_buyers(agents)
+        if _axm is not None:                            # G: the contact rank first (due items, neighbours, our buys)
+            try:
+                cards = _axm.order_cards(self.dir, cards)
+            except Exception:                           # noqa: BLE001
+                pass
         state = self.state()
         if state is None:
             self._write({'ts': now, 'cards': len(cards), 'error': 'contact-push.json unreadable: nothing sent, fix it by hand'})

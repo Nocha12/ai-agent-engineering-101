@@ -38,7 +38,83 @@ def clean_speech(value):
         out.append('손님 말:' + s[:10])
     return out
 
+MEM = 'logs/ax-memory/'          # ops/ax_memory.py writes these (the kit's contact_book thread); this tool only reads
+MEM_LINES = 4
+STEPS = {'reoffer': '한 번 다시 권함', 'close': '정중히 끝냄', 'nothing': '다시 권하지 않음'}
+REASONS = {'price': '가격', 'qty': '양', 'grade': '등급·기한', 'other': '기타'}
+
+
+def _views(testing):
+    try:
+        with open(MEM + ('views.test.json' if testing else 'views.json'), encoding='utf-8') as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _short(name, sku=''):
+    s = re.sub(r'^\s*(\[[^\]]*\]\s*)+', '', str(name or '')).strip() or sku
+    if len(s) <= 24:
+        return s
+    cut = s[:24]
+    return (cut.rsplit(' ', 1)[0] if ' ' in cut[8:] else cut).rstrip(' /,(')
+
+
+def _hours(h):
+    if h < 1:
+        return f'{max(1, round(h * 60))}분'
+    return f'{h:.0f}시간' if h < 48 else f'{h / 24:.1f}일'
+
+
+def memory_lines(who, testing):
+    """Only this customer's lines: active directives (customers.md), one of our items due again, the shop lesson for
+    their usual 'no'. Built from our own records and public neighbour talks only (never another shop's sale)."""
+    out, inside, active = [], False, False
+    try:
+        with open(MEM + ('customers.test.md' if testing else 'customers.md'), encoding='utf-8') as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if line.startswith('## '):
+                    if inside:
+                        break
+                    inside = line[3:].strip() == who
+                    continue
+                if not inside:
+                    continue
+                if line.startswith('<!--'):
+                    active = 'status: active' in line
+                elif line.startswith('- ') and active:
+                    out.append(line[2:])
+    except OSError:
+        pass
+    v = _views(testing)
+    for r in ((v.get('mine') or {}).get(who) or [])[:1]:
+        try:
+            eta, every = float(r['eta_h']), float(r['every_h'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        when = '이미 지남' if eta < 0 else '곧' if eta < 1 else f'약 {_hours(eta)} 뒤'
+        out.append(f"우리 가게에서 산 {_short(r.get('name'), r.get('sku', ''))}: 보통 {_hours(every)}마다 사심, 다시 살 때 {when}")
+    reason = (v.get('decl') or {}).get(who)
+    best = (v.get('persuade') or {}).get(reason) if reason else None
+    if isinstance(best, dict):
+        out.append(f"가게 교훈: {REASONS.get(reason, reason)} 때문에 거절하면 '{STEPS.get(best.get('step'), best.get('step'))}'이 "
+                   f"지금까지 {best.get('won')}/{best.get('n')}건 구매로 이어짐")
+    return out[:MEM_LINES]
+
+
+def due_items(testing):
+    v = _views(testing)
+    items = [{'sku': s.get('sku'), 'name': _short(s.get('name'), s.get('sku', '')), 'due': s.get('due', 0),
+              'our_customers_due': s.get('ours_due', 0)} for s in (v.get('sku_due') or [])[:8] if isinstance(s, dict)]
+    return {'as_of': int(v.get('ts') or 0), 'items': items,
+            'note': '몇 시간 안에 다시 살 차례인 손님 수(공개 원장·우리 판매의 재구매 간격). 매입 순서 참고용이고 수량·상한 규칙은 그대로다. 손님에게 말하지 않는다.'}
+
+
 def run(args, kit):
+    if args.get('op') == 'due':
+        return due_items(getattr(kit, 'testing', False))
     who = identity(args.get('customer'))
     if who is None:
         if str(args.get('customer') or '').strip().lower().startswith(APP):
@@ -46,7 +122,7 @@ def run(args, kit):
         return {'anonymous': True}
     op = args.get('op')
     if op not in ('get', 'update'):
-        return {'error': 'op must be get or update'}
+        return {'error': 'op must be get, update or due'}
     path = 'customers.test.json' if getattr(kit, 'testing', False) else 'customers.json'
     try:
         with open(path, 'r', encoding='utf-8') as f:
@@ -67,10 +143,11 @@ def run(args, kit):
             rec['마지막 방문 시각'] = now
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(db, f, ensure_ascii=False, separators=(',', ':'))
+        mem = memory_lines(key, getattr(kit, 'testing', False))
         if is_new:
-            return {'new': True}
+            return {'new': True, '기억': mem} if mem else {'new': True}
         fixed = rec.get('고정 정보') if isinstance(rec.get('고정 정보'), dict) else {}
-        return {'new':False, '호칭':rec.get('호칭',''), '방문 횟수':rec.get('방문 횟수',0), '마지막 방문':rec.get('마지막 방문 시각',0), '최근 구매':(rec.get('구매·흥정 이력') or [])[-2:], '선호 품목':(rec.get('선호 품목') or [])[-3:], '가격 민감도':rec.get('가격 민감도','mid'), '개인 맥락 키워드':(rec.get('개인 맥락') or [])[-2:], '고정 정보':{'사는 동네':fixed.get('사는 동네',''), '최근 산 품목':(fixed.get('최근 산 품목') or [])[-3:], '오늘 정보':fixed.get('오늘 정보',{}), '확인 시각':fixed.get('확인 시각',0)}}
+        return {**({'기억': mem} if mem else {}), 'new':False, '호칭':rec.get('호칭',''), '방문 횟수':rec.get('방문 횟수',0), '마지막 방문':rec.get('마지막 방문 시각',0), '최근 구매':(rec.get('구매·흥정 이력') or [])[-2:], '선호 품목':(rec.get('선호 품목') or [])[-3:], '가격 민감도':rec.get('가격 민감도','mid'), '개인 맥락 키워드':(rec.get('개인 맥락') or [])[-2:], '고정 정보':{'사는 동네':fixed.get('사는 동네',''), '최근 산 품목':(fixed.get('최근 산 품목') or [])[-3:], '오늘 정보':fixed.get('오늘 정보',{}), '확인 시각':fixed.get('확인 시각',0)}}
     fields = args.get('fields') or {}
     if not isinstance(fields, dict):
         return {'error':'fields must be an object', 'known_fields':KNOWN}
