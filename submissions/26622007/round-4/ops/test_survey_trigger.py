@@ -278,6 +278,8 @@ class Reply(unittest.TestCase):
         self.assertEqual(st.short_name('샘표 쌀소면 400g x 3개'), '샘표 쌀소면 400g')
         self.assertEqual(st.short_name('[A][B] 두부'), '두부')
         self.assertIsNone(st.short_name('1.'))
+        self.assertEqual(st.short_name('1.5L 삼다수 6개'), '1.5L 삼다수 6개')               # review r2 I1: a decimal size kept
+        self.assertEqual(st.short_name('18.9L 생수'), '18.9L 생수')
         os.makedirs(os.path.join(self.d, 'logs/ax-memory'), exist_ok=True)
         with open(os.path.join(self.d, 'logs/ax-memory/views.json'), 'w', encoding='utf-8') as f:
             json.dump({'due': [{'customer': 'x', 'sku': 'G9', 'name': '배추김치 2kg (국산)'}]}, f, ensure_ascii=False)
@@ -286,6 +288,10 @@ class Reply(unittest.TestCase):
         self.assertIsNone(st.item_for(self.d, 'G8', lambda s: 1 / 0))
         self.pend({'ref': 'sale:o9', 'kind': '산', 'customer': '최씨-0009', 'conversation': 't-9', 'sku': 'G9', 'ts': T0 - 600})
         got = st.take_for_reply(self.d, FROM % '최씨-0009', 't-z', '네', '', T0)
+        self.assertEqual(got[0], '\n\n오늘 배추김치 2kg 사 주셔서 고마워요. 그 구매 기준으로 ' + st.SURVEY_Q)
+        # review r2 M1: in the sale's own conversation the item is named too
+        self.pend({'ref': 'sale:o8', 'kind': '산', 'customer': '정씨-0008', 'conversation': 't-8', 'sku': 'G9', 'ts': T0 - 600})
+        got = st.take_for_reply(self.d, FROM % '정씨-0008', 't-8', '네', '잘 받았어요', T0)
         self.assertEqual(got[0], '\n\n오늘 배추김치 2kg 사 주셔서 고마워요. 그 구매 기준으로 ' + st.SURVEY_Q)
 
     def test_anonymous_only_in_its_own_conversation_app_guest_never(self):

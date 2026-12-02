@@ -424,7 +424,7 @@ def _kday(t):
 
 def short_name(n):
     """'[신라명과] 단팥빵 90g 6개입 / 무료배송' -> '단팥빵 90g 6개입': the words a buyer knows the item by."""
-    n = re.sub(r'^\s*\d+\s*[.)]\s*', '', str(n or ''))                 # list numbering '1.' (review r1 I1)
+    n = re.sub(r'^\s*\d+\s*(?:\.(?!\d)|\))\s*', '', str(n or ''))                 # list numbering '1.' (review r1 I1)
     n = re.sub(r'\[[^\]]*\]|^\s*\([^)]*\)', ' ', n)                     # every [..] group, a leading (..)
     n = re.split(r'\s*[/|,(\[]', n.strip())[0]
     w = n.split()[:4]
