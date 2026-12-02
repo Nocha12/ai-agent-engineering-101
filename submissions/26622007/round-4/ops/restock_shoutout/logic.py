@@ -1317,13 +1317,39 @@ def survey_stop(text):
     return bool(t) and bool(SURVEY_STOP.search(t) or SURVEY_SHORT_NO.match(t))
 
 
-def _last_ask_kind(kit, key, conv):
-    """The kind of the last ask to this customer (or anonymous conversation) within 2 days, any path (asks that went)."""
+ASK_ANSWERED_IN = 2 * 3600               # an answer this soon after an ask answers it (= survey_harness NO_ANSWER_AFTER)
+
+
+def _last_ask(kit, key, conv):
+    """The last ask (row) to this customer (or anonymous conversation), any path (asks that went); None when none."""
     live = _survey_rows(kit, ('"asked"', '"withdrawn"'))
     for r in reversed(live):
         if r.get('status') == 'asked' and ((key and r.get('customer') == key) or (not key and conv and r.get('conversation') == conv)):
-            return r.get('kind') if time.time() - _num(r.get('ts')) < 2 * 86400 or kit.testing else None
+            return r
     return None
+
+
+def _open_ask(kit, key, conv, now):
+    """pending-1240: the last ask when it is under ASK_ANSWERED_IN old and not answered or stopped yet (review r1 M1:
+    a second answer is not linked to an ask already closed); else None. A survey_harness row does not close it (review r3
+    m1): the model's own record of the same answer still takes the ask's kind, and counted() then drops the harness row."""
+    ask = _last_ask(kit, key, conv)
+    if ask is None or ask.get('kind') not in SURVEY_KINDS or not 0 <= now - _num(ask.get('ts')) < ASK_ANSWERED_IN:
+        return None
+    t = _num(ask.get('ts'))
+    for r in _survey_rows(kit, ('"answered"', '"opt_out"')):
+        if r.get('status') in ('answered', 'opt_out') and _num(r.get('ts')) >= t and r.get('by') != 'survey_harness' and (
+                (key and r.get('customer') == key) or (not key and conv and r.get('conversation') == conv)):
+            return None
+    return ask
+
+
+def _last_ask_kind(kit, key, conv):
+    """The kind of the last ask to this customer (or anonymous conversation) within 2 days, any path (asks that went)."""
+    r = _last_ask(kit, key, conv)
+    if r is None:
+        return None
+    return r.get('kind') if time.time() - _num(r.get('ts')) < 2 * 86400 or kit.testing else None
 
 
 def survey_mask(text, handles=()):
@@ -1845,7 +1871,16 @@ def _survey(args, kit, s, now, w):
     key = customer_key(args.get('customer'))
     conv = str(args.get('task') or args.get('conversation') or '')[:80]
     kind = str(args.get('kind') or '').strip()
-    if not kind:                                        # the kit added the question (survey trigger): its own ask says
+    said_kind = kind
+    # pending-1240 (12/02 김진자-7fe0): the kit asked the '산' ask of her 08:38 크리넥스 sale in its 12:02 김 checkout reply;
+    # the model recorded her no to the 김 as kind '안 산', sku 김: the ask's kind was lost. An answer inside ASK_ANSWERED_IN
+    # of an open ask is that ask's answer: its kind, ref and asked_ts; what the model said stays beside it (said_kind).
+    if said_kind and said_kind not in SURVEY_KINDS:
+        return {'ok': False, 'error': "kind must be '산', '안 산' or '지난'"}
+    ask = _open_ask(kit, key, conv, now)
+    if ask is not None:
+        kind = ask['kind']
+    elif not kind:                                      # the kit added the question (survey trigger): its own ask says
         kind = _last_ask_kind(kit, key, conv) or ''
     if kind not in SURVEY_KINDS:
         return {'ok': False, 'error': "kind must be '산', '안 산' or '지난'"}
@@ -1872,6 +1907,14 @@ def _survey(args, kit, s, now, w):
            'bad': survey_mask(args.get('bad'), handles)[:200] or None,
            'answer': survey_mask(answer, handles)[:500],
            'conversation': None if key else str(args.get('task') or args.get('conversation') or '')[:80] or None}
+    if ask is not None:
+        row['asked_ts'] = int(_num(ask.get('ts')))
+        if ask.get('ref'):
+            row['ref'] = ask['ref']
+        if ask.get('sku') and ask.get('sku') != row['sku']:
+            row['ask_sku'] = str(ask['sku'])[:40]
+        if said_kind and said_kind != kind:
+            row['said_kind'] = said_kind[:10]
     _survey_log(kit, row)
     return {'ok': True, 'recorded': True, 'say': '솔직하게 말씀해 주셔서 고마워요. 더 나은 가게가 되도록 참고할게요.',
             'note': '앙케이트 답은 이 기록에만 둔다(포럼·카드·다른 손님에게 옮기지 않는다)'}

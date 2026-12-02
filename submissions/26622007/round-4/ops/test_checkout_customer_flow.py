@@ -550,7 +550,9 @@ class CustomerFlow(unittest.TestCase):
     def test_owed_survey_never_before_the_conversations_checkout_then_after_it(self):   # 12/01 survey trigger, review I2
         import survey_trigger as st
         pend, log = ROOT / 'logs' / 'survey-pending.json', ROOT / 'logs' / 'survey.jsonl'
-        pend.write_text(json.dumps({'pending': [{'ref': 'sale:o-flow', 'kind': '산', 'customer': 'buyer',
+        # pending-1240: no owed ask rides a checkout reply any more; an owed '안 산' ask (an expired checkout of another
+        # conversation) goes in the conversation's next reply after its checkout
+        pend.write_text(json.dumps({'pending': [{'ref': 'lost:o-flow', 'kind': '안 산', 'customer': 'buyer',
                                                  'conversation': 't-old', 'ts': int(time.time()) - 600}]}), encoding='utf-8')
 
         async def go():
@@ -567,16 +569,12 @@ class CustomerFlow(unittest.TestCase):
             self.assertNotIn(st.SURVEY_Q, first['agent_says'])               # before this conversation's checkout: no
             self.assertNotIn(st.SURVEY_Q, plain['agent_says'])
             said = co['agent_says']
-            self.assertEqual(1, said.count(st.SURVEY_Q), said)                # with the checkout, after it
-            self.assertLess(said.index('배추김치 2kg B 결제서예요.'), said.index(st.SURVEY_Q))
-            for mark in (cd.CERT_GRADE_LINE, cd.FOLLOWUP):
-                if mark in said:
-                    self.assertLess(said.index(mark), said.index(st.SURVEY_Q))
+            self.assertNotIn(st.SURVEY_Q, said)                               # pending-1240: never with the checkout
             self.assertTrue(co.get('data') and any('checkout_jwt' in x for x in co['data']))
             self.assertEqual(r, 'paid')                                        # the checkout still pays
-            self.assertNotIn(st.SURVEY_Q, again['agent_says'])                # once a day
+            self.assertEqual(1, again['agent_says'].count(st.SURVEY_Q), again['agent_says'])   # the next reply, once
             rows = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines()]
-            self.assertEqual([(x['status'], x['channel'], x['ref']) for x in rows], [('asked', 'next_reply', 'sale:o-flow')])
+            self.assertEqual([(x['status'], x['channel']) for x in rows], [('asked', 'next_reply')])
         finally:
             for f in (pend, log):
                 if f.exists():
