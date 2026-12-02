@@ -1,6 +1,6 @@
 """check_item_inventory: what the shop really holds, short enough for the agent to read whole.
 
-args {}            every SKU we hold: name, count, and per grade the count, the floor price and the hours left
+args {}            every SKU we hold: name and per grade [count, price, floor, hours left] (the SKU's count is the sum)
 args {sku}         the units of one item: a SKU id, or words of its name ("콩나물"); a dated unit carries until
                    (its expiry 'MM/DD HH:MM KST', the minute its signed certificate shows); a unit our forum menu
                    named in the last 3 hours carries forum '포럼 공지 단위(HH:MM 게시)' (logs/forum-menu-units.json)
@@ -1246,7 +1246,7 @@ def answer(args, kit):
                 s['grades'][g] = [v['n'], shown.get(g) or None, fl, min(left) if left else None]
             s.pop('count')                              # owner-1202 ③ (12/02 11:5x): the sum of the grades' n, ~12
             if not with_names:                          # characters a SKU; with the clearance lines (~470) the 39-SKU
-                s.pop('name')                           # shop was 5,020-5,075 with names, 4,552-4,607 without count
+                s.pop('name')                           # shop was 5,020-5,075 with names, 4,569-4,624 without count
         out = {'ok': True, 'balance': num(inv.get('balance')), 'restock': window(inv), 'units': len(units),
                'expired': expired}
         if clear:
