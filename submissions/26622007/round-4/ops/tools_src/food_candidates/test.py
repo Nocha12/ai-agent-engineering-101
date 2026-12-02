@@ -491,7 +491,9 @@ def _test_plain_tofu(g, K, now):
     assert {'G-pl1', 'G-pl2'} & {o['sku'] for o in e[0]['buy_options'][1:]}, e    # the other plain tofu still offered
     e = ask([row('d', '부침두부')], LIVE + PLAIN)
     assert e[0]['buy_options'][0]['sku'] == 'G-pl1', e
-    e = ask(plain, LIVE)                                                  # today's catalog, a '한 팩' among the asks:
+    e = ask(plain, LIVE)                                                  # one '한 팩' of three: not a one-package
+    assert e[0]['buy_options'][0]['sku'] == 'Gd0204ca5' and not any(x.get('multi_pack') for x in e[0]['buy_options']), e  # (r4 I2)
+    e = ask(plain[:2] + [row('c', '두부 한 모')], LIVE)                   # today's catalog, most said one block / pack:
     o = e[0]['buy_options']                                               # the 1팩 first, the 5팩 marked (owner-1202-0910)
     assert o[0]['sku'] == 'G5c96ee78' and 'multi_pack' not in o[0], e
     assert any(x['sku'] == 'Gd0204ca5' and x.get('multi_pack') for x in o), e
@@ -558,12 +560,20 @@ def _test_tofu_unit_1202(g, K, now):
     e = g['asked_out_of_stock']([row('r', '연두부', '연두부 있나요'), row('s', '연두부', '연두부요, 멸균두부는 필요 없어요')],
                                 LIVE, {'Gd0204ca5': 8}, now, {})
     assert any(h['sku'] == 'Gd0204ca5' for h in e[0].get('held', [])), e
+    # review r4 I2: one '한 팩' customer among plain asks does not unfit a held multi-pack
+    MILK2 = [f('G-m2', '매일우유 900ml 2팩'), f('G-m1', '매일우유 900ml 1팩')]
+    e = g['asked_out_of_stock']([row('u', '우유', '우유 주세요'), row('v', '우유', '흰우유 한 팩'), row('w', '우유', '우유 있나요')],
+                                MILK2, {'G-m2': 2}, now, {})
+    assert len(e) == 1 and any(h['sku'] == 'G-m2' for h in e[0].get('held', [])) and not e[0].get('held_not_fit'), e
+    assert not any(o.get('multi_pack') for o in e[0]['buy_options']), e
+    e = g['asked_out_of_stock']([row('a1', '찌개용 두부', '찌개용 두부 1모요'), row('a2', '두부', '두부한모 주세요')], LIVE, {'Gd0204ca5': 8}, now, {})
+    assert e[0]['buy_options'][0]['sku'] == 'G5c96ee78' and [h['sku'] for h in e[0]['held_not_fit']] == ['Gd0204ca5'], e
     # review r1 I1: other words for the same first SKU stay one entry
     RICE = [f('G-rice', 'CJ 햇반 즉석밥 210g 1개')]
     es = g['asked_out_of_stock']([row('x', '햇반', '햇반 있나요'), row('y', '즉석밥', '즉석밥 있나요')], RICE, {}, now, {})
     assert len(es) == 1 and es[0]['customers'] == 2, es
     for t, one in (('두부 한 모', True), ('한두 모', False), ('낱개포장 두부', False), ('두부 한 팩이나 계란', True), ('낱개로', True),
-                   ('21팩', False), ('30구 한 판', False), ('한 팩씩 4개', False), ('두부', False), ('한 모금', False)):
+                   ('21팩', False), ('30구 한 판', False), ('한 팩씩 4개', False), ('두부', False), ('한 모금', False), ('찌개용 두부 1모요', True), ('두부 1팩만', True), ('두부한모 주세요', True), ('21팩', False), ('두부 한 모양', False)):
         assert bool(g['ONE'].search(t)) == one, t
     for name, multi in (('[농협] 안동생명콩 국산콩 연두부 300g×5팩', True), ('실큰두부 300g 4팩 상온보관', True),
                         ('실큰두부 300g 1팩', False), ('몽베스트 생수 2Lx6병(1팩)', False), ('두부 2모', True), ('콩 12팩입', False)):

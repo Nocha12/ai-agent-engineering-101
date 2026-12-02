@@ -106,7 +106,7 @@ SMALL = re.compile(r'소량|소포장|작은|조금|혼자|(?<!\d)1\s?인|한\s?
 # owner-1202-0910: '두부 한 모', '한 팩', '낱개' ask for one package (12/02: of 100 tofu asks in 24 h most said 한 모 /
 # 한 팩 / 낱개; the 300g×5팩 연두부 came first and was bought 4 at a time, 8 unsold). Not a small-pack ask ('생수 6병 한
 # 팩' is one 12 L pack): it only ranks a name of 2+ packs (5팩, ×4팩) after one of a single pack, and marks it multi_pack
-ONE = re.compile(r'낱개(?!\s?포장)|(?<![가-힣])한\s?(?:모|팩)(?!금|든|씩)')   # not 한두 모 / 낱개포장 (review r3 I3)
+ONE = re.compile(r'낱개(?!\s?포장)|한\s?(?:모|팩)(?!금|든|씩|양)|(?<![\d.])1\s?(?:모|팩)(?!\s?(?:짜리|씩|입|들이|세트|묶음)|[\d])')   # r4 I1: 1모, 두부한모   # not 한두 모 / 낱개포장 (review r3 I3)
 MULTI = re.compile(r'(?<![\d.])([2-9]|[1-9]\d{1,2})\s?(?:팩|모)(?![가-힣])')
 
 
@@ -643,7 +643,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         g = groups.setdefault((key, refused), {'asks': 0, 'customers': set(), 'last': 0, 'items': [], 'sku': sku if sku in by_sku else None,
                                                'refused': refused, 'small': False, 'words': [], 'sizes': set(), 'heads': set(),
                                                'key': key, 'exact': False, 'must': set(), 'prefer': set(),
-                                               'size': [], 'exact_last': 0, 'heads2': set(), 'when': {}, 'nots': {}, 'one': False})
+                                               'size': [], 'exact_last': 0, 'heads2': set(), 'when': {}, 'nots': {}, 'one': False, 'one_who': set(), 'all_who': set()})
         g['exact'] = g['exact'] or r['_exact']
         if r['_exact']:                                 # review M2: the time of the exact ask itself
             g['exact_last'] = max(g['exact_last'], ts)
@@ -654,8 +654,12 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
         g['size'] = list(dict.fromkeys(g['size'] + r['_size']))[:3]
         g['small'] = g['small'] or bool(SMALL.search(said))
         # review r3 I3: an ask naming a multi-pack itself ('연두부 300g×5팩 한 팩') is not a one-package ask
-        g['one'] = g['one'] or (bool(ONE.search(item + ' ' + wanted + ' ' + str(r.get('last_message') or '')[:400]))
-                                and not multi_pack(item + ' ' + wanted))
+        k1 = str(r.get('customer') or ('?%x' % id(r)))
+        g['all_who'].add(k1)
+        if ONE.search(item + ' ' + wanted + ' ' + str(r.get('last_message') or '')[:400]) and not multi_pack(item + ' ' + wanted):
+            g['one_who'].add(k1)
+        # review r4 I2: a one-package ask only when at least half who asked it said one block / pack
+        g['one'] = 2 * len(g['one_who']) >= len(g['all_who']) > 0 and bool(g['one_who'])
         g['heads'] |= set(_item_words(item)[-1:])       # the thing itself: the last word of the item ('유기농 무': 무)
         if len(g['words']) < 16:                        # the customer's own words / sizes (item and wanted, not the chat)
             g['words'] = list(dict.fromkeys(g['words'] + tokens(_clean(item)) + tokens(_clean(wanted))))[:16]
@@ -814,7 +818,8 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
                 e['_when'][c] = max(e['_when'].get(c, 0), t)
             e['_sizes'] |= g['sizes']
             e['_iw'] |= _ask_words(g)
-            e['_one'] = e['_one'] or g['one']             # review r3 M1: order-free
+            e['_one_who'] |= g['one_who']                 # review r3 M1 / r4 I2: order-free, by majority
+            e['_all_who'] |= g['all_who']
             e['_exact'] = e['_exact'] and bool(g['sku'])
             e['_must'] |= g['must']
             e['_prefer'] |= g['prefer']
@@ -831,7 +836,7 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
              '_both': len(both.get(g['key'], ())), '_when': dict(g['when']),
              '_last': g['last'], '_sizes': set(g['sizes']), '_iw': _ask_words(g), '_exact': bool(g['sku']),
              '_must': set(g['must']), '_prefer': set(g['prefer']), '_size': list(g['size']),
-             '_nots': {c: set(ws) for c, ws in g['nots'].items()}, '_one': g['one'], 'buy_options': opts}
+             '_nots': {c: set(ws) for c, ws in g['nots'].items()}, '_one': g['one'], '_one_who': set(g['one_who']), '_all_who': set(g['all_who']), 'buy_options': opts}
         if id(g) in fid:
             e['recent_exact'] = True
         if g['small']:
@@ -862,10 +867,14 @@ def asked_out_of_stock(lost, foods, held, now, sold=None, served_to=None, bought
     out.sort(key=lambda x: (-max(x['customers'], x.get('_both', 0)), -x['asks']))   # all who asked the item (r10 M2)
     listed = []
     for e in out:
-        if e.pop('_one', False):                        # review r3 M1: marked after the merges, whatever the order
-            for o in e.get('buy_options') or []:
-                if multi_pack(str((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '')):
-                    o['multi_pack'] = True
+        e.pop('_one', None)
+        ow, aw1 = e.pop('_one_who', set()), e.pop('_all_who', set())
+        one = bool(ow) and 2 * len(ow) >= len(aw1)      # review r3 M1 / r4 I2: after the merges, whatever the order
+        for o in e.get('buy_options') or []:
+            if one and multi_pack(str((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '')):
+                o['multi_pack'] = True
+            else:
+                o.pop('multi_pack', None)
         nots, who = e.pop('_nots', {}), e.get('_who') or set()
         for o in e.get('buy_options') or []:            # owner-1202-0910: customers of this entry who ruled the name out
             plain = _plain((by_sku.get(o.get('sku')) or {}).get('name') or o.get('name') or '')
