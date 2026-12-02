@@ -1234,7 +1234,8 @@ def install(ak, logs, checkout=False):
                 got = survey_trigger.take_for_reply(logs.parent, getattr(ev, 'frm', None), getattr(ev, 'task', None),
                                                     str((effective or {}).get('text') or ''), getattr(ev, 'text', ''),
                                                     checkout_now=live,
-                                                    had_checkout=lambda: _had_checkout(logs, str(getattr(ev, 'task', ''))))
+                                                    had_checkout=lambda: _had_checkout(logs, str(getattr(ev, 'task', ''))),
+                                                    item_name=NAMES.get)   # survey-1202: a '산' ask names the item
                 if got:
                     effective = dict(effective, text=str(effective.get('text') or '').rstrip() + got[0])
                     asked = got[1]

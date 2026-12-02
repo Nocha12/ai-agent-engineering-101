@@ -17,7 +17,8 @@ customer who says no once gets one re-offer and usually leaves, so the second no
    - anyone else: take_for_reply() is called by the kit (ops/agent_kit_records.py) right before a reply goes to that
      customer (named: any conversation; anonymous: the same conversation) and puts the sentence at the very end.
      Never in a reply that carries a checkout (pending-1240: the line used to go after the checkout), the survey in a
-     later reply; a '산' ask only within SALE_REPLY_TTL of the sale.
+     later reply; a '산' ask on the sale's KST day, outside the sale's own conversation only with the item named
+     (survey-1202: '오늘 X 사 주셔서 고마워요. 그 구매 기준으로 ' + SURVEY_Q).
 2b. 12/02 (owner 1202, 대표님 다섯 조건 ①·④): two more moments decided in the kit's own reply, take_now():
    - after_checkout: the reply right after the one that carried a checkout in the same conversation
      (checkout_reply_before(): its delivery_bound row in logs/checkouts.jsonl, that reply out in logs/messages.jsonl,
@@ -61,7 +62,19 @@ NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (re
 # (대표님 #14913, 12:40 후보 2: the buyer is asked at the payment or not at all), not a fault.
 # Scope (review r3 m2): SALE_REPLY_TTL covers owed asks in take_for_reply only; after_checkout may still ask '산' up to
 # its own window after the sale and contact_book within a day, never in a checkout reply. Left as is (minimal guards).
-SALE_REPLY_TTL = 30 * 60
+SALE_REPLY_TTL = 30 * 60          # (pending-1240; no longer read by take_for_reply, see SALE_SAME_DAY)
+# survey-1202 (대표님 #14935 15:48, owner-1202-0910 §16): since 13:24 no '산' ask went at all. The kit learns of a
+# payment 2-11 min after it (median 6.5 min, payment_ledger reconcile), sends no payment message, and buyers come back
+# later in a new conversation asking about stock (35 of 42), so the 30 min window and the checkout-first gate let none
+# through (replay: 0 at any window with the gate). A '산' ask now goes in the buyer's next reply with no checkout on the
+# same KST day as the sale, in any conversation, but only with the bought item named (SALE_LEAD): such replies mostly
+# offer another priced item (11 of 13 in the replay) and an unnamed line got an answer about that item (김진자 12:02,
+# 김영채 06:18). No name, no ask outside the sale's own conversation. Never with a checkout, once a customer a day and
+# the opt-outs are unchanged.
+SALE_SAME_DAY = True
+SALE_LEAD = '오늘 {item} 사 주셔서 고마워요. 그 구매 기준으로 '
+LEAD_RE = r'(?:오늘 [^\n]{1,40} 사 주셔서 고마워요\. 그 구매 기준으로 )?'
+KST = 9 * 3600
 LEFT_AFTER = 20 * 60             # a first no, then nothing for this long: the customer left
 EARLY = 600                      # an ask up to this long before the event (op bought in the same turn) covers it
 SALES_TAIL = 4 << 20
@@ -223,7 +236,7 @@ def commit(root, row, sent, now=None):
 
 def strip_q(text):
     """The reply without the survey line (a model-written one that may not be asked now)."""
-    t = re.sub(r'[ \t]*\n*[ \t]*' + re.escape(SURVEY_Q), '', str(text or ''))
+    t = re.sub(r'[ \t]*\n*[ \t]*' + LEAD_RE + re.escape(SURVEY_Q), '', str(text or ''))
     return t.rstrip() if t != str(text or '') else t
 
 
@@ -406,13 +419,62 @@ def _shoutout(root):
         return None
 
 
-def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False, had_checkout=None):
+def _kday(t):
+    return int((_num(t) + KST) // 86400)
+
+
+def short_name(n):
+    """'[신라명과] 단팥빵 90g 6개입 / 무료배송' -> '단팥빵 90g 6개입': the words a buyer knows the item by."""
+    n = re.sub(r'^\s*[\[(][^\])]*[\])]\s*', '', str(n or ''))
+    n = re.split(r'\s*[/|,(\[]', n)[0]
+    n = ' '.join(n.split()[:4])[:24].strip()
+    return n or None
+
+
+def _views_names(root):
+    """{sku: name} from logs/ax-memory/views.json (any record with sku and name)."""
+    out = {}
+    try:
+        with open(os.path.join(str(root), 'logs/ax-memory/views.json'), encoding='utf-8') as f:
+            v = json.load(f)
+    except (OSError, ValueError):
+        return out
+    stack = [v]
+    while stack:
+        o = stack.pop()
+        if isinstance(o, dict):
+            if isinstance(o.get('sku'), str) and isinstance(o.get('name'), str) and o['name'].strip():
+                out.setdefault(o['sku'], o['name'])
+            stack.extend(o.values())
+        elif isinstance(o, list):
+            stack.extend(o)
+    return out
+
+
+def item_for(root, sku, item_name=None, _views=None):
+    """The bought item's short name: the kit's names (item_name(sku)), else views.json; None when unknown."""
+    if not isinstance(sku, str) or not sku:
+        return None
+    n = None
+    if item_name is not None:
+        try:
+            n = item_name(sku)
+        except Exception:
+            n = None
+    if not n:
+        n = (_views if _views is not None else _views_names(root)).get(sku)
+    return short_name(n) if n else None
+
+
+def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False, had_checkout=None, item_name=None):
     """(line to add at the end of the reply, ask row) when a pending survey is owed to this customer and may be asked
     now; else None. The ask row is written first (under LOCK): a reply that then fails is withdrawn().
     The checkout always comes first (review I2): only in a conversation that already had one (had_checkout(): the kit
     reads logs/checkouts.jsonl) or in the very conversation the survey is about, never in a stock or price answer before
     that conversation's checkout. pending-1240: never in a reply that carries a checkout (the line used to go after it:
-    8 of 8 '산' asks went with the next purchase, none answered about its sale; 김진자's reply was re-filed by survey-fix), and a '산' ask only within SALE_REPLY_TTL of the sale."""
+    8 of 8 '산' asks went with the next purchase, none answered about its sale; 김진자's reply was re-filed by survey-fix).
+    survey-1202: a '산' ask on the sale's KST day; outside its own conversation it needs no earlier checkout there but
+    only goes with the bought item named (item_name(sku): the kit's NAMES, else logs/ax-memory/views.json)."""
     now = time.time() if now is None else now
     if SURVEY_Q in str(text or '') or APP in str(frm or '') or is_stop(said):
         return None
@@ -421,17 +483,33 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
     name, conv = customer_key(frm), conversation(task)
     if not name and not conv:
         return None
-    pend = [p for p in read_pending(root) if now - _num(p.get('ts')) < NEXT_REPLY_TTL
-            and ((name and p.get('customer') == name) or (not p.get('customer') and conv and p.get('conversation') == conv))
-            and not (p.get('kind') == '산' and now - _num(p.get('ts')) >= SALE_REPLY_TTL)]
+    pend = [p for p in read_pending(root)
+            if (0 <= now - _num(p.get('ts')) < PENDING_TTL and _kday(now) == _kday(p.get('ts'))
+                if p.get('kind') == '산' else now - _num(p.get('ts')) < NEXT_REPLY_TTL)
+            and ((name and p.get('customer') == name) or (not p.get('customer') and conv and p.get('conversation') == conv))]
     if not pend or checkout_now:
         return None                                     # pending-1240 (review r1 I3): never with a checkout
+    views = None
+    for p in pend:                                      # survey-1202: a '산' ask names what was bought
+        if p.get('kind') == '산' and p.get('customer') and p.get('conversation') != conv:
+            p['item'] = short_name(p.get('item'))
+            if not p['item']:
+                if views is None:
+                    views = _views_names(root)
+                p['item'] = item_for(root, p.get('sku'), item_name, views)
+    pend = [p for p in pend if p.get('kind') != '산' or p.get('conversation') == conv
+            or (p.get('customer') and p.get('item'))]   # unnamed: only in the sale's own conversation
+    if not pend:
+        return None
     if not any(p.get('conversation') == conv for p in pend):
         try:
-            if not (had_checkout is not None and had_checkout()):
-                return None                             # this conversation's checkout has not come yet
+            gate = had_checkout is not None and had_checkout()
         except Exception:
-            return None
+            gate = False
+        if not gate:                                    # this conversation's checkout has not come yet: only a
+            pend = [p for p in pend if p.get('kind') == '산' and p.get('item')]   # named '산' (survey-1202)
+            if not pend:
+                return None
     shout = _shoutout(root)
     if shout is None:
         return None                                     # opt_out unreadable: ask nothing
@@ -451,7 +529,9 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
         if not _writable(root):
             return None                                 # could not be counted: not asked
         _hold(row, name, conv, now)                     # written by commit() once the reply went (12/02)
-    return '\n\n' + SURVEY_Q, row
+    lead = (SALE_LEAD.format(item=short_name(p['item'])) if p['kind'] == '산' and p.get('item')
+            and p.get('conversation') != conv and short_name(p['item']) else '')
+    return '\n\n' + lead + SURVEY_Q, row
 
 
 NOW_PATHS = ('after_checkout', 'first_no', 'sold_out')

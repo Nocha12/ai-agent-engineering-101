@@ -180,8 +180,10 @@ class Reply(unittest.TestCase):
         # review I2: a stock answer in a new conversation before its checkout gets nothing
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '두부 B등급 3,200크레딧 있어요.', '두부 있어요?', T0))
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '두부 있어요.', '', T0, had_checkout=lambda: False))
-        got = st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '네, 고마워요.', '결제했어요', T0, had_checkout=lambda: True)
-        self.assertEqual(got[0], '\n\n' + st.SURVEY_Q)
+        got = st.take_for_reply(self.d, FROM % '김씨-0001', 't-new', '네, 고마워요.', '결제했어요', T0, had_checkout=lambda: True,
+                                item_name={'G1': '[국산콩] 두부 300g / 찌개용'}.get)
+        self.assertEqual(got[0], '\n\n오늘 두부 300g 사 주셔서 고마워요. 그 구매 기준으로 ' + st.SURVEY_Q)   # survey-1202
+        self.assertEqual(got[1]['item'], '두부 300g')
         self.assertEqual((got[1]['kind'], got[1]['ref'], got[1]['channel']), ('산', 'sale:o1', 'next_reply'))  # '산' first
         self.assertEqual(self.log(), [])                                  # 12/02: nothing until the reply went
         self.assertTrue(st.commit(self.d, got[1], True, T0 + 2))
@@ -193,11 +195,12 @@ class Reply(unittest.TestCase):
 
     def test_after_an_earlier_checkout_or_in_the_paid_conversation_soon_after(self):   # review I2, I1, M6
         self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김씨-0001', 'conversation': 't-paid', 'ts': T0 - 600},
-                  {'ref': 'sale:o2', 'kind': '산', 'customer': '최씨-0002', 'conversation': 't-c', 'ts': T0 - 600},
+                  {'ref': 'sale:o2', 'kind': '산', 'customer': '최씨-0002', 'conversation': 't-c', 'sku': 'G2', 'ts': T0 - 600},
                   {'ref': 'sale:o3', 'kind': '산', 'customer': '한씨-0003', 'conversation': 't-h', 'ts': T0 - st.NEXT_REPLY_TTL - 1},
                   {'ref': 'sale:o4', 'kind': '산', 'customer': '오씨-0004', 'conversation': 't-o', 'ts': T0 - 600})
         self.assertTrue(st.take_for_reply(self.d, FROM % '김씨-0001', 't-paid', '네, 고마워요', '잘 받았어요', T0))
-        self.assertTrue(st.take_for_reply(self.d, FROM % '최씨-0002', 't-x', '네', '', T0, had_checkout=lambda: True))
+        self.assertTrue(st.take_for_reply(self.d, FROM % '최씨-0002', 't-x', '네', '', T0, had_checkout=lambda: True,
+                                          item_name=lambda s: '두부'))
         self.assertIsNone(st.take_for_reply(self.d, FROM % '한씨-0003', 't-h', '네', '', T0, checkout_now=True))   # 6 h on
         self.assertIsNone(st.take_for_reply(self.d, FROM % '오씨-0004', 't-o', 'x' * 3300, '', T0, checkout_now=True))  # too long
 
@@ -205,7 +208,7 @@ class Reply(unittest.TestCase):
         self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김씨-0001', 'conversation': 't1', 'ts': T0 - 600},
                   {'ref': 'sale:o2', 'kind': '산', 'customer': '최씨-0002', 'conversation': 't2', 'ts': T0 - 600},
                   {'ref': 'sale:o3', 'kind': '산', 'customer': '한씨-0003', 'conversation': 't3', 'ts': T0 - 600},
-                  {'ref': 'sale:o4', 'kind': '산', 'customer': '오씨-0004', 'conversation': 't4', 'ts': T0 - 600})
+                  {'ref': 'sale:o4', 'kind': '산', 'customer': '오씨-0004', 'conversation': 't4', 'sku': 'G4', 'ts': T0 - 600})
         self.add_log({'ts': T0 - 3000, 'status': 'asked', 'customer': '김씨-0001', 'kind': '지난', 'channel': 'a2a'})
         self.add_log({'ts': T0 - 9 * 86400, 'status': 'opt_out', 'customer': '최씨-0002', 'channel': 'a2a'})
         with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
@@ -214,29 +217,71 @@ class Reply(unittest.TestCase):
             self.assertIsNone(st.take_for_reply(self.d, FROM % who, 't9', '네', '', T0, checkout_now=True), who)
         self.assertIsNone(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '이제 그만 보내세요', T0, checkout_now=True))   # its own stop
         self.assertIsNone(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네 ' + st.SURVEY_Q, '', T0, checkout_now=True))    # already there
-        self.assertTrue(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '고마워요', T0, had_checkout=lambda: True))
+        self.assertTrue(st.take_for_reply(self.d, FROM % '오씨-0004', 't9', '네', '고마워요', T0, had_checkout=lambda: True,
+                                          item_name=lambda s: '두부'))
         with open(os.path.join(self.d, 'shoutout.json'), 'w', encoding='utf-8') as f:
             f.write('{broken')
         self.pend({'ref': 'sale:o5', 'kind': '산', 'customer': '정씨-0005', 'conversation': 't5', 'ts': T0 - 600})
         self.assertIsNone(st.take_for_reply(self.d, FROM % '정씨-0005', 't5', '네', '', T0, checkout_now=True))   # opt_out unreadable
 
-    def test_bought_ask_only_at_the_payment_never_with_the_next_checkout(self):
-        """pending-1240 (12/02): 8 of 8 '산' asks went 17-283 min after the sale in the reply carrying the next checkout,
-        none answered about its sale; 김진자 08:38 크리넥스 sale, asked 12:02 with a 김 checkout, her no to the 김 recorded as '안 산'."""
-        self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김진자-7fe0', 'conversation': 't-a', 'ts': T0 - 3 * 3600 - 24 * 60},
-                  {'ref': 'sale:o2', 'kind': '산', 'customer': '여규민-323e', 'conversation': 't-b', 'ts': T0 - 23 * 60},
-                  {'ref': 'sale:o3', 'kind': '산', 'customer': '간경자-6a3b', 'conversation': 't-c', 'ts': T0 - st.SALE_REPLY_TTL},
+    def test_bought_ask_same_day_named_never_with_a_checkout(self):
+        """survey-1202 (대표님 #14935): pending-1240's 30 min window let no '산' ask through after 13:24 (the kit learns of
+        a payment 2-11 min late and buyers come back later in a new conversation). Now: the buyer's next reply with no
+        checkout on the sale's KST day, in any conversation, with the bought item named; never with a checkout."""
+        names = {'Ge7c7a1f6': '[유한킴벌리] 크리넥스 3겹 데코앤소프트 30m 30롤 / 화장지', 'G5c96ee78': '실큰두부 300g'}.get
+        self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김진자-7fe0', 'conversation': 't-a', 'sku': 'Ge7c7a1f6',
+                   'ts': T0 - 3 * 3600 - 24 * 60},
+                  {'ref': 'sale:o2', 'kind': '산', 'customer': '여규민-323e', 'conversation': 't-b', 'sku': 'G5c96ee78',
+                   'ts': T0 - 23 * 60},
+                  {'ref': 'sale:o3', 'kind': '산', 'customer': '간경자-6a3b', 'conversation': 't-c', 'sku': 'Gnoname',
+                   'ts': T0 - 5 * 3600},
+                  {'ref': 'sale:o5', 'kind': '산', 'customer': '박씨-0005', 'conversation': 't-e', 'sku': 'G5c96ee78',
+                   'ts': T0 - 17 * 3600 - 1},                            # 23:59:59 the day before (T0 is 17:00 KST)
                   {'ref': 'lost:o4', 'kind': '안 산', 'customer': '한씨-0003', 'conversation': 't-d', 'ts': T0 - 600})
-        self.assertIsNone(st.take_for_reply(self.d, FROM % '김진자-7fe0', 't-n', '김 C 결제서예요.', '김 주세요', T0, checkout_now=True))
-        self.assertIsNone(st.take_for_reply(self.d, FROM % '김진자-7fe0', 't-a', '네', '고마워요', T0))   # 3 h on: not the payment
-        self.assertIsNone(st.take_for_reply(self.d, FROM % '여규민-323e', 't-n', '두부 B 결제서예요.', '두부 주세요', T0, checkout_now=True))
-        self.assertIsNone(st.take_for_reply(self.d, FROM % '간경자-6a3b', 't-c', '네', '잘 받았어요', T0))   # 30 min: over
-        got = st.take_for_reply(self.d, FROM % '여규민-323e', 't-b', '네, 고마워요.', '결제했어요', T0)    # 23 min, no checkout
-        self.assertEqual((got[1]['kind'], got[1]['ref']), ('산', 'sale:o2'))
-        self.assertIsNone(st.take_for_reply(self.d, FROM % '한씨-0003', 't-n', '두부 B 결제서예요.', '두부 주세요', T0,
-                                            checkout_now=True))           # review r1 I3: no kind rides a checkout
+        # never with a checkout, named or not
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김진자-7fe0', 't-n', '김 C 결제서예요.', '김 주세요', T0,
+                                            checkout_now=True, item_name=names))
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '여규민-323e', 't-n', '두부 B 결제서예요.', '두부 주세요', T0,
+                                            checkout_now=True, item_name=names))
+        # 3 h 24 min on, a stock answer in a new conversation with no checkout before it: asked, the item named
+        got = st.take_for_reply(self.d, FROM % '김진자-7fe0', 't-n', '김은 지금 없어요.', '김 있어요?', T0, item_name=names,
+                                had_checkout=lambda: False)
+        self.assertEqual(got[0], '\n\n오늘 크리넥스 3겹 데코앤소프트 30m 사 주셔서 고마워요. 그 구매 기준으로 ' + st.SURVEY_Q)
+        self.assertEqual((got[1]['kind'], got[1]['ref'], got[1]['item']), ('산', 'sale:o1', '크리넥스 3겹 데코앤소프트 30m'))
+        self.assertTrue(st.commit(self.d, got[1], True, T0))
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김진자-7fe0', 't-m', '네', '', T0 + 60, item_name=names))  # once a day
+        self.assertEqual(st.strip_q('김은 지금 없어요.' + got[0]), '김은 지금 없어요.')
+        # no name known: not outside the sale's own conversation; in it, asked plainly as before
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '간경자-6a3b', 't-n', '네', '', T0, item_name=names,
+                                            had_checkout=lambda: True))
+        got = st.take_for_reply(self.d, FROM % '간경자-6a3b', 't-c', '네', '잘 받았어요', T0, item_name=names)
+        self.assertEqual((got[0], got[1]['ref']), ('\n\n' + st.SURVEY_Q, 'sale:o3'))
+        # yesterday's sale (KST day) is not owed today, even within 24 h
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '박씨-0005', 't-n', '네', '', T0, item_name=names,
+                                            had_checkout=lambda: True))
+        # a '안 산' still waits for that conversation's checkout
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '한씨-0003', 't-n', '네', '고마워요', T0, item_name=names,
+                                            had_checkout=lambda: False))
         got = st.take_for_reply(self.d, FROM % '한씨-0003', 't-n', '네', '고마워요', T0, had_checkout=lambda: True)
-        self.assertEqual(got[1]['kind'], '안 산')                          # a later reply: as before
+        self.assertEqual((got[0], got[1]['kind']), ('\n\n' + st.SURVEY_Q, '안 산'))
+        # the opt-outs and the customer's own stop still hold for a named '산'
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '여규민-323e', 't-n', '네', '이제 그만 보내세요', T0, item_name=names))
+        self.add_log({'ts': T0 - 99, 'status': 'opt_out', 'customer': '여규민-323e', 'channel': 'a2a'})
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '여규민-323e', 't-n', '네', '', T0, item_name=names))
+
+    def test_item_names_short_and_from_views(self):
+        self.assertEqual(st.short_name('[신라명과] 단팥빵 90g 6개입 / 무료배송'), '단팥빵 90g 6개입')
+        self.assertEqual(st.short_name('독도사랑 새청무 쌀 5kg / 26년산 햅쌀 / 상등급 단일품종'), '독도사랑 새청무 쌀 5kg')
+        self.assertIsNone(st.short_name('  '))
+        os.makedirs(os.path.join(self.d, 'logs/ax-memory'), exist_ok=True)
+        with open(os.path.join(self.d, 'logs/ax-memory/views.json'), 'w', encoding='utf-8') as f:
+            json.dump({'due': [{'customer': 'x', 'sku': 'G9', 'name': '배추김치 2kg (국산)'}]}, f, ensure_ascii=False)
+        self.assertEqual(st.item_for(self.d, 'G9'), '배추김치 2kg')
+        self.assertEqual(st.item_for(self.d, 'G9', {'G9': '총각김치 2kg'}.get), '총각김치 2kg')   # the kit first
+        self.assertIsNone(st.item_for(self.d, 'G8', lambda s: 1 / 0))
+        self.pend({'ref': 'sale:o9', 'kind': '산', 'customer': '최씨-0009', 'conversation': 't-9', 'sku': 'G9', 'ts': T0 - 600})
+        got = st.take_for_reply(self.d, FROM % '최씨-0009', 't-z', '네', '', T0)
+        self.assertEqual(got[0], '\n\n오늘 배추김치 2kg 사 주셔서 고마워요. 그 구매 기준으로 ' + st.SURVEY_Q)
 
     def test_anonymous_only_in_its_own_conversation_app_guest_never(self):
         self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': None, 'conversation': 't-anon', 'ts': T0 - 600})
