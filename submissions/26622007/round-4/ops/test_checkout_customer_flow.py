@@ -550,7 +550,9 @@ class CustomerFlow(unittest.TestCase):
     def test_owed_survey_never_before_the_conversations_checkout_then_after_it(self):   # 12/01 survey trigger, review I2
         import survey_trigger as st
         pend, log = ROOT / 'logs' / 'survey-pending.json', ROOT / 'logs' / 'survey.jsonl'
-        pend.write_text(json.dumps({'pending': [{'ref': 'sale:o-flow', 'kind': '산', 'customer': 'buyer',
+        # pending-1240: a '산' ask never rides a checkout reply any more (survey_trigger SALE_REPLY_TTL); the order of the
+        # line after a checkout is checked with an owed '안 산' ask (an expired checkout of another conversation)
+        pend.write_text(json.dumps({'pending': [{'ref': 'lost:o-flow', 'kind': '안 산', 'customer': 'buyer',
                                                  'conversation': 't-old', 'ts': int(time.time()) - 600}]}), encoding='utf-8')
 
         async def go():
@@ -576,7 +578,7 @@ class CustomerFlow(unittest.TestCase):
             self.assertEqual(r, 'paid')                                        # the checkout still pays
             self.assertNotIn(st.SURVEY_Q, again['agent_says'])                # once a day
             rows = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines()]
-            self.assertEqual([(x['status'], x['channel'], x['ref']) for x in rows], [('asked', 'next_reply', 'sale:o-flow')])
+            self.assertEqual([(x['status'], x['channel'], x['ref']) for x in rows], [('asked', 'next_reply', 'lost:o-flow')])
         finally:
             for f in (pend, log):
                 if f.exists():
