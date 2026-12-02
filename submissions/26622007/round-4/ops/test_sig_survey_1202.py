@@ -36,6 +36,7 @@ STILL_PAYING = [
     ('서송희-6869', '죄송하지만 받은 checkout_jwt가 가게 지갑 서명으로 검증되지 않아 결제하지 않겠습니다.'),
     ('손님-0008', "buy said: that checkout is not signed by this shop's wallet; not paying. 다시 부탁해요"),   # r1 M2
     ('손님-0009', '결제는 했는데 거절됐다고 나와요. 다시 발급해 주세요'),
+    ('손님-0010', '두부는 결제했어요. 배추김치 2kg B등급도 결제서를 보내주세요'),   # review r2 I1: paid one, asks the next
 ]
 # live messages whose reply got after_checkout on 12/02 and should keep it: the customer is done or holding off
 DONE = [
@@ -53,6 +54,8 @@ DONE = [
     ('김씨-0005', '결제서 요청한 대로 잘 받았고 결제했습니다'),
     ('김씨-0006', '결제 거절 없이 잘 끝났어요'),                      # review r1 M1
     ('김씨-0007', '결제서 잘 받았어요, 결제했어요'),
+    ('김씨-0008', '결제 실패 없이 완료됐어요'),                       # review r2 M1
+    ('김씨-0009', 'too expensive, not paying today. 다음에 올게요'),   # review r2 M1: a plain no keeps after_checkout
 ]
 
 

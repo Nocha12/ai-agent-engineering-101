@@ -445,14 +445,13 @@ NOW_PATHS = ('after_checkout', 'first_no', 'sold_out')
 # owner-1202-0910 (12/02 08:22:26 2ba4769a, 06:18:55 b616f440): the reply after a checkout reply asked the survey of a
 # customer who had just reported a refused payment and asked for a new checkout, or asked for the next checkout. Such
 # a message is a purchase still going on: after_checkout waits (the other paths are as they were). The ask words are
-# checkout_delivery.ASK_NOW's (a thank-you for one with a payment done is not an ask, review r1 I1); the refusal words
+# checkout_delivery.ASK_NOW's without the thank-you forms (보내 주셔서, review r1 I1 / r2 I1); the refusal words
 # are what customers write when the market tool refuses a checkout.
-ASKING = re.compile(r'(?:결제서|checkout|체크아웃)[^.?!\n]{0,30}?(?:부탁|주세요|주시고|주시면|보내\s*주|발급해|줘(?!서)|요청(?!한)|바랍니다)'
+ASKING = re.compile(r'(?:결제서|checkout|체크아웃)[^.?!\n]{0,30}?(?:부탁|주세요|주시고|주시면|보내\s*주(?!\s*(?:셔서|신|셨))|발급해|줘(?!서)|요청(?!한)|바랍니다)'
                     r'|재발급|다시\s*발급|새\s*결제서', re.I)
 REFUSED = re.compile(r'서명[^.?!\n]{0,20}?(?:아니|않|아님|검증되지|확인되지)(?!\s*(?:없이|않고))'
-                     r'|결제(?:가|를|는)?[^.?!\n]{0,10}?(?:거절(?!\s*없이)|실패|못\s*했|안\s*됐|안\s*돼)'
-                     r'|not\s+signed|not\s+paying', re.I)
-PAID = re.compile(r'결제\s*(?:했|완료|됐|끝|마쳤|마무리)|결제(?:를|는)\s*(?:했|마쳤|끝냈)')
+                     r'|결제(?:가|를|는)?[^.?!\n]{0,10}?(?:거절(?!\s*없이)|실패(?!\s*없이)|못\s*했|안\s*됐|안\s*돼)'
+                     r'|not\s+signed', re.I)
 
 
 def still_paying(said):
@@ -460,7 +459,7 @@ def still_paying(said):
     if not isinstance(said, str):
         return False
     t = said[:2000]
-    return bool(REFUSED.search(t)) or (bool(ASKING.search(t)) and not PAID.search(t))   # review r1 I1: paid thanks
+    return bool(REFUSED.search(t) or ASKING.search(t))   # review r1 I1 / r2 I1: thanks are not asks (ASKING)
 
 
 def checkout_reply_before(root, task, ev_id, now=None):
