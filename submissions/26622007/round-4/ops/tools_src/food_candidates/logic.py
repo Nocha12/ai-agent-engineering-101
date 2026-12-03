@@ -23,6 +23,8 @@ MATCH_SECS = 4                       # matching time budget inside the tool's 20
 HTTP_SECS = 4
 LOST = 'logs/lost_deals.jsonl'
 SOLD = 'ops/best_sellers_data.json'   # market-wide sales (ledger), refreshed by the operator's cron
+CHECKOUTS = 'logs/checkouts.jsonl'   # issued and settled unit evidence for sealed sales
+PAYMENTS = 'logs/payments.jsonl'     # market-confirmed lots, settlements and on-chain refunds
 OWN = 'logs/sales.jsonl'            # our own settled sales (payment_ledger cron): refill = cover - held
 MSGS = 'logs/messages.jsonl'        # the conversations: who a sale went to (sales checkout_order = task or task-N)
 MSGS_TAIL = 8 << 20                 # bytes of messages.jsonl read for that (2.6 MB on 11/30)
@@ -33,6 +35,7 @@ COVER_H = 6                         # refill holds our sales of the next 6 h (24
                                     # 19:02-19:04 tofu sold 22 / held 11 got qty 4 twice in one window (8 bought); supply windows
                                     # open about every 20 min and C units expire in hours (7 C tofu at 0.7 h, floor < cost)
 REFILL_MAX = 8
+REFILL_CASH_SAMPLES = 3             # comparable advice only; sparse SKU keeps its old slot
 # margin_picks (margin-expand 1201, 대표님 12/1 03:22 "최대한 이윤이 많이 남는것들도 추가로 판매"): foods the market really sells
 # with a large profit per unit. The 볼락 (owner-0020) was bought on list x 0.6 with no market sale at all: here only a SKU
 # with both a real 24 h paid median (best_sellers_data, public ledger) and a real supply cost median (price_ceiling_data,
@@ -263,13 +266,373 @@ def own_sold(path=OWN, now=None, hours=LOOKBACK_H):
 _own_sold_real = own_sold
 
 
-def _tail(path, limit):
+def _tail(path, limit, *, require_full=False):
     with open(path, 'rb') as f:
         f.seek(0, 2)
         size = f.tell()
+        if require_full and size > limit:
+            raise OSError('cash evidence exceeds read bound')
         f.seek(max(0, size - limit))
-        data = f.read().decode('utf-8', 'replace')
+        raw = f.read(limit + 1) if require_full else f.read()
+        if require_full and len(raw) > limit:
+            raise OSError('cash evidence exceeds read bound')
+        try:
+            data = raw.decode('utf-8', 'strict' if require_full else 'replace')
+        except UnicodeDecodeError as exc:
+            raise OSError('invalid cash evidence encoding') from exc
     return data.splitlines()[1 if size > limit else 0:]   # a cut first line is not read
+
+
+
+def _cash_rows(path):
+    # An unreadable or truncated log cannot prove the absence of a refund.
+    for line in _tail(path, 4 * 1024 * 1024, require_full=True):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError) as exc:
+            raise OSError('unreadable cash evidence') from exc
+        if not isinstance(row, dict):
+            raise OSError('invalid cash evidence row')
+        yield row
+
+
+def refill_cash(sales, payments, now, skus, *, checkouts=CHECKOUTS):
+    """SKU -> (net receipts, allocated costs, matched sales, matched own_sold sales).
+
+    The alternate checkout record has no SKU or unit. It can supplement the cash comparison,
+    not change refill quantities, when its exact order/tx joins to a market or checkout unit in a verified lot.
+    """
+    def ident(x):
+        return isinstance(x, str) and 0 < len(x) <= 512 and x == x.strip()
+
+    def cash(x):
+        return type(x) in (int, float) and 0 <= x <= 10**12
+
+    start = now - LOOKBACK_H * 3600
+    lots, settled, prior_gas, refund_rows, corrections = {}, {}, {}, {}, {}
+    try:
+        for row in _cash_rows(payments):
+            ts, kind, tx = row.get('ts'), row.get('kind'), row.get('tx_hash')
+            if kind == 'sale_correction':
+                order = row.get('order')
+                if not ident(order):
+                    return {}
+                if not cash(ts) or ts <= now:
+                    corrections[order] = row  # sync uses the last append for this order
+                continue
+            if kind == 'refund':
+                if cash(ts) and not start <= ts <= now:
+                    continue
+                if not ident(tx):
+                    if row.get('ok') is not False:
+                        return {}
+                    continue
+                # Keep conflicts, including success versus failure, instead of trusting whichever appeared first.
+                refund_rows.setdefault(tx, []).append(row)
+                continue
+            if not (cash(ts) and ts <= now and ident(tx)):
+                continue
+            if kind == 'transfer_out' and ident(row.get('id')) and cash(row.get('gas')):
+                key = tx, row['id']
+                gas = row['gas']
+                prior_gas[key] = gas if prior_gas.get(key, gas) == gas else None
+                continue
+            source = row.get('source')
+            if not (isinstance(source, str) and source.startswith('market#') and source[7:].isdigit()):
+                continue
+            if kind == 'supply' and ident(row.get('item')):
+                units, qty = row.get('units'), row.get('qty')
+                parts = [row.get(k) for k in ('amount', 'storage', 'forum_fees', 'gas')]
+                if not (isinstance(units, list) and type(qty) is int and 0 < qty == len(units)
+                        and all(map(ident, units)) and len(set(units)) == qty):
+                    continue
+                cost = None
+                if all(map(cash, parts)):
+                    note = row.get('note')
+                    if isinstance(note, str) and note.startswith('reclassifies '):
+                        previous = prior_gas.get((tx, note.partition(':')[0][len('reclassifies '):]))
+                        if previous is not None and parts[-1] == 0:
+                            parts[-1] = previous
+                            cost = sum(parts) / qty
+                    else:
+                        cost = sum(parts) / qty
+                lot = (row['item'], ts, cost, tx)
+                for unit in units:
+                    lots[unit] = lot if lots.get(unit, lot) == lot else None
+            elif kind == 'sale':
+                key, amount, fee, unit = (row.get(k) for k in ('id', 'amount', 'fee', 'unit'))
+                if not (isinstance(key, str) and key.startswith('sale-') and ident(key[5:])):
+                    continue
+                net = amount - fee if cash(amount) and cash(fee) and 0 <= fee <= amount and amount > 0 else None
+                pair = key[5:], tx
+                if unit is None or ident(unit):
+                    entry = ts, net, unit
+                else:
+                    entry = None
+                settled[pair] = entry if settled.get(pair, entry) == entry else None
+
+        # Preserve the old identity for localization, never the stale economics. A changed
+        # TX is not assumed to belong to the original sale row/checkout: withhold that sample.
+        for pair, sale in settled.items():
+            fix = corrections.get(pair[0])
+            if not sale or fix is None:
+                continue
+            amount, fee, corrected_tx = (fix.get(k) for k in ('amount', 'fee', 'corrected_tx'))
+            net = None
+            if (ident(fix.get('id')) and cash(fix.get('ts')) and sale[0] <= fix['ts']
+                    and corrected_tx in (None, pair[1])
+                    and cash(amount) and cash(fee) and 0 <= fee <= amount and amount > 0):
+                net = amount - fee
+            settled[pair] = sale[0], net, sale[2]
+
+        # Only checkout rows linking a settled order+TX to the very same issued digest
+        # and unit attest the unit of a sealed sale. Never use issuance or order alone.
+        def checkout_units(needed):
+            issued, done = {}, {}
+            orders = {order for order, _ in needed}
+            for row in _cash_rows(checkouts):
+                order = row.get('order')
+                if not ident(order) or order not in orders:
+                    continue
+                event, digest, unit, ts = (row.get(k) for k in ('event', 'digest_hex', 'unit', 'ts'))
+                tx = row.get('tx_hash')
+                if event == 'issued' and ident(digest):
+                    issued.setdefault((order, digest), set()).add(
+                        (unit, ts) if ident(unit) and cash(ts) else (None, None))
+                elif event == 'settled' and ident(tx) and (order, tx) in needed:
+                    done.setdefault((order, tx), set()).add(
+                        (digest, unit, ts) if ident(digest) and ident(unit) and cash(ts) else (None, None, None))
+            out = {}
+            for pair, rows in done.items():
+                candidates, verified = set(), True
+                for digest, unit, finished in rows:
+                    origin = issued.get((pair[0], digest), ())
+                    if unit is None or not origin or finished > now + 60:
+                        candidates.clear()
+                        verified = False
+                        break
+                    candidates.add(unit)
+                    for original, created in origin:
+                        if original is None or not 0 <= created <= min(finished, settled[pair][0]):
+                            candidates.clear()
+                            verified = False
+                            break
+                        candidates.add(original)
+                        verified &= original == unit
+                    if not candidates:
+                        break
+                if candidates and verified and len(candidates) == 1 and all(
+                        lots.get(u) and lots[u][1] <= created
+                        for digest, _, _ in rows for u, created in issued[(pair[0], digest)]):
+                    out[pair] = (next(iter(candidates)), set())
+                elif candidates and all(lots.get(u) and lots[u][1] <= settled[pair][0] for u in candidates):
+                    out[pair] = (None, {lots[u][0] for u in candidates})
+            return out
+
+        # Bound refund attribution against all lots, including SKUs outside the current refill list.
+        # A missing mapping for an in-window order does not prove it is unrelated.
+        order_pairs, tx_pairs = {}, {}
+        for pair, sale in settled.items():
+            if sale is None or sale[0] >= start:
+                order_pairs.setdefault(pair[0], []).append(pair)
+                tx_pairs.setdefault(pair[1], []).append(pair)
+
+        out, seen, matches, matched_tx, used_units = {}, set(), {}, set(), set()
+        alt, pair_skus, uncertain = [], {}, set()
+
+        def add(pair, unit, lot, sale, explicit):
+            matches[pair[0]] = (pair[1], lot[0], sale[0])
+            matched_tx.add(pair[1])
+            used_units.add(unit)
+            if lot[0] not in skus:
+                return
+            revenue, cost, n, covered = out.get(lot[0], (0, 0, 0, 0))
+            out[lot[0]] = revenue + sale[1], cost + lot[2], n + 1, covered + explicit
+
+        def attributable_skus(pair):
+            sale = settled[pair]
+            lot = lots.get(sale[2]) if sale else None
+            return pair_skus.get(pair) or ({lot[0]} if lot and lot[1] <= sale[0] else set())
+
+        checked_conflicts = set()
+
+        def bound_conflict(pair):
+            # Visit all market orders/transfers in this conflicting component once.
+            # An unmappable member may represent any SKU, so it makes this evidence unusable.
+            if pair in checked_conflicts:
+                return True
+            pending = [pair]
+            orders_seen, tx_seen = set(), set()
+            while pending:
+                current = pending.pop()
+                if current in checked_conflicts:
+                    continue
+                checked_conflicts.add(current)
+                candidates = attributable_skus(current)
+                if not candidates:
+                    return False
+                uncertain.update(candidates)
+                order, tx = current
+                if order not in orders_seen:
+                    orders_seen.add(order)
+                    pending.extend(order_pairs[order])
+                if tx not in tx_seen:
+                    tx_seen.add(tx)
+                    pending.extend(tx_pairs[tx])
+            return True
+
+        def unique(pair):
+            return len(order_pairs[pair[0]]) == len(tx_pairs[pair[1]]) == 1
+
+        conflicts = set()
+        for row in _cash_rows(sales):
+            sku, unit, order, tx = (row.get(k) for k in ('sku', 'unit', 'order', 'tx_hash'))
+            ts = row.get('ts')
+            if not cash(ts):
+                if ident(sku):
+                    uncertain.add(sku)
+                    continue
+                return {}
+            if not start <= ts <= now + 60:
+                continue
+            if sku is None and unit is None:
+                alt.append((order, tx))
+                continue
+            if not ident(sku):
+                return {}
+            # Same first-unit/order selection as own_sold for the count that controls quantities.
+            key = unit or order
+            if ident(key):
+                if key in seen:
+                    continue
+                seen.add(key)
+            if not all(map(ident, (unit, order, tx))):
+                uncertain.add(sku)
+                continue
+            pair = order, tx
+            lot, sale = lots.get(unit), settled.get(pair)
+            if sale and sale[0] >= start and lot and lot[0] == sku and lot[1] <= sale[0] and sale[2] in (None, unit):
+                pair_skus.setdefault(pair, set()).add(sku)
+                if not unique(pair):
+                    conflicts.add(pair)
+                elif sale[1] is not None and lot[2] is not None and tx not in matched_tx and order not in matches:
+                    add(pair, unit, lot, sale, True)
+
+        needed = {pair for pair in alt if all(map(ident, pair))
+                  and settled.get(pair) and settled[pair][0] >= start and settled[pair][2] is None
+                  and not (pair[0] in matches and matches[pair[0]][0] == pair[1])}
+        recovered = checkout_units(needed) if needed else {}
+        for order, tx in alt:
+            if not all(map(ident, (order, tx))):
+                return {}
+            pair = order, tx
+            if order in matches and tx == matches[order][0]:
+                continue  # duplicate of the exact already-counted sale
+            sale = settled.get(pair)
+            if not sale:
+                return {}
+            if sale[0] < start:
+                continue  # a late log of an older authoritative sale
+            unit, ambiguous = (sale[2], set()) if sale[2] else recovered.get(pair, (None, set()))
+            if ambiguous:
+                pair_skus.setdefault(pair, set()).update(ambiguous)
+                uncertain.update(ambiguous)
+                if not unique(pair):
+                    conflicts.add(pair)
+                continue
+            lot = lots.get(unit)
+            if not lot or lot[1] > sale[0]:
+                return {}
+            pair_skus.setdefault(pair, set()).add(lot[0])
+            if not unique(pair):
+                conflicts.add(pair)
+            elif sale[1] is None or lot[2] is None or tx in matched_tx or order in matches or unit in used_units:
+                uncertain.add(lot[0])
+            else:
+                add(pair, unit, lot, sale, False)
+
+        if not all(map(bound_conflict, conflicts)):
+            return {}
+        for candidates in pair_skus.values():
+            if len(candidates) > 1:
+                uncertain.update(candidates)
+
+        # For each refund, accept confirmed attribution only when the normalized order agrees
+        # with the producer's payer candidates and hint. Otherwise keep each possible SKU in its old slot.
+        known_old = {pair[0] for pair, sale in settled.items() if sale and sale[0] < start}
+        for group in refund_rows.values():
+            refs, variants, deductions = set(), set(), set()
+            for row in group:
+                ok = row.get('ok')
+                if ok is False:
+                    variants.add(('failed',))
+                    continue
+                order, said, paid = (row.get(k) for k in ('order', 'said_order', 'orders_of_payer'))
+                if ((order is not None and not ident(order)) or (said is not None and not ident(said))
+                        or (paid is not None and not (isinstance(paid, list) and 0 < len(paid) <= 1024
+                                                      and all(map(ident, paid))))):
+                    return {}
+                refs.update(paid or ())
+                refs.update(x for x in (order, said) if x is not None)
+                amount, gas, ts = (row.get(k) for k in ('amount', 'gas', 'ts'))
+                # Deduplicate by attribution and normalized economics, not append metadata.
+                exact = all(map(cash, (amount, gas, ts)))
+                money = (amount, gas, ts) if exact else None
+                variants.add((ok is True, order, said, frozenset(paid or ()), money))
+                if ok is True and order is not None and said in (None, order) and (paid is None or order in paid):
+                    deductions.add((order, amount + gas if exact else None, ts if exact else None))
+            if not refs:
+                if any(row.get('ok') is not False for row in group):
+                    return {}
+                continue
+            if len(variants) == 1 and deductions:
+                order, refund, ts = next(iter(deductions))
+                match = matches.get(order)
+                if match:
+                    _, sku, sold_at = match
+                    if refund is None or ts < sold_at:
+                        uncertain.add(sku)
+                    elif sku in out:
+                        revenue, cost, n, covered = out[sku]
+                        out[sku] = revenue - refund, cost, n, covered
+                continue
+            for order in refs:
+                if order not in order_pairs:
+                    if order not in known_old:
+                        return {}
+                    continue
+                for pair in order_pairs[order]:
+                    candidates = attributable_skus(pair)
+                    if not candidates:
+                        return {}
+                    uncertain.update(candidates)
+        return {sku: sample for sku, sample in out.items() if sku not in uncertain}
+    except OSError:
+        return {}
+
+
+def refill_order(rows, cash_by_sku, hist):
+    # Start with the prior order. Keep every unscored slot in place, including rows lacking a full
+    # settlement/lot match, so incomplete history doesn't demote an SKU. Zero qty never competes.
+    ranked = sorted(rows, key=lambda x: (-x['qty'], -x['sold_24h']))
+    scored = []
+    for i, row in enumerate(ranked):
+        sku = row['sku']
+        receipt, cost, n, covered = cash_by_sku.get(sku, (0, 0, 0, 0))
+        if row['qty'] <= 0 or covered < REFILL_CASH_SAMPLES or covered != row['sold_24h']:
+            continue
+        h = hist.get(sku) or {}
+        sold, expired = h.get('sold', 0), h.get('expired', 0)
+        # Expired counts are based on recorded lot deadlines, not a guessed end of the round.
+        # A heuristic haircut to positive receipts only; unknown expiry history leaves it neutral.
+        if type(sold) is int and type(expired) is int and sold > 0 and expired > 0:
+            receipt = min(0, receipt) + max(0, receipt) * sold / (sold + expired)
+        scored.append((i, row, row['qty'] * (receipt - cost) / n))
+    for (i, _, _), (_, row, _) in zip(scored, sorted(scored, key=lambda x: -x[2])):
+        ranked[i] = row
+    return ranked
 
 
 def ours(now=None, hours=HIST_H, decs=DECS, sales=OWN):
@@ -1282,7 +1645,8 @@ def run(args, kit):
     except Exception:                                   # information only: a bad log shows none
         hist = {}
     try:
-        mine = own_sold(now=_clock())
+        cash_now = _clock()
+        mine = own_sold(now=cash_now)
     except Exception:                                   # refill is advice; a bad file never hides the rest
         mine = {}
     try:
@@ -1296,10 +1660,11 @@ def run(args, kit):
         asked = {'error': type(e).__name__ + ': ' + str(e)[:120]}
     # refill (review M2): food SKUs of the catalog only; a SKU an asked item lists is marked asked (re-review I-2)
     in_asked = {o.get('sku') for e in (asked if isinstance(asked, list) else []) for o in (e.get('buy_options') or [])}
-    refill = sorted(({'sku': k, 'name': str(names[k] or '')[:30], 'sold_24h': n, 'held': held.get(k, 0),
-                      'cover': cover(n), 'qty': max(0, min(4, cover(n) - held.get(k, 0))), **({'asked': True} if k in in_asked else {})}
-                     for k, n in mine.items() if n > 0 and k in names),
-                    key=lambda x: (-x['qty'], -x['sold_24h']))[:REFILL_MAX]
+    refill = [{'sku': k, 'name': str(names[k] or '')[:30], 'sold_24h': n, 'held': held.get(k, 0),
+               'cover': cover(n), 'qty': max(0, min(4, cover(n) - held.get(k, 0))),
+               **({'asked': True} if k in in_asked else {})}
+              for k, n in mine.items() if n > 0 and k in names]
+    refill = refill_order(refill, {}, {})[:REFILL_MAX]
     goods_part = {'goods_pick': None}
     try:
         sold_d, pc_d = margin_data()
@@ -1338,6 +1703,13 @@ def run(args, kit):
         with_history(res, hist)
     except Exception:                                   # information only: a bad log shows none
         pass
+    # Keep the original fit/membership and history decoration byte-for-byte outside refill order.
+    # Longer names with higher scores cannot push out customer requests at the forge response cap.
+    visible = res['refill']
+    eligible = {row['sku'] for row in visible if row['qty'] > 0}
+    if len(eligible) > 1:
+        evidence = refill_cash(OWN, PAYMENTS, cash_now, eligible)
+        res['refill'] = refill_order(visible, evidence, hist if isinstance(hist, dict) else {})
     return res
 
 

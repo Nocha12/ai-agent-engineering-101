@@ -1,5 +1,7 @@
 def test(run, kit):
     """Offline: the market and the lost-deal log are fakes; nothing is written."""
+    _refill_cash_test(run)
+    _refill_attribution_test(run)
     g = run.__globals__
     now = g['_clock']()
     CAT = [
@@ -1416,3 +1418,202 @@ def _test_goods_pick(g, K, now):
                 g.pop(k, None)
             else:
                 g[k] = v
+
+
+def _refill_cash_test(run):
+    """The normal tool response ranks comparable refill rows; rules and quantities do not change."""
+    import json
+    g = run.__globals__
+    now = 1800000000
+    skus = ('G-frequent', 'G-unknown', 'G-profit', 'G-expired', 'G-rare', 'G-held')
+    counts = dict(zip(skus, (13, 9, 8, 8, 1, 4)))
+    catalog = [dict(sku=sku, name=sku, kind='food', list_price=9000) for sku in skus]
+    sales, payments = [], []
+    for sku, n in counts.items():
+        if sku == 'G-unknown':
+            continue
+        units = [f'u-{sku}-{i}' for i in range(n)]
+        payments.append(dict(kind='supply', ts=now-3600, source='market#1', item=sku, qty=n, units=units,
+                             tx_hash=f'lot-{sku}', amount=3000*n, storage=0, forum_fees=0, gas=100*n))
+        for i, unit in enumerate(units):
+            amount = {'G-frequent': 4000, 'G-profit': 7000, 'G-expired': 8800, 'G-rare': 80000, 'G-held': 9000}[sku]
+            order, tx = f'o-{unit}', f'tx-{unit}'
+            sales.append(dict(sku=sku, ts=now-300, order=order, tx_hash=tx, unit=unit))
+            payments.append(dict(kind='sale', ts=now-300, source='market#2', id=f'sale-{order}',
+                                 tx_hash=tx, amount=amount, fee=300, unit=unit))
+            if sku == 'G-frequent' and i == 0:
+                refund = dict(kind='refund', ts=now-100, ok=True, order=order, tx_hash='refund-a',
+                              amount=3700, gas=200)
+                payments.extend([refund, refund])    # same tx only once
+    # This supply was first posted as a transfer. The reclassified row retains costs but not gas.
+    lot = next(p for p in payments if p.get('item') == 'G-profit')
+    lot.update(gas=0, note='reclassifies out-lot-profit: fixture')
+    payments.insert(0, dict(kind='transfer_out', ts=now-3601, id='out-lot-profit',
+                            tx_hash=lot['tx_hash'], gas=800))
+    # An unpaired duplicate/reclassification cannot become a sale. Out-of-window sales cannot score.
+    payments += [dict(kind='sale', source='market#999', ts=now-90000, id='sale-o-ghost',
+                      tx_hash='tx-ghost', amount=999999, fee=0)]
+    class Kit:
+        market = 'https://example.invalid'
+        testing = True
+        def token(self, role):
+            return 'offline'
+
+    # A full response used to let larger newly promoted refill rows consume customer asks.
+    # Drive a tight fit() with the original refill membership, then compare every other field.
+    fit = g['fit']
+    catalog.append(dict(sku='G-tea', name='보리차', kind='food', list_price=4000))
+    lost = [dict(ts=now-60, customer='guest', item='보리차', sku='G-tea', reason='재고없음', grade_stock='재고 0')]
+    own, paid = 'fixture_sales', 'fixture_payments'
+    files = {own: list(map(json.dumps, sales + sales[:1])), paid: list(map(json.dumps, payments))}
+    def tail(path, _limit, **kw):
+        if path not in files:
+            raise FileNotFoundError(path)
+        return files[path]
+
+    patches = dict(_clock=lambda: now, own_sold=lambda **kw: counts,
+                   fetch=lambda *_: (catalog, {}, {'units': [{'sku': 'G-held'}]}),
+                   read_lost=lambda: lost, market_sold=lambda: {}, served=lambda **kw: {},
+                   fit=lambda res: fit(res, limit=3200), ours=lambda **kw: {'G-expired': {'sold': 8, 'expired': 16}},
+                   margin_data=lambda: ({}, {}), OWN=own, PAYMENTS=paid, _tail=tail)
+    sentinel = object()
+    saved = {k: g.get(k, sentinel) for k in patches}
+    g.update(patches)
+    try:
+        result = run({}, Kit())
+        rows = result.pop('refill')
+        assert result['customer_asked_out_of_stock'], result
+        assert [r['sku'] for r in rows] == ['G-profit', 'G-unknown', 'G-frequent', 'G-expired', 'G-rare', 'G-held'], rows
+        assert dict((r['sku'], r['qty']) for r in rows) == dict(zip(skus, (4, 3, 2, 2, 1, 0))), rows
+        # Cash before expiry haircut: frequent 1200, profit 7200, short-life 10800 per proposed batch.
+        # Sixteen actual expiries vs eight sales move short-life behind frequent without excluding it.
+        scores = g['refill_cash'](str(own), str(paid), now, counts)
+        assert scores['G-frequent'] == (13 * 3700 - 3900, 13 * 3100, 13, 13), scores
+        assert scores['G-profit'] == (8 * 6700, 8 * 3100, 8, 8), scores
+        # Missing prior gas or a conflicting ledger unit must not promote the affected SKU.
+        orig = files[paid]
+        files[paid] = [r for r in orig if '"transfer_out"' not in r]
+        assert 'G-profit' not in g['refill_cash'](own, paid, now, counts)
+        files[paid] = orig
+        recent = next(s for s in sales if s['sku'] == 'G-profit')
+        late = dict(recent, ts=now-90000)
+        files[own] = [json.dumps(late if s is recent else s) for s in sales]
+        assert g['refill_cash'](own, paid, now, counts)['G-profit'][2] == 7
+        files[own] = list(map(json.dumps, sales))
+        conflict = next(p for p in payments if p.get('id') == 'sale-'+recent['order'])
+        files[paid] = [json.dumps(dict(p, unit='another-unit') if p is conflict else p) for p in payments]
+        assert g['refill_cash'](own, paid, now, counts)['G-profit'][2] == 7
+        files[paid] = orig
+        g['PAYMENTS'] = str(paid) + '.missing'
+        old = run({}, Kit())
+        assert [r['sku'] for r in old.pop('refill')] == list(skus)
+        assert result == old, (result, old)
+    finally:
+        for k, v in saved.items():
+            if v is sentinel:
+                g.pop(k, None)
+            else:
+                g[k] = v
+
+
+def _refill_attribution_test(run):
+    """Normalized payment_ledger.sync rows and both private_checkout._record_sale shapes."""
+    import json
+    g = run.__globals__
+    now = 1800000000
+    skus = {'G-a', 'G-b', 'G-c'}
+    sales, payments = [], []
+    for sku in sorted(skus):
+        units = [f'{sku}-unit-{i}' for i in range(4)]
+        payments.append(dict(kind='supply', id=f'supply-{sku}', ts=now-900, source='market#1',
+                             item=sku, qty=4, units=units, tx_hash=f'lot-{sku}', amount=4000,
+                             fee=0, storage=80, forum_fees=40, gas=20, gas_wei=20*10**12))
+        for i, unit in enumerate(units[:3]):
+            order, tx = f'{sku}-order-{i}', f'{sku}-tx-{i}'
+            sales.append(dict(ts=now-90, sku=sku, unit=unit, order=order, tx_hash=tx))
+            payments.append(dict(kind='sale', id=f'sale-{order}', ts=now-100, source='market#2',
+                                 item='None', amount=2000, fee=100, tx_hash=tx, unit=unit, sealed=True))
+    alt = dict(ts=now-90, order='G-a-direct', tx_hash='alt-tx', amount=3300, shop_fee=200, warranty_hours=24, ledger=3)
+    settled = dict(kind='sale', id='sale-G-a-direct', ts=now-100, source='market#3', item='None',
+                   tx_hash='alt-tx', amount=3300, fee=200, sealed=True, unit='G-a-unit-3')
+    confirmed = dict(kind='refund', id='refund-tx-r', source='refunds.jsonl:1', ts=now-50,
+                     tx_hash='tx-r', amount=1100, gas=90, gas_wei=90*10**12, ok=True,
+                     order='G-a-order-0', orders_of_payer=['G-a-order-0', 'G-b-order-0'], said_order=None)
+    ambiguous = dict(confirmed, order=None, said_order='G-b-order-1', orders_of_payer=['G-a-order-0', 'G-a-order-1'])
+    old_tail = g['_tail']
+    def scores(s=sales, p=payments, c=()):
+        files = {'sales': s, 'payments': p, 'checkouts': c}
+        g['_tail'] = lambda name, limit, **kw: [json.dumps(r) for r in files[name]]
+        return g['refill_cash']('sales', 'payments', now, skus, checkouts='checkouts')
+
+    def rows(n=3):
+        return [dict(sku=sku, qty=1, sold_24h=n) for sku in sorted(skus)]
+
+    try:
+        base = scores()
+        assert set(base) == skus
+        got = scores(p=payments+[confirmed, confirmed])
+        assert got['G-a'][0] == base['G-a'][0] - 1190 and got['G-b'] == base['G-b'] and got['G-c'] == base['G-c'], got
+        got = scores(p=payments+[ambiguous])
+        assert got == {'G-c': base['G-c']}, got
+        # A sole payer order does not erase a conflicting order hint; a repeated hash with conflicting evidence is unsafe too.
+        assert scores(p=payments+[dict(ambiguous, order='G-a-order-0', orders_of_payer=['G-a-order-0'])]) == got
+        assert scores(p=payments+[confirmed, ambiguous]) == got
+        assert scores(p=payments+[confirmed, ambiguous, dict(ambiguous, amount=2500)]) == got
+        assert scores(p=payments+[confirmed, dict(confirmed, hash='different-append')])['G-a'][0] == base['G-a'][0]-1190
+        assert scores(p=payments+[dict(confirmed, orders_of_payer='G-a-order-0')]) == {}
+        assert scores(p=payments+[dict(ambiguous, orders_of_payer=['G-a-order-0']*1025)]) == {}
+        assert scores(p=payments+[dict(ambiguous, said_order='unknown-order')]) == {}
+        assert scores(p=payments+[dict(confirmed, gas=None)]) == {k: base[k] for k in ('G-b', 'G-c')}
+        assert scores(p=payments+[dict(ambiguous, ts=now-90000)]) == base
+        assert scores(p=payments+[dict(confirmed, ok=False)]) == base
+        # A metadata-poor duplicate cannot inflate a complete explicit sale.
+        assert scores(s=[dict(alt, order=sales[0]['order'], tx_hash=sales[0]['tx_hash'])]+sales) == base
+        got = scores(s=sales+[alt, alt], p=payments+[settled])
+        assert got['G-a'] == (3*1900+3100, 4140, 4, 3) and got['G-b'] == base['G-b'] and got['G-c'] == base['G-c'], got
+        assert g['refill_order'](rows(), got, {})[0]['sku'] == 'G-a'
+        marked = [dict(r, qty=1 if r['sku'] == 'G-a' else 2) for r in rows()]
+        costly = scores(s=sales+[alt], p=payments+[dict(settled, amount=9900)])
+        assert g['refill_order'](marked, costly, {})[0]['sku'] == 'G-a'
+        for unusable in (dict(settled, unit=None), dict(settled, unit=['G-a-unit-3']),
+                         dict(settled, tx_hash='wrong'), dict(settled, id='sale-wrong'), dict(settled, unit='unknown-unit')):
+            assert scores(s=sales+[alt], p=payments+[unusable]) == {}, unusable
+        # Prod's public sealed settle omits unit: exact checkout order+TX -> issued digest+unit.
+        sealed = dict(settled, unit=None)
+        issued = dict(event='issued', ts=now-200, order=alt['order'], unit=settled['unit'], digest_hex='d1', sku='G-a')
+        done = dict(issued, event='settled', ts=now-90, tx_hash=alt['tx_hash'], ledger=3)
+        assert scores(sales+[alt], payments+[sealed], [issued, done]) == got
+        for incomplete in ([issued], [done], [issued, dict(done, tx_hash='wrong')],
+                           [issued, dict(done, digest_hex='wrong')], [dict(issued, ts=now-95), done]):
+            assert scores(sales+[alt], payments+[sealed], incomplete) == {}
+        assert scores(sales+[alt], payments+[sealed], [issued, done, dict(issued, unit='G-b-unit-3')]) == {'G-c': base['G-c']}
+        late_supply = [dict(r, ts=now-150) if r.get('item') == 'G-a' else r for r in payments]
+        late_done = dict(done, ts=now-175)
+        assert scores(sales+[alt], late_supply+[sealed], [issued, late_done]) == {
+            k: base[k] for k in ('G-b', 'G-c')}
+        fix = dict(kind='sale_correction', id='fix-order-rca1126', order=sales[0]['order'], ts=now-50,
+                   source='rca1126 correction', amount=9000, fee=300, corrected_tx=sales[0]['tx_hash'],
+                   payer='customer', delta_wei=0, gas_wei=0, delta=0, gas=0)
+        corrected = scores(p=payments+[fix])
+        assert corrected['G-a'][0] == 2*1900+8700 and corrected['G-b']==base['G-b']
+        assert scores(p=payments+[fix, dict(fix, amount=8000)])['G-a'][0] == 2*1900+7700
+        for invalid in (dict(fix, corrected_tx='different-tx'), dict(fix, fee=None), dict(fix, ts='invalid')):
+            changed = scores(p=payments+[fix, invalid])
+            assert changed['G-a'][3] == 2 and changed['G-a'][0]==2*1900 and changed['G-c']==base['G-c']
+        # Exact pair alone cannot outrank a second market settlement for that order or transfer.
+        for conflict in (dict(settled, tx_hash='another-tx'), dict(settled, id='sale-another-order')):
+            assert scores(s=sales+[alt], p=payments+[settled, conflict]) == {k: base[k] for k in ('G-b', 'G-c')}
+        cross_sku = dict(settled, tx_hash='another-tx', unit='G-b-unit-3')
+        assert scores(s=sales+[alt], p=payments+[settled, cross_sku]) == {'G-c': base['G-c']}
+        # Two independently attributed explicit rows share a pair, but the market omitted unit.
+        # Append order cannot erase SKU A from the conflicting component.
+        explicit_a = dict(alt, sku='G-a', unit='G-a-unit-3')
+        explicit_b = dict(alt, sku='G-b', unit='G-b-unit-3')
+        for explicit in ([explicit_a, explicit_b], [explicit_b, explicit_a]):
+            for market in ([dict(settled, unit=None)], [dict(settled, unit=None), cross_sku]):
+                assert scores(s=sales+explicit, p=payments+market) == {'G-c': base['G-c']}
+        # An exact unit with a conflict must not assign the settlement to an arbitrary lot.
+        other_lot = dict(payments[0], item='G-b', tx_hash='other-supply')
+        assert scores(s=sales+[alt], p=payments+[settled, other_lot]) == {}
+    finally:
+        g['_tail'] = old_tail
