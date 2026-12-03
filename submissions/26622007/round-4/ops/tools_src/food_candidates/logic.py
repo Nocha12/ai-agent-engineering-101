@@ -423,7 +423,9 @@ def refill_cash(sales, payments, now, skus, *, checkouts=CHECKOUTS):
                         verified &= original == unit
                     if not candidates:
                         break
-                if candidates and verified and len(candidates) == 1:
+                if candidates and verified and len(candidates) == 1 and all(
+                        lots.get(u) and lots[u][1] <= created
+                        for digest, _, _ in rows for u, created in issued[(pair[0], digest)]):
                     out[pair] = (next(iter(candidates)), set())
                 elif candidates and all(lots.get(u) and lots[u][1] <= settled[pair][0] for u in candidates):
                     out[pair] = (None, {lots[u][0] for u in candidates})

@@ -1587,6 +1587,10 @@ def _refill_attribution_test(run):
                            [issued, dict(done, digest_hex='wrong')], [dict(issued, ts=now-95), done]):
             assert scores(sales+[alt], payments+[sealed], incomplete) == {}
         assert scores(sales+[alt], payments+[sealed], [issued, done, dict(issued, unit='G-b-unit-3')]) == {'G-c': base['G-c']}
+        late_supply = [dict(r, ts=now-150) if r.get('item') == 'G-a' else r for r in payments]
+        late_done = dict(done, ts=now-175)
+        assert scores(sales+[alt], late_supply+[sealed], [issued, late_done]) == {
+            k: base[k] for k in ('G-b', 'G-c')}
         fix = dict(kind='sale_correction', id='fix-order-rca1126', order=sales[0]['order'], ts=now-50,
                    source='rca1126 correction', amount=9000, fee=300, corrected_tx=sales[0]['tx_hash'],
                    payer='customer', delta_wei=0, gas_wei=0, delta=0, gas=0)
