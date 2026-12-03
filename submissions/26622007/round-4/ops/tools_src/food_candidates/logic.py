@@ -23,6 +23,7 @@ MATCH_SECS = 4                       # matching time budget inside the tool's 20
 HTTP_SECS = 4
 LOST = 'logs/lost_deals.jsonl'
 SOLD = 'ops/best_sellers_data.json'   # market-wide sales (ledger), refreshed by the operator's cron
+CHECKOUTS = 'logs/checkouts.jsonl'   # issued and settled unit evidence for sealed sales
 PAYMENTS = 'logs/payments.jsonl'     # market-confirmed lots, settlements and on-chain refunds
 OWN = 'logs/sales.jsonl'            # our own settled sales (payment_ledger cron): refill = cover - held
 MSGS = 'logs/messages.jsonl'        # the conversations: who a sale went to (sales checkout_order = task or task-N)
@@ -297,11 +298,11 @@ def _cash_rows(path):
         yield row
 
 
-def refill_cash(sales, payments, now, skus):
+def refill_cash(sales, payments, now, skus, *, checkouts=CHECKOUTS):
     """SKU -> (net receipts, allocated costs, matched sales, matched own_sold sales).
 
     The alternate checkout record has no SKU or unit. It can supplement the cash comparison,
-    not change refill quantities, when its exact order/tx joins to a market unit in a verified lot.
+    not change refill quantities, when its exact order/tx joins to a market or checkout unit in a verified lot.
     """
     def ident(x):
         return isinstance(x, str) and 0 < len(x) <= 512 and x == x.strip()
@@ -310,10 +311,17 @@ def refill_cash(sales, payments, now, skus):
         return type(x) in (int, float) and 0 <= x <= 10**12
 
     start = now - LOOKBACK_H * 3600
-    lots, settled, prior_gas, refund_rows = {}, {}, {}, {}
+    lots, settled, prior_gas, refund_rows, corrections = {}, {}, {}, {}, {}
     try:
         for row in _cash_rows(payments):
             ts, kind, tx = row.get('ts'), row.get('kind'), row.get('tx_hash')
+            if kind == 'sale_correction':
+                order = row.get('order')
+                if not ident(order):
+                    return {}
+                if not cash(ts) or ts <= now:
+                    corrections[order] = row  # sync uses the last append for this order
+                continue
             if kind == 'refund':
                 if cash(ts) and not start <= ts <= now:
                     continue
@@ -364,6 +372,62 @@ def refill_cash(sales, payments, now, skus):
                 else:
                     entry = None
                 settled[pair] = entry if settled.get(pair, entry) == entry else None
+
+        # Preserve the old identity for localization, never the stale economics. A changed
+        # TX is not assumed to belong to the original sale row/checkout: withhold that sample.
+        for pair, sale in settled.items():
+            fix = corrections.get(pair[0])
+            if not sale or fix is None:
+                continue
+            amount, fee, corrected_tx = (fix.get(k) for k in ('amount', 'fee', 'corrected_tx'))
+            net = None
+            if (ident(fix.get('id')) and cash(fix.get('ts')) and sale[0] <= fix['ts']
+                    and corrected_tx in (None, pair[1])
+                    and cash(amount) and cash(fee) and 0 <= fee <= amount and amount > 0):
+                net = amount - fee
+            settled[pair] = sale[0], net, sale[2]
+
+        # Only checkout rows linking a settled order+TX to the very same issued digest
+        # and unit attest the unit of a sealed sale. Never use issuance or order alone.
+        def checkout_units(needed):
+            issued, done = {}, {}
+            orders = {order for order, _ in needed}
+            for row in _cash_rows(checkouts):
+                order = row.get('order')
+                if not ident(order) or order not in orders:
+                    continue
+                event, digest, unit, ts = (row.get(k) for k in ('event', 'digest_hex', 'unit', 'ts'))
+                tx = row.get('tx_hash')
+                if event == 'issued' and ident(digest):
+                    issued.setdefault((order, digest), set()).add(
+                        (unit, ts) if ident(unit) and cash(ts) else (None, None))
+                elif event == 'settled' and ident(tx) and (order, tx) in needed:
+                    done.setdefault((order, tx), set()).add(
+                        (digest, unit, ts) if ident(digest) and ident(unit) and cash(ts) else (None, None, None))
+            out = {}
+            for pair, rows in done.items():
+                candidates, verified = set(), True
+                for digest, unit, finished in rows:
+                    origin = issued.get((pair[0], digest), ())
+                    if unit is None or not origin or finished > now + 60:
+                        candidates.clear()
+                        verified = False
+                        break
+                    candidates.add(unit)
+                    for original, created in origin:
+                        if original is None or not 0 <= created <= min(finished, settled[pair][0]):
+                            candidates.clear()
+                            verified = False
+                            break
+                        candidates.add(original)
+                        verified &= original == unit
+                    if not candidates:
+                        break
+                if candidates and verified and len(candidates) == 1:
+                    out[pair] = (next(iter(candidates)), set())
+                elif candidates and all(lots.get(u) and lots[u][1] <= settled[pair][0] for u in candidates):
+                    out[pair] = (None, {lots[u][0] for u in candidates})
+            return out
 
         # Bound refund attribution against all lots, including SKUs outside the current refill list.
         # A missing mapping for an in-window order does not prove it is unrelated.
@@ -454,6 +518,10 @@ def refill_cash(sales, payments, now, skus):
                 elif sale[1] is not None and lot[2] is not None and tx not in matched_tx and order not in matches:
                     add(pair, unit, lot, sale, True)
 
+        needed = {pair for pair in alt if all(map(ident, pair))
+                  and settled.get(pair) and settled[pair][0] >= start and settled[pair][2] is None
+                  and not (pair[0] in matches and matches[pair[0]][0] == pair[1])}
+        recovered = checkout_units(needed) if needed else {}
         for order, tx in alt:
             if not all(map(ident, (order, tx))):
                 return {}
@@ -461,14 +529,21 @@ def refill_cash(sales, payments, now, skus):
             if order in matches and tx == matches[order][0]:
                 continue  # duplicate of the exact already-counted sale
             sale = settled.get(pair)
-            if not sale or sale[2] is None:
-                return {}
-            unit = sale[2]
-            lot = lots.get(unit)
-            if not lot or lot[1] > sale[0]:
+            if not sale:
                 return {}
             if sale[0] < start:
                 continue  # a late log of an older authoritative sale
+            unit, ambiguous = (sale[2], set()) if sale[2] else recovered.get(pair, (None, set()))
+            if ambiguous:
+                pair_skus.setdefault(pair, set()).update(ambiguous)
+                uncertain.update(ambiguous)
+                if not unique(pair):
+                    conflicts.add(pair)
+                continue
+            lot = lots.get(unit)
+            if not lot or lot[1] > sale[0]:
+                return {}
+            pair_skus.setdefault(pair, set()).add(lot[0])
             if not unique(pair):
                 conflicts.add(pair)
             elif sale[1] is None or lot[2] is None or tx in matched_tx or order in matches or unit in used_units:

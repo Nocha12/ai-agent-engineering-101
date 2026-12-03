@@ -1541,10 +1541,10 @@ def _refill_attribution_test(run):
                      order='G-a-order-0', orders_of_payer=['G-a-order-0', 'G-b-order-0'], said_order=None)
     ambiguous = dict(confirmed, order=None, said_order='G-b-order-1', orders_of_payer=['G-a-order-0', 'G-a-order-1'])
     old_tail = g['_tail']
-    def scores(s=sales, p=payments):
-        files = {'sales': s, 'payments': p}
+    def scores(s=sales, p=payments, c=()):
+        files = {'sales': s, 'payments': p, 'checkouts': c}
         g['_tail'] = lambda name, limit, **kw: [json.dumps(r) for r in files[name]]
-        return g['refill_cash']('sales', 'payments', now, skus)
+        return g['refill_cash']('sales', 'payments', now, skus, checkouts='checkouts')
 
     def rows(n=3):
         return [dict(sku=sku, qty=1, sold_24h=n) for sku in sorted(skus)]
@@ -1578,6 +1578,24 @@ def _refill_attribution_test(run):
         for unusable in (dict(settled, unit=None), dict(settled, unit=['G-a-unit-3']),
                          dict(settled, tx_hash='wrong'), dict(settled, id='sale-wrong'), dict(settled, unit='unknown-unit')):
             assert scores(s=sales+[alt], p=payments+[unusable]) == {}, unusable
+        # Prod's public sealed settle omits unit: exact checkout order+TX -> issued digest+unit.
+        sealed = dict(settled, unit=None)
+        issued = dict(event='issued', ts=now-200, order=alt['order'], unit=settled['unit'], digest_hex='d1', sku='G-a')
+        done = dict(issued, event='settled', ts=now-90, tx_hash=alt['tx_hash'], ledger=3)
+        assert scores(sales+[alt], payments+[sealed], [issued, done]) == got
+        for incomplete in ([issued], [done], [issued, dict(done, tx_hash='wrong')],
+                           [issued, dict(done, digest_hex='wrong')], [dict(issued, ts=now-95), done]):
+            assert scores(sales+[alt], payments+[sealed], incomplete) == {}
+        assert scores(sales+[alt], payments+[sealed], [issued, done, dict(issued, unit='G-b-unit-3')]) == {'G-c': base['G-c']}
+        fix = dict(kind='sale_correction', id='fix-order-rca1126', order=sales[0]['order'], ts=now-50,
+                   source='rca1126 correction', amount=9000, fee=300, corrected_tx=sales[0]['tx_hash'],
+                   payer='customer', delta_wei=0, gas_wei=0, delta=0, gas=0)
+        corrected = scores(p=payments+[fix])
+        assert corrected['G-a'][0] == 2*1900+8700 and corrected['G-b']==base['G-b']
+        assert scores(p=payments+[fix, dict(fix, amount=8000)])['G-a'][0] == 2*1900+7700
+        for invalid in (dict(fix, corrected_tx='different-tx'), dict(fix, fee=None), dict(fix, ts='invalid')):
+            changed = scores(p=payments+[fix, invalid])
+            assert changed['G-a'][3] == 2 and changed['G-a'][0]==2*1900 and changed['G-c']==base['G-c']
         # Exact pair alone cannot outrank a second market settlement for that order or transfer.
         for conflict in (dict(settled, tx_hash='another-tx'), dict(settled, id='sale-another-order')):
             assert scores(s=sales+[alt], p=payments+[settled, conflict]) == {k: base[k] for k in ('G-b', 'G-c')}
