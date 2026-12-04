@@ -471,6 +471,63 @@ def item_for(root, sku, item_name=None, _views=None):
     return short_name(n) if n else None
 
 
+OPEN_CHECKOUT_TTL = 900          # s: active unpaid checkout window (matches private_checkout REISSUE_SPAN)
+CLOSED_CHECKOUT_EVENTS = ('settled', 'paid_seen', 'refused', 'unsettled', 'delivery_waived', 'delivery_overdue')
+
+
+def _has_open_checkout(root, conv, now):
+    """12/04 5dc4f52d: True when conv has an issued checkout within OPEN_CHECKOUT_TTL that is not yet paid, settled,
+    or closed (delivery_overdue/waived/refused/unsettled/unattached)."""
+    if not conv:
+        return False
+    root = str(root)
+    rows = _tail_rows(os.path.join(root, 'logs/checkouts.jsonl'), CHECKOUTS_TAIL)
+    if not rows:
+        return False
+    all_issued = [r for r in rows if r.get('event') == 'issued']
+    issued = [r for r in all_issued if conversation(r.get('holder') or r.get('order')) == conv
+              and 0 <= now - _num(r.get('ts')) < OPEN_CHECKOUT_TTL]
+    if not issued:
+        return False
+    closed_digests, closed_orders = set(), {}
+    for r in rows:
+        ev = r.get('event')
+        if ev in CLOSED_CHECKOUT_EVENTS or (ev == 'delivery_bound' and r.get('can_attach_at_issue_return') is False):
+            if r.get('digest_hex'):
+                closed_digests.add(str(r['digest_hex']))
+            elif r.get('order'):
+                o = str(r['order'])
+                closed_orders[o] = max(closed_orders.get(o, -1.0), _num(r.get('ts')))
+    for s in _tail_rows(os.path.join(root, 'logs/sales.jsonl'), SALES_TAIL):
+        if s.get('checkout_digest_hex'):
+            closed_digests.add(str(s['checkout_digest_hex']))
+        else:
+            st = _num(s.get('ts'))
+            if s.get('checkout_order'):
+                o = str(s['checkout_order'])
+                closed_orders[o] = max(closed_orders.get(o, -1.0), st)
+            if s.get('order'):
+                o = str(s['order'])
+                closed_orders[o] = max(closed_orders.get(o, -1.0), st)
+    # A legacy row names an order, not an issuance. Count all observed identities,
+    # including closed or expired ones, before using it to release an active checkout.
+    identities_by_order = {}
+    for r in all_issued:
+        if r.get('order'):
+            identity = ('digest', str(r['digest_hex'])) if r.get('digest_hex') else ('issued', _num(r.get('ts')))
+            identities_by_order.setdefault(str(r['order']), set()).add(identity)
+    for r in issued:
+        d = str(r.get('digest_hex') or '')
+        o = str(r.get('order') or '')
+        r_ts = _num(r.get('ts'))
+        legacy_closed = (o in closed_orders and len(identities_by_order.get(o, ())) == 1
+                         and closed_orders[o] >= r_ts - 5)
+        if (d and d in closed_digests) or legacy_closed:
+            continue
+        return True
+    return False
+
+
 def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False, had_checkout=None, item_name=None):
     """(line to add at the end of the reply, ask row) when a pending survey is owed to this customer and may be asked
     now; else None. The ask row is written first (under LOCK): a reply that then fails is withdrawn().
@@ -506,6 +563,11 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
             or (p.get('customer') and p.get('item'))]   # unnamed: only in the sale's own conversation
     if not pend:
         return None
+    if conv and any(p.get('kind') == '산' and p.get('conversation') != conv for p in pend) \
+            and _has_open_checkout(root, conv, now):
+        pend = [p for p in pend if not (p.get('kind') == '산' and p.get('conversation') != conv)]
+        if not pend:
+            return None
     if not any(p.get('conversation') == conv for p in pend):
         try:
             gate = had_checkout is not None and had_checkout()

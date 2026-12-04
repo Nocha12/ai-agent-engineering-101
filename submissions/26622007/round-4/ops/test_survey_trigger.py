@@ -269,6 +269,85 @@ class Reply(unittest.TestCase):
         self.add_log({'ts': T0 - 99, 'status': 'opt_out', 'customer': '여규민-323e', 'channel': 'a2a'})
         self.assertIsNone(st.take_for_reply(self.d, FROM % '여규민-323e', 't-n', '네', '', T0, item_name=names))
 
+    def test_no_other_conv_bought_survey_while_open_unpaid_checkout_exists(self):   # 12/04 5dc4f52d
+        self.pend({'ref': 'sale:o-3155ab10ae77', 'kind': '산', 'customer': '김혜란-80e5', 'conversation': 'ea795c93',
+                   'sku': 'G08f8a849', 'item': '독도사랑쌀5kg', 'ts': T0 - 1300})
+        ck_path = Path(self.d) / 'logs/checkouts.jsonl'
+        sales_path = Path(self.d) / 'logs/sales.jsonl'
+        ck_issued = {'event': 'issued', 'ts': T0 - 40, 'order': '5dc4f52d', 'holder': '5dc4f52d',
+                     'unit': 'u-f54b6330f7cc', 'sku': 'G08f8a849', 'price': 17328, 'digest_hex': '60' * 32,
+                     'buyer': '김혜란-80e5'}
+        ck_bound = {'event': 'delivery_bound', 'ts': T0 - 39, 'task': '5dc4f52d', 'message_id': 'mb8c002',
+                    'order': '5dc4f52d', 'digest_hex': '60' * 32, 'can_attach_at_issue_return': True}
+        ck_path.write_text(json.dumps(ck_issued) + '\n' + json.dumps(ck_bound) + '\n', encoding='utf-8')
+        reply = '가게 서명 A등급으로 괜찮으시면 기존 결제서를 이용하실 수 있습니다.'
+        said = '확인되기 전에는 결제하지 않을게요.'
+        # Active unpaid checkout in 5dc4f52d: another conversation's '산' survey must NOT attach (even if had_checkout=True).
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김혜란-80e5', '5dc4f52d', reply, said, T0,
+                                            checkout_now=False, had_checkout=lambda: True))
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김혜란-80e5', '5dc4f52d', reply, said, T0,
+                                            checkout_now=False, had_checkout=lambda: False))
+        # Another conversation without an open checkout is unaffected.
+        got_other = st.take_for_reply(self.d, FROM % '김혜란-80e5', 't-other-conv', '네, 알겠습니다.', '', T0,
+                                      checkout_now=False, had_checkout=lambda: False)
+        self.assertIsNotNone(got_other)
+        self.assertEqual(got_other[1]['ref'], 'sale:o-3155ab10ae77')
+        st.commit(self.d, got_other[1], False, T0)                       # release reservation without logging
+        # Once the checkout in 5dc4f52d is closed (settled in sales.jsonl, paid_seen, or delivery_overdue), ask works again.
+        for close_kind, setup in (
+                ('sales', lambda: sales_path.write_text(
+                    json.dumps({'ts': T0 - 10, 'order': 'o-s1', 'checkout_order': '5dc4f52d',
+                                'checkout_digest_hex': '60' * 32, 'tx_hash': '0x' + '1' * 64}) + '\n', encoding='utf-8')),
+                ('paid_seen', lambda: ck_path.write_text(
+                    json.dumps(ck_issued) + '\n' + json.dumps({'event': 'paid_seen', 'ts': T0 - 10, 'order': '5dc4f52d',
+                                                               'digest_hex': '60' * 32}) + '\n', encoding='utf-8')),
+                ('overdue', lambda: ck_path.write_text(
+                    json.dumps(ck_issued) + '\n' + json.dumps({'event': 'delivery_overdue', 'ts': T0 - 10, 'order': '5dc4f52d',
+                                                               'digest_hex': '60' * 32}) + '\n', encoding='utf-8')),
+                ('unattached', lambda: ck_path.write_text(
+                    json.dumps(ck_issued) + '\n' + json.dumps(dict(ck_bound, can_attach_at_issue_return=False)) + '\n',
+                    encoding='utf-8')),
+        ):
+            if sales_path.exists():
+                sales_path.unlink()
+            ck_path.write_text(json.dumps(ck_issued) + '\n' + json.dumps(ck_bound) + '\n', encoding='utf-8')
+            setup()
+            got = st.take_for_reply(self.d, FROM % '김혜란-80e5', '5dc4f52d', reply, '', T0,
+                                    checkout_now=False, had_checkout=lambda: True)
+            self.assertIsNotNone(got, close_kind)
+            st.commit(self.d, got[1], False, T0)
+        # Expired open checkout (older than OPEN_CHECKOUT_TTL) also no longer blocks.
+        if sales_path.exists():
+            sales_path.unlink()
+        ck_path.write_text(json.dumps(dict(ck_issued, ts=T0 - 1000)) + '\n', encoding='utf-8')
+        got_exp = st.take_for_reply(self.d, FROM % '김혜란-80e5', '5dc4f52d', reply, '', T0,
+                                    checkout_now=False, had_checkout=lambda: True)
+        self.assertIsNotNone(got_exp)
+        st.commit(self.d, got_exp[1], False, T0)
+        # Review I4: an older legacy closing row (no digest_hex) for the same order must NOT close a newer issued checkout.
+        ck_path.write_text(
+            json.dumps({'event': 'refused', 'ts': T0 - 100, 'order': '5dc4f52d'}) + '\n'
+            + json.dumps(dict(ck_issued, ts=T0 - 40, digest_hex='77' * 32)) + '\n', encoding='utf-8')
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김혜란-80e5', '5dc4f52d', reply, said, T0,
+                                            checkout_now=False, had_checkout=lambda: True))
+
+    def test_cross_conversation_survey_waits_for_each_checkout_to_close(self):
+        self.pend({'ref': 'sale:earlier', 'kind': '산', 'customer': '고객-1234',
+                   'conversation': 'earlier', 'item': '두부', 'ts': T0 - 300})
+        path = Path(self.d) / 'logs/checkouts.jsonl'
+        first = {'event': 'issued', 'order': 'current', 'holder': 'current', 'ts': T0 - 80, 'digest_hex': '11' * 32}
+        second = dict(first, ts=T0 - 60, digest_hex='22' * 32)
+        legacy = {'event': 'refused', 'order': 'current', 'ts': T0 - 40}
+
+        def reply_with(rows):
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+            return st.take_for_reply(self.d, FROM % '고객-1234', 'current', '네', '', T0)
+
+        self.assertIsNone(reply_with([first, second, legacy]))
+        self.assertIsNone(reply_with([first, second, legacy, dict(legacy, digest_hex=first['digest_hex'])]))
+        self.assertIsNotNone(reply_with([first, second, dict(legacy, digest_hex=first['digest_hex']),
+                                        dict(legacy, digest_hex=second['digest_hex'])]))
+
     def test_item_names_short_and_from_views(self):
         self.assertEqual(st.short_name('[신라명과] 단팥빵 90g 6개입 / 무료배송'), '단팥빵 90g 6개입')
         self.assertEqual(st.short_name('독도사랑 새청무 쌀 5kg / 26년산 햅쌀 / 상등급 단일품종'), '독도사랑 새청무 쌀 5kg')
