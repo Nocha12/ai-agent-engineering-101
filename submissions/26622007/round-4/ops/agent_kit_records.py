@@ -265,6 +265,12 @@ PAY_TX = re.compile(r'0x[0-9a-fA-F]{64}')
 CLAIMED = re.compile(r"says it is '([^'\"]{1,60})'")
 
 
+def refund_tx_hashes(v):
+    if not isinstance(v, list):
+        return []
+    return list(dict.fromkeys(tx.lower() for tx in v if isinstance(tx, str) and PAY_TX.fullmatch(tx)))[:6]
+
+
 def pay_info(v):
     """W-20261201-1250 (대표님 12:54: the model decides): private_checkout's payment_info with checked fields only."""
     if not isinstance(v, dict):
@@ -275,19 +281,30 @@ def pay_info(v):
 
     def ok(rx, x):
         return x if isinstance(x, str) and rx.fullmatch(x) else None
+    rows = [c for c in (v.get('checkouts') if isinstance(v.get('checkouts'), list) else []) if isinstance(c, dict)]
+    # Keep confirmed payments in this inquiry even when later unpaid requests fill the display window.
+    def priority(i):
+        r = rows[i]
+        same = r.get('same_inquiry') is not False
+        return (same and r.get('paid') is True, same and r.get('payment_unattributed') is True,
+                same and r.get('resendable') is True, i)
+    picked = sorted(range(len(rows)), key=priority)[-6:]
     cks = [{'order': ok(PAY_ORDER, c.get('order')), 'unit': ok(HELD_UNIT, c.get('unit')), 'price': num(c.get('price')),
             'age_s': num(c.get('age_s')), 'digest_hex': ok(PAY_HEX, c.get('digest_hex')), 'paid': c.get('paid') is True,
             'tx_hash': ok(PAY_TX, c.get('tx_hash')), 'settle_pending': c.get('settle_pending') is True,
-            'refund_owed': c.get('refund_owed') is True,
+            'refund_owed': c.get('refund_owed') is True, 'refund_tx_hashes': refund_tx_hashes(c.get('refund_tx_hashes')),
+            'payment_unattributed': c.get('payment_unattributed') is True,
             'resendable': c.get('resendable') is True,
             'same_inquiry': c.get('same_inquiry') is not False}      # owner-1555: False = the customer's other task
-           for c in (v.get('checkouts') if isinstance(v.get('checkouts'), list) else [])[-6:] if isinstance(c, dict)]
+           for c in (rows[i] for i in sorted(picked))]
     oo = [{'market_order': ok(PAY_ORDER, x.get('market_order')), 'age_s': num(x.get('age_s')),
            'until_kst': held_kst(x.get('until'))}
           for x in (v.get('open_market_orders') if isinstance(v.get('open_market_orders'), list) else [])[-3:]
           if isinstance(x, dict)]
     rd = ('ok', 'partial', 'unavailable', 'no_buyer')
-    return {'earlier_checkouts': cks, 'open_market_orders': oo,
+    return {'earlier_checkouts': cks, 'earlier_checkouts_omitted': len(rows) - len(picked), 'open_market_orders': oo,
+            'current_inquiry_payment_unattributed': any(c.get('same_inquiry') is not False
+                                                        and c.get('payment_unattributed') is True for c in rows),
             'chain_read': v.get('chain_read') if v.get('chain_read') in rd else None,
             'market_read': v.get('market_read') if v.get('market_read') in rd else None}
 
@@ -323,18 +340,24 @@ def held_result(r, now=None, wanted=None):
     if isinstance(r, dict) and r.get('code') in ('already_paid', 'resend_unavailable'):
         o = r.get('order')
         o = o if isinstance(o, str) and PAY_ORDER.fullmatch(o) else None
+        refund_hashes = refund_tx_hashes(r.get('refund_tx_hashes'))
         if r['code'] == 'already_paid' and r.get('refund_owed') is True:    # review-v2 M2
-            err = (f'이 단위는 이 손님에게 앞서 낸 결제서({o or "?"})로 결제가 들어왔지만 시장이 정산을 거절해 환불 대상입니다(운영자가 '
-                   f'처리). 같은 단위의 새 결제서는 낼 수 없습니다. 손님께 그렇게 알리고, 이 문장을 그대로 넣습니다: {PAY_LINE}')
+            err = (f'결제서({o or "?"})에 환불이 필요한 송금이 있습니다. 환불 확인에는 refund_tx_hashes만 사용하고 '
+                   f'목록이 비어 있으면 대상 송금을 확인 중이라고 안내합니다. 같은 단위에 다시 결제하지 않도록 이 문장을 넣습니다: {PAY_LINE}')
         elif r['code'] == 'already_paid':         # the one hard rule (W-20261201-1250)
             err = (f'이 단위는 이 손님에게 앞서 낸 결제서({o or "?"})로 이미 결제가 들어왔습니다. 같은 단위의 새 결제서는 낼 수 '
                    f'없습니다. 손님께 결제를 확인하고 있다고 답하고, 이 문장을 그대로 넣습니다: {PAY_LINE}')
+        elif r.get('reason') == 'payment_unattributed':
+            err = ('어느 결제서에 입금됐는지 확인하고 있습니다. 결제서를 새로 발급하거나 다시 보내지 않았습니다. '
+                   '확인이 끝날 때까지 다시 결제하지 마시라고 안내합니다.')
         else:
             err = ('앞 결제서를 그대로 다시 보낼 수 없습니다(없거나, 다른 단위·가격·조건이거나, 낸 지 2분이 지났습니다). '
                    'payment_info를 보고 정하고, 새로 내려면 resend 없이 다시 호출합니다')
         return {'ok': False, 'code': r['code'], 'order': o, 'tx_hash': PAY_TX.fullmatch(r['tx_hash']) and r['tx_hash']
-                if isinstance(r.get('tx_hash'), str) else None, 'payment_info': pay_info(r.get('payment_info')),
-                'error': err}
+                if isinstance(r.get('tx_hash'), str) else None, 'refund_tx_hashes': refund_hashes,
+                'payment_info': pay_info(r.get('payment_info')),
+                'error': err, **({'reason': 'payment_unattributed'}
+                                   if r.get('reason') == 'payment_unattributed' else {})}
     if isinstance(r, dict) and r.get('code') == 'reissue_wait':
         until = r.get('held_until')
         return {'ok': False, 'code': 'reissue_wait', 'held_until': until if type(until) is int else None,
@@ -740,7 +763,8 @@ def install(ak, logs, checkout=False):
             "\nA further checkout in the same inquiry (operator 12/1, W-20261201-1250): before you issue another checkout "
             "to a customer who already got one (they say it failed, 오류, or ask again), call private_checkout {op: status, "
             "reply_to} and decide from its payment_info: earlier_checkouts (order, unit, price, age_s, paid = money with "
-            "that checkout came in, settle_pending, refund_owed, resendable, same_inquiry = false when this customer got "
+            "that checkout came in, settle_pending, refund_owed, refund_tx_hashes, resendable; for a declined payment pass only a confirmed refund_tx_hashes entry as tx_hash to refund_check_order with the checkout order, "
+            "never use the general payment tx_hash as a fallback. If the refund transfer is unknown or the tool returns operator_review, leave it for the operator and say the transfer is being checked. same_inquiry = false when this customer got "
             "it in another conversation of theirs: it was issued, so never say none was; it cannot be resent here, and while "
             "unpaid it keeps its unit for 5 min after issue (unit_held with own_other): if that checkout works for them they "
             "may pay it, else a new one after held_until, or offer a free unit) and the customer's open_market_orders (a "

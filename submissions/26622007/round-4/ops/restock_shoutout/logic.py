@@ -1677,13 +1677,31 @@ def persuade_plan(kit, inv, sku, unit, said, reasons, now, past=()):
 
     mine = [u for u in live if u.get('sku') == sku]
     pick = next((u for u in mine if u.get('unit') == unit), None)
-    if pick is None and mine:                           # the unit said is gone or none was named: its cheapest unit
-        pick = min(mine, key=lambda u: (up(sku).get(u['unit'], ('', 1 << 60))[1], u['unit']))
+    exact_unit = pick is not None
+    if pick is None and mine:                           # prefer the quoted price tier before falling back to cheapest
+        uprices = up(sku)
+        if type(said) is int and said > 0:
+            def _pick_key(u):
+                p = uprices.get(u['unit'], (None, None))[1]
+                if type(p) is int:
+                    return (0, abs(p - said), -(_left_h(u, now) or 0.0), u['unit'])
+                return (1, 1 << 60, 0.0, u['unit'])
+            pick = min(mine, key=_pick_key)
+        else:
+            def _cheap_key(u):
+                p = uprices.get(u['unit'], (None, None))[1]
+                return (0, p, u['unit']) if type(p) is int else (1, 1 << 60, u['unit'])
+            pick = min(mine, key=_cheap_key)
     out = {'reasons': reasons, 'item': None, 'offer': None, 'alternatives': [], 'other': None}
     if pick is None:
         return out
     row = _unit_row(kit, inv, pick, up(sku), shown, now)
     out['item'] = row
+    if not exact_unit and (
+            bool(unit)
+            or (type(said) is int and said > 0 and type(row['price']) is int and row['price'] != said)):
+        out['switched'] = True
+        out['switch_reason'] = 'unit_gone' if unit else 'price_changed'
     if 'price' in reasons and type(row['price']) is int:
         try:
             pc = _checkout()
@@ -1695,8 +1713,8 @@ def persuade_plan(kit, inv, sku, unit, said, reasons, now, past=()):
             new = max(goal, int(min(base, row['price']) * PERSUADE_CUT) // 10 * 10)
             if min(base, row['price']) - new >= max(50, min(base, row['price']) * 0.02):   # a cut worth saying
                 out['offer'] = {'unit': row['unit'], 'grade': row['grade'], 'price': new, 'floor': goal}
-            else:
-                out['at_floor'] = True                  # no room: say so rather than invent a cut
+            elif row['price'] == goal:
+                out['at_floor'] = True                  # the displayed price itself is the floor
     kind = dn_word(pick.get('name') or '')          # '쌀' for 백진주쌀 20kg and 씻어나온쌀 5kg
     rank = {'A': 0, 'B': 1, 'C': 2}
     alts = []
@@ -1760,6 +1778,14 @@ def persuade_hint(plan):
     if plan.get('other') and not plan.get('alternatives'):
         o = plan['other']
         says.append(f"지난번 사 가신 {o['name']}도 {o['grade']}등급 {o['price']:,}크레딧에 있어요.")
+    if plan.get('switched') and (says or ('price' in plan['reasons'] and type(it.get('price')) is int)):
+        if plan.get('switch_reason') == 'unit_gone':
+            lead, tail = '앞서 안내드린 단위는 품절돼 남은 ', ' 단위로 안내드려요.'
+        else:
+            lead, tail = '현재 안내 가능한 ', ' 기준으로 안내드려요.'
+        says.insert(0, f"{lead}{it['name']} {it['grade']}등급"
+                    + (f"({it['until']}까지)" if it.get('until') else '')
+                    + (f" {it['price']:,}크레딧" if type(it.get('price')) is int else '') + tail)
     return ' '.join(says) or None
 
 
@@ -2061,6 +2087,8 @@ def _op(op, args, kit, s, now, w=None):
             _persuade_log(kit, {'ts': now, 'customer': key, 'sku': sku, 'step': 'sold', 'order': order})
         ask, meta = survey_line(kit, s, key, '산', sku, b.get('name'), now,
                                 conv=args.get('task') or args.get('conversation'))
+        if ask and isinstance(sale, dict) and isinstance(sale.get('checkout_order'), str) and sale['checkout_order']:
+            meta['sale_conversation'] = sale['checkout_order']   # the hook normalizes this trusted task/order, not args['task']
         return {'ok': True, 'customer': key, 'sku': sku, 'count': b['count'], 'regular': b['count'] >= REGULAR_MIN,
                 'survey_ask': ask, **({'survey_meta': meta} if ask else {}),
                 **({'note': '답의 맨 끝에 survey_ask 한 줄을 그대로 붙인다(정산 안내 뒤. 새 결제서가 같이 나가는 답이면 가게 시스템이 빼고 다음 답에 붙인다). 손님이 답하면 '

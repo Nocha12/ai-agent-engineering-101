@@ -195,7 +195,14 @@ def main():
                            'own_other': 'yes', 'own_order': 't-1; drop'})
     assert hno['own_other'] is False and hno['own_order'] is None and '다른 대화' not in hno['error'], hno
     po = rec.held_result({'ok': False, 'code': 'already_paid', 'order': 't-1', 'refund_owed': True})
-    assert '환불 대상' in po['error'] and rec.PAY_LINE in po['error'], po
+    assert '환불이 필요한 송금' in po['error'] and rec.PAY_LINE in po['error'], po
+    refund = '0x' + '9' * 64
+    paid_tx = '0x' + '5' * 64
+    data = {'tx_hash': paid_tx, 'refund_owed': True, 'refund_tx_hashes': [refund, 'not a hash', refund]}
+    row = rec.pay_info({'checkouts': [data]})['earlier_checkouts'][0]
+    held = rec.held_result(dict(data, code='already_paid', order='t-1'))
+    for result in (row, held):
+        assert result['tx_hash'] == paid_tx and result['refund_tx_hashes'] == [refund], result
     bad = pi['earlier_checkouts'][1]
     assert bad['order'] is None and bad['unit'] is None and bad['price'] is None and bad['digest_hex'] is None, bad
     assert bad['paid'] is False and pi['open_market_orders'][0]['until_kst'], pi
@@ -204,6 +211,23 @@ def main():
                           'payment_info': info})
     assert pp['code'] == 'already_paid' and 'RAW' not in str(pp) and rec.PAY_LINE in pp['error'], pp
     assert pp['order'] == 't-1' and pp['payment_info']['earlier_checkouts'][0]['paid'], pp
+    hold = rec.held_result({'ok': False, 'code': 'resend_unavailable', 'reason': 'payment_unattributed',
+                            'error': 'RAW', 'payment_info': {'checkouts': [{'payment_unattributed': True}]}})
+    assert hold['reason'] == 'payment_unattributed', hold['reason']
+    assert hold['payment_info']['earlier_checkouts'][0]['payment_unattributed'] is True
+    crowded = rec.pay_info({'checkouts': [{'order': 'old-hold', 'payment_unattributed': True}]
+                             + [{'order': f'later-{i}', 'resendable': True} for i in range(8)]})
+    assert any(c['order'] == 'old-hold' for c in crowded['earlier_checkouts']), 'hold missing from capped list'
+
+    paid_rows = [{'order': f'confirmed-{i}', 'paid': True, 'same_inquiry': True} for i in range(7)]
+    own_hold = {'order': 'own-hold', 'payment_unattributed': True, 'same_inquiry': True}
+    capped = rec.pay_info({'checkouts': [own_hold] + paid_rows})
+    assert len(capped['earlier_checkouts']) == 6 and all(c['paid'] for c in capped['earlier_checkouts']), capped
+    assert capped.get('current_inquiry_payment_unattributed') is True, 'current hold lost behind paid rows'
+    other = rec.pay_info({'checkouts': [dict(own_hold, same_inquiry=False)] + paid_rows})
+    assert other.get('current_inquiry_payment_unattributed') is False, 'another inquiry must not set the hold flag'
+
+    assert 'RAW' not in hold['error'] and '다시 결제하지' in hold['error']
     pu = rec.held_result({'ok': False, 'code': 'resend_unavailable', 'error': 'RAW'})
     assert pu['code'] == 'resend_unavailable' and 'RAW' not in str(pu) and pu['payment_info'] is None, pu
     assert rec.held_result({'ok': False, 'code': 'already_paid', 'order': 'o-1; drop', 'tx_hash': 'x'})['order'] is None
@@ -218,6 +242,7 @@ def main():
     assert rec.pay_error_line('두부 있나요', '네') == ''
     held_longest()
     held_chain()
+    historical_payment_status()
     print('records tests ok')
 
 
@@ -245,6 +270,41 @@ def held_chain():
     r0 = rec.held_result({'ok': False, 'code': 'unit_held', 'held_until': int(now) + 200,
                           'alternatives': pc.free_alternatives(kit, conly, held, 'o-chain', now, 'h-chain', False, [])}, now=now)
     assert r0['longest'] is None and [x['unit'] for x in r0['alternatives']] == [f'u-c{i}' for i in range(6)], r0
+
+
+def historical_payment_status():
+    """Status retains a non-resendable historical hold when a current checkout also exists."""
+    import importlib.util
+    import time
+    from unittest.mock import patch
+    src = Path(__file__).resolve().parent / 'tools_src' / 'private_checkout' / 'logic.py'
+    spec = importlib.util.spec_from_file_location('pc_logic_history', src)
+    pc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pc)
+    kit = types.SimpleNamespace(testing=True, address=lambda _: 'wallet')
+    now = int(time.time())
+    def issued(unit, order, digest, holder, age):
+        return {'event': 'issued', 'unit': unit, 'sku': 'G7', 'order': order, 'price': 4000,
+                'digest_hex': digest, 'holder': holder, 'ts': now - age}
+    older, other, live = (
+        issued('u-a0', 'legacy-order', 'a' * 64, 'this-task', 90),
+        issued('u-b0', 'legacy-order', 'b' * 64, 'other-task', 80),
+        issued('u-c0', 'current', 'c' * 64, 'this-task', 10),
+    )
+    entries = [older, other, live, {'event': 'paid_seen', 'digest_hex': live['digest_hex'],
+                                     'tx_hash': '0x' + '1' * 64}]
+    args = {'inquiry_task': 'this-task', '_inventory': {'wallet': 'wallet', 'units': [live]},
+            '_payments': [{'kind': 'paid_unsettled', 'checkout_order': 'legacy-order'}]}
+    with patch.object(pc, '_lines', return_value=entries):
+        result = pc.status(args, kit)
+    assert result['ok'] is True, result
+    info = result['payment_info']
+    by_digest = {row['digest_hex']: row for row in info['checkouts']}
+    assert older['digest_hex'] in by_digest, 'historical hold lost when live status exists'
+    hold = by_digest[older['digest_hex']]
+    assert hold['payment_unattributed'] and not hold['paid'] and not hold['resendable'], hold
+    assert other['digest_hex'] not in by_digest and by_digest[live['digest_hex']]['paid'], info
+    assert rec.pay_info(info)['current_inquiry_payment_unattributed'] is True, info
 
 
 def held_longest():

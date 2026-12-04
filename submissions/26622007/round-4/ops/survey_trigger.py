@@ -62,6 +62,29 @@ NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (re
 # (대표님 #14913, 12:40 후보 2: the buyer is asked at the payment or not at all), not a fault.
 # Scope (review r3 m2): SALE_REPLY_TTL covers owed asks in take_for_reply only; after_checkout may still ask '산' up to
 # its own window after the sale and contact_book within a day, never in a checkout reply. Left as is (minimal guards).
+# 12/05 00:10 check (pending-improvements #2, 23:01:38 ec9e1ea2): a refund complaint's reply got a survey for a sale made
+# 11 h 40 min earlier, and the customer answered that the purchase was not theirs. Two rules, every path:
+# - a '산' ask goes in a reply only within SALE_NEXT_REPLY_MAX of the sale (the KST-day rule alone let 11 h through; the
+#   payment is 2-11 min late and a buyer coming back within two hours still knows what was bought);
+# - no ask at all (reply line, after_checkout, first_no, sold_out, a line the model wrote) while the customer is in a
+#   refund, payment-error or tx-hash dispute: in this message, or in any message of the customer or the conversation
+#   within DISPUTE_WINDOW (disputed()). A false hit only withholds one survey; never the reverse.
+SALE_NEXT_REPLY_MAX = 2 * 3600
+DISPUTE_WINDOW = 6 * 3600
+DISPUTE = re.compile(r'환불|반품|돌려\s*(?:주|받|달|보내)|취소\s*(?:해|부탁|요청)|항의|사기|고소|신고'
+                     r'|중복\s*(?:결제|입금|송금|청구)|이중\s*(?:결제|입금|송금)|두\s*번\s*(?:이나\s*)?(?:결제|입금|송금|빠져|나가)'
+                     r'|(?:결제|입금|송금)(?:가|를|는)?\s*두\s*번'
+                     r'|(?:오류|에러|error|실패)(?!\s*없)|failed'
+                     r'|(?:결제|입금|송금).{0,10}(?:안\s*(?:돼|되|됩|넘어|먹)|막혔|끊겼|거절(?!\s*없))'
+                     r'|(?:반영|정산|확인)(?:이|은|도)?\s*안\s*(?:돼|되|됩|됐)|미\s*정산|정산\s*(?:오류|누락)'
+                     r'|0x[0-9a-fA-F]{12,}|해시(?!\s*(?:브라운|드))|(?<![\w-])(?:tx|hash)(?![\w-])'
+                     r'|(?:돈|크레딧|금액)(?:이|은|도|을)?[^.?!\n]{0,12}(?:빠져|빠졌|나갔|나간|출금|차감|인출)'
+                     r'[가-힣]{0,6}(?:는데|지만|으나|[^.?!\n]{0,20}(?:안\s*(?:돼|되|됐|왔|보|떠|들어|맞|오)|못|두\s*번|중복|잘못|왜|(?:내역|주문|결제서|기록)[가-힣]{0,2}\s*없))'
+                     r'|(?:돈|크레딧|금액)(?:이|은|도|을)?[^.?!\n]{0,12}(?:두\s*번|중복|이중|두\s*배|잘못)'
+                     r'|(?:주문|결제|입금|구매)\s*내역[^.?!\n]{0,8}(?:없|안\s*(?:보|떠|뜨))'
+                     r'|(?:입금|결제|송금)(?:했|한|은|를|가)[^.?!\n]{0,15}(?:내역|주문|확인|기록)[^.?!\n]{0,8}(?:없|안)'
+                     r'|(?:제가|내가|저는)[^.?!\n]{0,14}(?:게|거|것)\s*아[니닙]'
+                     r'|(?:주문|결제|구매)(?:은|는|를|을|도)?[^.?!\n]{0,10}안\s*(?:했|한|시켰|샀)|안\s*(?:했|시켰|샀)는데', re.I)
 SALE_REPLY_TTL = 30 * 60          # pending-1240; replaced by the KST-day rule below (survey-1202), kept for reference
 # survey-1202 (대표님 #14935 15:48, owner-1202-0910 §16): since 13:24 no '산' ask went at all. The kit learns of a
 # payment 2-11 min after it (median 6.5 min, payment_ledger reconcile), sends no payment message, and buyers come back
@@ -79,6 +102,7 @@ EARLY = 600                      # an ask up to this long before the event (op b
 SALES_TAIL = 4 << 20
 CHECKOUTS_TAIL = 8 << 20
 MSGS_TAIL = 8 << 20
+MSGS_TAIL_MAX = 64 << 20          # disputed() widens its read up to this to reach the start of DISPUTE_WINDOW
 SURVEY_TAIL = 4 << 20
 PENDING = 'logs/survey-pending.json'
 LOG = 'logs/survey.jsonl'
@@ -117,6 +141,63 @@ def is_stop(text):
     return bool(t) and bool(STOP.search(t) or SHORT_NO.match(t))
 
 
+def is_dispute(text):
+    return bool(DISPUTE.search(str(text or '')))
+
+
+def _has_ts(r):
+    return isinstance(r.get('ts'), (int, float)) and not isinstance(r.get('ts'), bool)
+
+
+def _recent_in(root, now):
+    """(in-messages of the last DISPUTE_WINDOW, True), or (None, False) when logs/messages.jsonl exists but cannot be read
+    back to the start of the window: then nobody may be surveyed (review: a read failure is not 'no dispute')."""
+    path = os.path.join(str(root), 'logs/messages.jsonl')
+    limit = MSGS_TAIL
+    while True:
+        try:
+            text, size = _tail_text(path, limit)
+        except FileNotFoundError:
+            return [], True
+        except OSError:
+            return None, False
+        rows = _parse_rows(text)
+        first = next((r['ts'] for r in rows if _has_ts(r)), None)
+        if size <= limit or (first is not None and first < now - DISPUTE_WINDOW):   # proven by a real timestamp only
+            return [r for r in rows if r.get('dir') == 'in' and (not _has_ts(r) or 0 <= now - r['ts'] < DISPUTE_WINDOW)], True
+        if limit >= MSGS_TAIL_MAX:
+            return None, False                          # the window starts before what we may read: unknown
+        limit *= 2
+
+
+def disputed(root, frm, task, said, now):
+    """True while the customer is in a refund, payment-error or tx-hash dispute (12/05 ec9e1ea2): in this message, or in
+    a message of the same customer or conversation within DISPUTE_WINDOW. No survey line goes into such a reply.
+    Unreadable history counts as a dispute."""
+    if is_dispute(said):
+        return True
+    name, conv = customer_key(frm), conversation(task)
+    if not name and not conv:
+        return False
+    rows, ok = _recent_in(root, now)
+    if not ok:
+        return True
+    for r in rows:
+        if not is_dispute(r.get('text')):
+            continue
+        if (name and customer_key(r.get('from')) == name) or (conv and r.get('task') and conversation(r['task']) == conv):
+            return True
+    return False
+
+
+def disputing_names(root, now):
+    """(customer keys with a dispute message within DISPUTE_WINDOW, True); (None, False) when unreadable (contact_book)."""
+    rows, ok = _recent_in(root, now)
+    if not ok:
+        return None, False
+    return {customer_key(r.get('from')) for r in rows if is_dispute(r.get('text'))} - {None}, True
+
+
 def conversation(task):
     return REISSUE.sub('', str(task or ''))[:80]
 
@@ -137,15 +218,7 @@ def _num(v, default=0.0):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
 
 
-def _tail_rows(path, limit):
-    try:
-        with open(path, 'rb') as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - limit))
-            text = f.read().decode('utf-8', 'replace')
-    except OSError:
-        return []
+def _parse_rows(text):
     out = []
     for line in text.splitlines():
         if not line.startswith('{'):
@@ -157,6 +230,21 @@ def _tail_rows(path, limit):
         if isinstance(r, dict):
             out.append(r)
     return out
+
+
+def _tail_text(path, limit):
+    with open(path, 'rb') as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - limit))
+        return f.read().decode('utf-8', 'replace'), size
+
+
+def _tail_rows(path, limit):
+    try:
+        return _parse_rows(_tail_text(path, limit)[0])
+    except OSError:
+        return []
 
 
 def _who_match(p, r):
@@ -471,6 +559,65 @@ def item_for(root, sku, item_name=None, _views=None):
     return short_name(n) if n else None
 
 
+OPEN_CHECKOUT_TTL = 900          # s: active unpaid checkout window (matches private_checkout REISSUE_SPAN)
+CLOSED_CHECKOUT_EVENTS = ('settled', 'paid_seen', 'refused', 'unsettled', 'delivery_waived', 'delivery_overdue')
+
+
+def _hold_other_sale(root, kind, sale_conv, conv, now):
+    return bool(kind == '산' and conv and sale_conv != conv and _has_open_checkout(root, conv, now))
+
+
+def _has_open_checkout(root, conv, now):
+    """12/04 5dc4f52d: True when conv has an issued checkout within OPEN_CHECKOUT_TTL that is not yet paid, settled,
+    or closed (delivery_overdue/waived/refused/unsettled/unattached)."""
+    if not conv:
+        return False
+    root = str(root)
+    rows = _tail_rows(os.path.join(root, 'logs/checkouts.jsonl'), CHECKOUTS_TAIL)
+    if not rows:
+        return False
+    all_issued = [r for r in rows if r.get('event') == 'issued']
+    issued = [r for r in all_issued if conversation(r.get('holder') or r.get('order')) == conv
+              and 0 <= now - _num(r.get('ts')) < OPEN_CHECKOUT_TTL]
+    if not issued:
+        return False
+    closed_digests, closed_orders = set(), {}
+    issued_pairs = {(str(r['order']), str(r['digest_hex'])) for r in all_issued
+                    if r.get('order') and r.get('digest_hex')}
+    for r in rows:
+        ev = r.get('event')
+        if ev == 'settled' and (r.get('settlement_bound') is not True
+                                or (str(r.get('order')), str(r.get('digest_hex'))) not in issued_pairs):
+            continue                                   # a legacy recovery is not independent payment evidence
+        if ev in CLOSED_CHECKOUT_EVENTS or (ev == 'delivery_bound' and r.get('can_attach_at_issue_return') is False):
+            if r.get('digest_hex'):
+                closed_digests.add(str(r['digest_hex']))
+            elif r.get('order'):
+                o = str(r['order'])
+                closed_orders[o] = max(closed_orders.get(o, -1.0), _num(r.get('ts')))
+    # Order-only sale rows include legacy recovery output; they do not identify a payment.
+    for s in _tail_rows(os.path.join(root, 'logs/sales.jsonl'), SALES_TAIL):
+        if s.get('sealed') is True and s.get('checkout_digest_hex') and s.get('tx_hash'):
+            closed_digests.add(str(s['checkout_digest_hex']))
+    # A legacy row names an order, not an issuance. Count all observed identities,
+    # including closed or expired ones, before using it to release an active checkout.
+    identities_by_order = {}
+    for r in all_issued:
+        if r.get('order'):
+            identity = ('digest', str(r['digest_hex'])) if r.get('digest_hex') else ('issued', _num(r.get('ts')))
+            identities_by_order.setdefault(str(r['order']), set()).add(identity)
+    for r in issued:
+        d = str(r.get('digest_hex') or '')
+        o = str(r.get('order') or '')
+        r_ts = _num(r.get('ts'))
+        legacy_closed = (o in closed_orders and len(identities_by_order.get(o, ())) == 1
+                         and closed_orders[o] >= r_ts - 5)
+        if (d and d in closed_digests) or legacy_closed:
+            continue
+        return True
+    return False
+
+
 def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False, had_checkout=None, item_name=None):
     """(line to add at the end of the reply, ask row) when a pending survey is owed to this customer and may be asked
     now; else None. The ask row is written first (under LOCK): a reply that then fails is withdrawn().
@@ -489,11 +636,13 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
     if not name and not conv:
         return None
     pend = [p for p in read_pending(root)
-            if (0 <= now - _num(p.get('ts')) < PENDING_TTL and _kday(now) == _kday(p.get('ts'))
+            if (0 <= now - _num(p.get('ts')) < min(PENDING_TTL, SALE_NEXT_REPLY_MAX) and _kday(now) == _kday(p.get('ts'))
                 if p.get('kind') == '산' else now - _num(p.get('ts')) < NEXT_REPLY_TTL)
             and ((name and p.get('customer') == name) or (not p.get('customer') and conv and p.get('conversation') == conv))]
     if not pend or checkout_now:
         return None                                     # pending-1240 (review r1 I3): never with a checkout
+    if disputed(root, frm, task, said, now):
+        return None                                     # 12/05 ec9e1ea2: not in a refund / payment-error / hash dispute
     views = None
     for p in pend:                                      # survey-1202: a '산' ask names what was bought
         if p.get('kind') == '산' and p.get('customer'):     # review r1 M4: named in its own conversation too
@@ -506,6 +655,11 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
             or (p.get('customer') and p.get('item'))]   # unnamed: only in the sale's own conversation
     if not pend:
         return None
+    if any(p.get('kind') == '산' and p.get('conversation') != conv for p in pend) \
+            and _hold_other_sale(root, '산', None, conv, now):
+        pend = [p for p in pend if not (p.get('kind') == '산' and p.get('conversation') != conv)]
+        if not pend:
+            return None
     if not any(p.get('conversation') == conv for p in pend):
         try:
             gate = had_checkout is not None and had_checkout()
@@ -674,6 +828,8 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
     survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
     if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
         return None                                     # the cheap checks before the log reads below (review r1 M1)
+    if disputed(root, frm, task, said, now):
+        return None                                     # 12/05 ec9e1ea2: not in a refund / payment-error / hash dispute
     if path == 'after_checkout' and still_paying(said):
         return None                                     # owner-1202-0910: still paying, not after it
     if path == 'auto':                                  # (1) first, then (3) a first no, then (4)
@@ -714,6 +870,8 @@ def take_model(root, frm, task, text, said, meta=None, now=None, checkout_now=Fa
     name, conv = customer_key(frm), conversation(task)
     if not name and not conv:
         return None
+    if disputed(root, frm, task, said, now):
+        return None                                     # 12/05 ec9e1ea2: the kit takes the line out (strip_q)
     shout = _shoutout(root)
     if shout is None:
         return None
@@ -723,6 +881,8 @@ def take_model(root, frm, task, text, said, meta=None, now=None, checkout_now=Fa
         if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
             return None
         kind = m.get('kind') if m.get('kind') in ('산', '안 산') else ('산' if conv and _paid(root, conv) else '안 산')
+        if _hold_other_sale(root, kind, conversation(m.get('sale_conversation')), conv, now):
+            return None
         row = {'ts': int(now), 'status': 'asked', 'customer': name or '(익명)', 'conversation': None if name else conv,
                'kind': kind, 'sku': m.get('sku'), 'item': m.get('item'), 'channel': 'reply', 'path': 'model',
                'ref': 'model:%s:%d' % (name or conv, int(now))}
@@ -757,7 +917,7 @@ def survey_meta(name, args, out):
         return None
     m = res.get('survey_meta') if isinstance(res.get('survey_meta'), dict) else {}
     return (customer_key(args.get('customer')), conversation(args.get('task') or args.get('conversation')),
-            {k: m.get(k) for k in ('kind', 'sku', 'item', 'lost_deal') if m.get(k)})
+            {k: m.get(k) for k in ('kind', 'sku', 'item', 'lost_deal', 'sale_conversation') if m.get(k)})
 
 
 def withdraw(root, row):
