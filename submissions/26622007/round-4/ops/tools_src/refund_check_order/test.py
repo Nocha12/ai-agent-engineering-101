@@ -156,6 +156,15 @@ def test(run, kit):
         with open('logs/refunds.test.jsonl', 'w') as f:
             f.write('{"purpose":"refund","order":"t-o1","tx_hash":"0x1"}\n')
         assert '이미' in run({'order': 't-o1', '_sealed': [settle, broken]}, kit)['error']
+        # An old owed plan's market guess is not an ID of the same order.
+        journal = 'logs/refund-plans.test.jsonl'
+        with open(journal, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'stage': 1, 'order': 'old-ck', 'kind': 'owed',
+                                'market_order': 'unrelated', 'ts': 1}) + '\n')
+        assert not run({'order': 'old-ck'}, kit)['ok']
+        with open(journal, encoding='utf-8') as f:
+            last = json.loads(list(f)[-1])
+        assert 'unrelated' not in last.get('alias_orders', []), last
         return 'ok'
     finally:
         for f in ('logs/refund-plans.test.jsonl', 'logs/refunds.test.jsonl', 'logs/sends.test.jsonl'):

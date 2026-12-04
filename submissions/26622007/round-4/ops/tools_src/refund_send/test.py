@@ -44,7 +44,7 @@ def test(run, kit):
                 'checkout_order': 't-o6', 'order': 'o-m6', 'counterparty': '손님', 'ts': now - 100}
         with open(FILES[0], 'a') as f:
             f.write(json.dumps({'stage': 1, 'order': 't-o6', 'plan_id': 'plan-t-o6', 'ts': now, 'kind': 'owed', 'tx_hash': otx, 'amount': 9690,
-                                'payer': payer, 'checkout_order': 't-o6', 'market_order': 'o-m6'}) + '\n')
+                                'payer': payer, 'checkout_order': 't-o6', 'alias_orders': ['o-m6']}) + '\n')
             f.write(json.dumps({'stage': 2, 'order': 't-o6', 'plan_id': 'plan-t-o6', 'ts': now, 'kind': 'owed', 'tx_hash': otx, 'to': payer,
                                 'amount': 9690, 'value_credits': 9690}) + '\n')
         a = {'order': 't-o6', 'plan_id': 'plan-t-o6', 'tx_hash': otx, '_rpc': {'eth_getTransactionByHash': paid}}
@@ -242,6 +242,29 @@ def test(run, kit):
                 g['rpc'] = rpc0
             assert calls == [[shop, 'pending']] and '송금하지 않았습니다' in refused.get('error', ''), refused
             assert not os.path.exists(FILES[2]) and os.path.getsize(FILES[1]) == 0
+        # Known hint remains the same, but the market settles during nonce RPC.
+        sealed = dict(a_mix['_sealed_now'])
+        pending = dict(a_mix, _payments=[dict(guess, checkout_order='t-o7')], _sealed_now=sealed)
+        def settle_during_nonce(kit_, args_, method, params):
+            if method == 'eth_getTransactionCount':
+                sealed[guessed] = (200, [selected])
+                return '0x7'
+            return rpc0(kit_, args_, method, params)
+        g['rpc'] = settle_during_nonce
+        try:
+            assert not run(pending, kit).get('would_send')
+        finally:
+            g['rpc'] = rpc0
+        assert not os.path.exists(FILES[2]) and os.path.getsize(FILES[1]) == 0
+        for path in FILES[1:]:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(json.dumps({'purpose': 'refund', 'order': 't-o7', 'nonce': 3}) + '\n{broken\n')
+            r = run(a_mix, kit)
+            assert not r.get('would_send') and '이전 환불 내역' in r['error'], r
+            if path == FILES[1]:
+                open(path, 'w').close()
+            else:
+                os.remove(path)
         for conflicting in ({}, dict(row, tx_hash=tx), dict(row, order='unrelated')):
             blocked = dict(a_mix, _sealed_now={'t-o7': (200, [{'kind': 'settle', 'data': conflicting}])})
             assert not run(blocked, kit).get('would_send'), conflicting

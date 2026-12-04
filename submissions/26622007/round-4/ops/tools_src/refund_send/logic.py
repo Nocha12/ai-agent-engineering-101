@@ -83,16 +83,36 @@ def _candidate_keys(kit, args, p1, tx):
     pay = list(args.get('_payments') or []) if kit.testing else _strict('logs/payments.jsonl')
     if pay is None:
         return None
-    return set(p1.get('candidate_orders') or []) | {
+    candidates = set(p1.get('candidate_orders') or [])
+    if p1.get('kind') == 'owed' and p1.get('market_order'):
+        candidates.add(str(p1['market_order']))
+    return candidates | {
         str(row['order']) for row in pay if row.get('kind') == 'paid_unsettled'
         and row.get('order') and _norm(row.get('id')) == 'owed-' + tx
         and _norm(row.get('tx_hash')) == tx
     }
 
 
+def _refund_rows(path):
+    """Optional before the first transfer; corrupt or inaccessible is not empty."""
+    try:
+        f = open(path, encoding='utf-8')
+    except FileNotFoundError:
+        return []
+    with f:
+        rows = []
+        for line in f:
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError('refund journal row must be an object')
+                rows.append(row)
+        return rows
+
+
 def refund_seen(kit, keys, tx):
     """A refund line (sent or only intended) naming any order id of the plan, or the same payment tx in any case."""
-    for r in _lines(_p(kit, 'logs/refunds.jsonl')) + _lines(_p(kit, 'logs/sends.jsonl')):
+    for r in _refund_rows(_p(kit, 'logs/refunds.jsonl')) + _refund_rows(_p(kit, 'logs/sends.jsonl')):
         if r.get('purpose') == 'refund' and (str(r.get('order')) in keys or (tx and _norm(r.get('paid_tx')) == tx)):
             return r
     return None
@@ -232,7 +252,10 @@ def _lock(kit, args):
 def recheck(kit, args, order, p1, known_other='', *, defer_settlement=False):
     """The refusals that must hold at the moment of paying; None when the refund may go."""
     tx, keys = _norm(p1.get('tx_hash')), _keys(order, p1)
-    seen = refund_seen(kit, keys, tx)
+    try:
+        seen = refund_seen(kit, keys, tx)
+    except (OSError, ValueError):
+        return {'ok': False, 'error': '이전 환불 내역을 확인하지 못해 송금하지 않았습니다. 환불 기록을 확인한 뒤 1단계부터 다시 확인합니다.'}
     if seen:
         return seen_error(seen)
     if not defer_settlement and p1.get('kind') != 'settled' and settled_since(kit, args, keys, tx, known_other):
@@ -278,8 +301,11 @@ def owed_changed(kit, args, p1):
 
 
 def _plan_keys(row):
-    return ({str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
-            | set(row.get('alias_orders') or []))
+    fields = ('order', 'checkout_order')
+    if row.get('kind') != 'owed':
+        fields += ('market_order',)
+    # Older owed rows used market_order for a payer/time guess, not an alias.
+    return {str(row[k]) for k in fields if row.get(k)} | set(row.get('alias_orders') or [])
 
 
 def _latest(rows, order, plan_id, tx):
@@ -378,13 +404,22 @@ def run(args, kit):
                 if late:
                     return late
             nonce = int(rpc(kit, args, 'eth_getTransactionCount', [kit.address('shop'), 'pending']), 16)
+            if p1['kind'] != 'settled':
+                # A buyer settling directly at the market need not change our
+                # local candidate IDs. Read the market again after the nonce wait.
+                sealed, known_other = sealed_settle_now(
+                    kit, args, keys, candidates, paid_tx, known_other, unsettled)
+                if sealed is not False:
+                    return {'ok': False, 'error': '정산 여부를 다시 확인해야 해 송금하지 않았습니다. 1단계부터 다시 확인합니다.'}
             # The ledger sync is independent of private_checkout's refund lock.
             # Read it after network waits, immediately before recording the intent.
             if p1['kind'] != 'settled' and (payment_reclassified(kit, args, paid_tx) or
                     _candidate_keys(kit, args, p1, paid_tx) != candidates or
-                    settled_since(kit, args, keys, paid_tx, known_other) or
-                    (p1['kind'] == 'owed' and owed_changed(kit, args, p1))):
+                    settled_since(kit, args, keys, paid_tx, known_other)):
                 return {'ok': False, 'error': '결제 기록이 바뀌었거나 확인할 수 없습니다. 송금하지 않았습니다. 1단계부터 다시 확인합니다.'}
+            final = recheck(kit, args, order, p1, known_other if p1['kind'] != 'settled' else '')
+            if final:
+                return final
             if time.time() - p1['ts'] > FRESH:
                 return retry
             if kit.testing:

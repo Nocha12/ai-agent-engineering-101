@@ -288,10 +288,16 @@ def run(args, kit):
             rows = [json.loads(line) for line in f if line.strip()]
             attempts = _attempt_keys(args, kit, order, rows)
             _invalidate(f, order, plan_id, attempts)
-        result = _evaluate(args, kit, order)
+        try:
+            result = _evaluate(args, kit, order)
+        except (RuntimeError, OSError, ValueError):
+            # Preserve the invalidation even when evaluation cannot finish.
+            result = _operator_review()
         p = result.get('plan')
         with open(path, 'a+', encoding='utf-8') as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A concurrent payer check or send can hold the plan briefly.
+            # Do not abandon the late aliases on lock contention.
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             f.seek(0)
             rows = [json.loads(line) for line in f if line.strip()]
             # Reconcile after the market call, even for a refusal or handoff.
@@ -318,8 +324,11 @@ def run(args, kit):
 
 
 def _plan_keys(row):
-    return ({str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
-            | set(row.get('alias_orders') or []))
+    fields = ('order', 'checkout_order')
+    if row.get('kind') != 'owed':
+        fields += ('market_order',)
+    # Older owed rows used market_order for a payer/time guess, not an alias.
+    return {str(row[k]) for k in fields if row.get(k)} | set(row.get('alias_orders') or [])
 
 
 def _evaluate(args, kit, order):

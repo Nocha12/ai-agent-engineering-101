@@ -28,8 +28,11 @@ def _norm(value):
 
 
 def _plan_keys(row):
-    return ({str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
-            | set(row.get('alias_orders') or []))
+    fields = ('order', 'checkout_order')
+    if row.get('kind') != 'owed':
+        fields += ('market_order',)
+    # Older owed rows used market_order for a payer/time guess, not an alias.
+    return {str(row[k]) for k in fields if row.get(k)} | set(row.get('alias_orders') or [])
 
 
 def _latest(rows, order, plan_id, tx):
