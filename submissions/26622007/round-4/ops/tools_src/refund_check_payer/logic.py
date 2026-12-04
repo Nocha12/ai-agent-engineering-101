@@ -28,7 +28,8 @@ def _norm(value):
 
 
 def _plan_keys(row):
-    return {str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
+    return ({str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
+            | set(row.get('alias_orders') or []))
 
 
 def _latest(rows, order, plan_id, tx):

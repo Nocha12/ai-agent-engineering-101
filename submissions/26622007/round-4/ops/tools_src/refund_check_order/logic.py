@@ -231,6 +231,19 @@ def _append(f, record):
     f.flush()
 
 
+def _ledger_aliases(args, kit, order):
+    payments = (args.get('_payments') or []) if kit.testing else _lines('logs/payments.jsonl')
+    aliases = set()
+    for row in payments:
+        tx = _norm(row.get('tx_hash'))
+        if (row.get('kind') == 'paid_unsettled' and re.fullmatch(r'0x[0-9a-f]{64}', tx)
+                and _norm(row.get('id')) == 'owed-' + tx):
+            keys = {str(row[k]) for k in ('checkout_order', 'order') if row.get(k)}
+            if order in keys:
+                aliases |= keys
+    return aliases
+
+
 def run(args, kit):
     order = str(args.get('order') or '').strip()
     if not order:
@@ -244,13 +257,14 @@ def run(args, kit):
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             f.seek(0)
             rows = [json.loads(line) for line in f if line.strip()]
-            prior = next((r for r in reversed(rows) if r.get('stage') == 1 and order in _plan_keys(r)), {})
-            attempts = set(_plan_keys(prior)) | {order}
+            attempts = {order} | _ledger_aliases(args, kit, order)
+            # Carry already recorded aliases across retries (including failed ones).
+            for row in reversed(rows):
+                if row.get('stage') == 1 and attempts & _plan_keys(row):
+                    attempts |= _plan_keys(row)
             invalid = {'stage': 1, 'order': order, 'attempt_id': plan_id, 'ts': int(time.time())}
-            if prior.get('checkout_order'):
-                invalid['checkout_order'] = prior['checkout_order']
-            if prior.get('market_order'):
-                invalid['market_order'] = prior['market_order']
+            if attempts - {order}:
+                invalid['alias_orders'] = sorted(attempts - {order})
             _append(f, invalid)
         result = _evaluate(args, kit, order)
         if not result['ok']:
@@ -265,6 +279,8 @@ def run(args, kit):
             if latest.get('attempt_id') != plan_id:
                 return _operator_review()
             p.update(stage=1, order=order, plan_id=plan_id, ts=int(time.time()), basis=REFUND_BASIS)
+            if attempts - _plan_keys(p):
+                p['alias_orders'] = sorted(attempts - _plan_keys(p))
             _append(f, p)
     except (OSError, ValueError):
         return {'ok': False, 'error': '환불 확인을 기록하지 못했습니다. 잠시 뒤 1단계부터 다시 확인합니다.'}
@@ -273,7 +289,8 @@ def run(args, kit):
 
 
 def _plan_keys(row):
-    return {str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
+    return ({str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
+            | set(row.get('alias_orders') or []))
 
 
 def _evaluate(args, kit, order):

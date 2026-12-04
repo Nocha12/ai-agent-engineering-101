@@ -72,6 +72,26 @@ def test(run, kit):
             assert r['ok'] and r['plan']['kind'] == 'owed' and r['plan']['amount'] == 13126 and r['plan']['payer'] == payer \
                 and r['plan']['tx_hash'] == otx and r['plan']['digest_hex'] == 'cd' * 32 and r['plan']['gross'] == 13470 \
                 and r['plan']['shop_fee'] == 344, r                       # 13470 - (13470 // 100 + 210)
+        # The active plan predates alias discovery; a failed check by market ID must retire it.
+        g = run.__globals__
+        original = g['_evaluate']
+        def evaluate(args, kit_, order):
+            if order == 'o-new-market':
+                with open('logs/refund-plans.test.jsonl') as f:
+                    latest = [json.loads(line) for line in f][-1]
+                assert 'ck-new' in g['_plan_keys'](latest), 'failed alias recheck left checkout plan live'
+            return original(args, kit_, order)
+
+        fresh = dict(issued, order='ck-new', digest_hex=issue['digest_hex'], price=5000)
+        old = run({'order': 'ck-new', '_checkouts': [fresh, dict(miss, order='ck-new')]}, kit)
+        assert old['ok'] and old['plan']['kind'] == 'unsettled', old
+        alias = dict(owed, checkout_order='ck-new', order='o-new-market', tx_hash=miss['tx_hash'],
+                     id='owed-' + miss['tx_hash'])
+        g['_evaluate'] = evaluate
+        try:
+            assert run({'order': 'o-new-market', 'tx_hash': tx, '_payments': [alias]}, kit)['operator_review']
+        finally:
+            g['_evaluate'] = original
         assert '없습니다' in run({'order': 'ck-1', '_checkouts': [issued]}, kit)['error']             # no owed line
         assert '없습니다' in run({'order': 'ck-2', '_checkouts': [issued], '_payments': [owed]}, kit)['error']
         rl = {'kind': 'refund', 'id': 'refund-0x' + 'e' * 64, 'tx_hash': '0x' + 'e' * 64, 'order': 'o-m1', 'said_order': 'ck-1'}

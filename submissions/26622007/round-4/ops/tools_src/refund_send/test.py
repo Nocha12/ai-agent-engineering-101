@@ -176,13 +176,22 @@ def test(run, kit):
         assert run(u, kit).get('would_send') == {'to': payer, 'amount': 9690}
         assert '정산' in run(dict(u, _checkouts=[{'event': 'settled', 'order': 'y', 'tx_hash': tx.upper()}]), kit).get('error', '')
         other_tx = '0x' + 'b' * 64
+        # A second transaction may be settled after step 1; only fresh sealed attribution can prove it is distinct.
+        row = {'order': 't-o7', 'tx_hash': other_tx}
+        fresh = dict(u, _sales=[row], _checkouts=[dict(row, event='settled')],
+                     _sealed_now={'t-o7': (200, [{'kind': 'settle', 'data': row}])})
+        assert run(fresh, kit).get('would_send'), 'a newly proven distinct settlement must not block'
+        for sealed in ({}, {'t-o7': (200, [{'kind': 'settle', 'data': dict(row, order='wrong')}])},
+                       {'t-o7': (200, [{'kind': 'settle', 'data': dict(row, tx_hash=tx)}])}):
+            assert not run(dict(fresh, _sealed_now=sealed), kit).get('would_send'), sealed
+        assert not run(dict(fresh, _checkouts=[dict(row, event='settled', tx_hash=None)]), kit).get('would_send')
+
         with open(FILES[0], 'a') as f:
             f.write(json.dumps({'stage': 1, 'order': 't-o7', 'plan_id': 'plan-mixed', 'ts': now,
                                 'kind': 'unsettled', 'tx_hash': tx, 'known_other_tx': other_tx}) + '\n')
             f.write(json.dumps({'stage': 2, 'order': 't-o7', 'plan_id': 'plan-mixed', 'ts': now,
                                 'kind': 'unsettled', 'tx_hash': tx, 'to': payer,
                                 'amount': 9690, 'value_credits': 9690}) + '\n')
-        row = {'order': 't-o7', 'tx_hash': other_tx}
         a_mix = dict(u, plan_id='plan-mixed', _sales=[row], _sealed_now={'t-o7': (200, [{'kind': 'settle', 'data': row}])})
         assert run(a_mix, kit).get('would_send'), 'the settlement is for a different transfer'
         for evidence in ({'kind': 'sale', 'tx_hash': tx}, {'kind': 'grant', 'tx_hash': tx.upper()},
@@ -190,6 +199,25 @@ def test(run, kit):
             assert not run(dict(a_mix, _payments=[evidence]), kit).get('would_send'), evidence
         assert run(dict(a_mix, _payments=[{'kind': 'sale', 'tx_hash': other_tx}]), kit).get('would_send')
 
+        # Simulate the independent ledger writer during the nonce lookup, not the earlier chain lookup.
+        for entry in ({'kind': 'sale', 'tx_hash': tx}, {'kind': 'grant', 'tx_hash': tx.upper()},
+                      {'kind': 'sale_correction', 'corrected_tx': tx}):
+            during_nonce = dict(a_mix, _payments=[])
+            calls = []
+            def classify(kit_, args_, method, params):
+                if method == 'eth_getTransactionCount':
+                    calls.append(params)
+                    during_nonce['_payments'].append(entry)
+                    return '0x7'
+                return rpc0(kit_, args_, method, params)
+
+            g['rpc'] = classify
+            try:
+                refused = run(during_nonce, kit)
+            finally:
+                g['rpc'] = rpc0
+            assert calls == [[shop, 'pending']] and '송금하지 않았습니다' in refused.get('error', ''), refused
+            assert not os.path.exists(FILES[2]) and os.path.getsize(FILES[1]) == 0
         for conflicting in ({}, dict(row, tx_hash=tx), dict(row, order='unrelated')):
             blocked = dict(a_mix, _sealed_now={'t-o7': (200, [{'kind': 'settle', 'data': conflicting}])})
             assert not run(blocked, kit).get('would_send'), conflicting
