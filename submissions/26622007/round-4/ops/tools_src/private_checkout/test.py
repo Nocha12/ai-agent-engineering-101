@@ -86,7 +86,7 @@ def test(run, kit):
         with open(log, 'r+', encoding='utf-8') as fp:
             saved = fp.read()
             prev = dict(rows[0], event='issued', holder='t-other2', order='o-historical', unit='u-t2',
-                        ts=r['payload']['iat'] - 350, digest_hex='a1' * 32)
+                        ts=r['payload']['iat'] - 350, digest_hex='a1' * 32, buyer='Fixture-0001')
             fp.write(json.dumps(prev) + '\n' + json.dumps(dict(prev, holder='another', digest_hex='a2' * 32)) + '\n')
         try:
             historical = {'kind': 'paid_unsettled', 'checkout_order': 'o-historical'}
@@ -94,6 +94,9 @@ def test(run, kit):
                                _inventory=dict(inv, units=[unit, u2])), kit)
             assert not blocked['ok'] and 'checkout_jwt' not in blocked, blocked.get('ok')
             assert not blocked.get('alternatives'), blocked.get('alternatives')
+            other = run(dict(a, order='o-t3-other', buyer='Fixture-0001', inquiry_task='t-unrelated',
+                             _payments=[historical], _inventory=dict(inv, units=[unit, u2])), kit)
+            assert other['ok'] and other['payload']['unit'] == 'u-t2', other
         finally:
             with open(log, 'w', encoding='utf-8') as fp:
                 fp.write(saved)
@@ -585,6 +588,29 @@ def test(run, kit):
                                _ledger=[o_open]), kit)['payment_info']
         assert own_bad_inv['checkouts'][0]['paid'] and own_bad_inv['market_read'] == 'no_buyer', own_bad_inv
         assert not own_bad_inv['open_market_orders'], own_bad_inv
+        # The sold checkout is discovered from the chain even while a sibling remains live.
+        with open(FILES[0], 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'event': 'issued', 'ts': tnow - 15, 'order': 'live-sibling', 'unit': 'u-pp2',
+                                'sku': 'GPP', 'price': 78675, 'digest_hex': 'a1' * 32, 'holder': 't-pp'}) + '\n')
+        mixed = run(dict(sealed_status, _chain_paid=[{'input': dg1, 'ok': True, 'tx': PAYTX}],
+                         _ledger=[{'kind': 'settle', 'ts': tnow, 'data': {'order': 't-pp', 'tx_hash': PAYTX}}]), kit)
+        sold = next((row for row in mixed['payment_info']['checkouts'] if row['digest_hex'] == dg1), None)
+        assert sold and sold['paid'] and not sold['settle_pending'] and not sold['resendable'], mixed
+        with open(FILES[0], 'r+', encoding='utf-8') as f:
+            keep = [line for line in f if 'live-sibling' not in line and '"paid_seen"' not in line]
+            f.seek(0)
+            f.writelines(keep)
+            f.truncate()
+        with open(FILES[0], 'r+', encoding='utf-8') as f:
+            before = f.read()
+            f.write(json.dumps({'event': 'settled', 'ts': tnow, 'order': 't-pp', 'digest_hex': dg1,
+                                'tx_hash': PAYTX}) + '\n')
+        try:
+            legacy = run(dict(sealed_status, _ledger=[]), kit)['payment_info']['checkouts'][0]
+            assert not legacy['paid'] and not legacy['settle_pending'], legacy
+        finally:
+            with open(FILES[0], 'w', encoding='utf-8') as f:
+                f.write(before)
         own_sold = run(dict(sealed_status, buyer='김경열-9143', _sales=[sale], _ledger=[o_open]), kit)['payment_info']
         assert own_sold['checkouts'][0]['paid'] and not own_sold['open_market_orders'], own_sold
         # 12/04 5c7da619: settled on market ledger before 10-min sales.jsonl sync must not report settle_pending: true

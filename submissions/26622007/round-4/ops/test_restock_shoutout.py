@@ -1202,6 +1202,7 @@ class Live(unittest.TestCase):
     def test_price_offer_never_under_the_floor_and_none_on_clearance(self):
         self.shop()
         fl = self.floor(18000)
+        self.quote('NOOD', 'B', fl)
         d = self.decline('7a020c0b', 'NOOD', 'n1', fl + 5, customer='다른손-0002')
         self.assertNotIn('offer', {k: v for k, v in d.items() if v}, d)    # 8% of a price at the floor: no room
         self.assertTrue(d['at_floor'])
@@ -1299,6 +1300,12 @@ class Live(unittest.TestCase):
         self.assertTrue(d2.get('switched'), d2)
         self.assertIn('A등급', d2['say_hint'])
         self.assertIn('11,200크레딧', d2['say_hint'])
+        # A rejected amount below the replacement's floor does not make its displayed price the floor.
+        no_cut = self.call(op='declined', customer='손님나-0008', task='t-no-cut', sku='Gee21123c', unit='u-b1',
+                           price=9000, last_message='가격이 비싸고 2kg는 많아요.')
+        self.assertEqual(no_cut['item']['unit'], 'u-a1', no_cut)
+        self.assertIn('11,200크레딧', no_cut['say_hint'])
+        self.assertNotIn('가장 낮은 값', no_cut['say_hint'])
         # 3) Original B-grade sold out, only C-grade remains: states grade/price/date switch explicitly;
         # without unit ID it avoids claiming sold-out, while with a named gone unit ID it states sold-out.
         self.m.inv = {'units': [c_unit], 'restock': {'open': False}}

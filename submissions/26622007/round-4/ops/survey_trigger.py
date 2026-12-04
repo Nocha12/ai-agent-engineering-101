@@ -475,6 +475,10 @@ OPEN_CHECKOUT_TTL = 900          # s: active unpaid checkout window (matches pri
 CLOSED_CHECKOUT_EVENTS = ('settled', 'paid_seen', 'refused', 'unsettled', 'delivery_waived', 'delivery_overdue')
 
 
+def _hold_other_sale(root, kind, sale_conv, conv, now):
+    return bool(kind == '산' and conv and sale_conv != conv and _has_open_checkout(root, conv, now))
+
+
 def _has_open_checkout(root, conv, now):
     """12/04 5dc4f52d: True when conv has an issued checkout within OPEN_CHECKOUT_TTL that is not yet paid, settled,
     or closed (delivery_overdue/waived/refused/unsettled/unattached)."""
@@ -563,8 +567,8 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
             or (p.get('customer') and p.get('item'))]   # unnamed: only in the sale's own conversation
     if not pend:
         return None
-    if conv and any(p.get('kind') == '산' and p.get('conversation') != conv for p in pend) \
-            and _has_open_checkout(root, conv, now):
+    if any(p.get('kind') == '산' and p.get('conversation') != conv for p in pend) \
+            and _hold_other_sale(root, '산', None, conv, now):
         pend = [p for p in pend if not (p.get('kind') == '산' and p.get('conversation') != conv)]
         if not pend:
             return None
@@ -785,6 +789,8 @@ def take_model(root, frm, task, text, said, meta=None, now=None, checkout_now=Fa
         if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
             return None
         kind = m.get('kind') if m.get('kind') in ('산', '안 산') else ('산' if conv and _paid(root, conv) else '안 산')
+        if _hold_other_sale(root, kind, conversation(m.get('sale_conversation')), conv, now):
+            return None
         row = {'ts': int(now), 'status': 'asked', 'customer': name or '(익명)', 'conversation': None if name else conv,
                'kind': kind, 'sku': m.get('sku'), 'item': m.get('item'), 'channel': 'reply', 'path': 'model',
                'ref': 'model:%s:%d' % (name or conv, int(now))}
@@ -819,7 +825,7 @@ def survey_meta(name, args, out):
         return None
     m = res.get('survey_meta') if isinstance(res.get('survey_meta'), dict) else {}
     return (customer_key(args.get('customer')), conversation(args.get('task') or args.get('conversation')),
-            {k: m.get(k) for k in ('kind', 'sku', 'item', 'lost_deal') if m.get(k)})
+            {k: m.get(k) for k in ('kind', 'sku', 'item', 'lost_deal', 'sale_conversation') if m.get(k)})
 
 
 def withdraw(root, row):

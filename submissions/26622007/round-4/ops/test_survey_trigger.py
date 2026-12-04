@@ -287,6 +287,15 @@ class Reply(unittest.TestCase):
                                             checkout_now=False, had_checkout=lambda: True))
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김혜란-80e5', '5dc4f52d', reply, said, T0,
                                             checkout_now=False, had_checkout=lambda: False))
+        bought = {'ok': True, 'result': {'ok': True, 'survey_ask': st.SURVEY_Q,
+                                         'survey_meta': {'kind': '산', 'item': '쌀', 'sale_conversation': 'ea795c93'}}}
+        tag = st.survey_meta('restock_shoutout', {'op': 'bought', 'task': '5dc4f52d'}, bought)[2]
+        self.assertIsNone(st.take_model(self.d, FROM % '김혜란-80e5', '5dc4f52d', st.SURVEY_Q, said, tag, T0))
+        self.assertEqual(tag['sale_conversation'], 'ea795c93')
+        same_sale = st.take_model(self.d, FROM % '김혜란-80e5', '5dc4f52d', st.SURVEY_Q, said,
+                                  dict(tag, sale_conversation='5dc4f52d'), T0)
+        self.assertIsNotNone(same_sale)
+        st.commit(self.d, same_sale, False, T0)
         # Another conversation without an open checkout is unaffected.
         got_other = st.take_for_reply(self.d, FROM % '김혜란-80e5', 't-other-conv', '네, 알겠습니다.', '', T0,
                                       checkout_now=False, had_checkout=lambda: False)

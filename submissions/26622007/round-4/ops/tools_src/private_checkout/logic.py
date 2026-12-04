@@ -856,7 +856,17 @@ def _ledger_settled(kit, args, prior, paid, settled, owed, sent_tx, paid_hashes,
     probe([o for o, _ in rest])
 
 
-def payment_info(kit, args, rows, prior, now, *, local_only=False, ledger_cache=None):
+def _payment_scan(kit, args, prior, now):
+    t0 = min(r['ts'] for r in prior)
+    digests = {str(r['digest_hex']) for r in prior}
+    try:
+        return chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW)), (
+            'partial' if t0 < now - PAY_SCAN_WINDOW else 'ok')
+    except Exception:
+        return [], 'unavailable'
+
+
+def payment_info(kit, args, rows, prior, now, *, chain_scan=None, ledger_cache=None):
     """The facts on the inquiry's earlier checkouts (prior, oldest first) for the model (see op create). Never raises:
     a read that fails is told (chain_read / market_read 'unavailable')."""
     t0 = min(r['ts'] for r in prior)
@@ -882,13 +892,24 @@ def payment_info(kit, args, rows, prior, now, *, local_only=False, ledger_cache=
         if d not in paid or not paid[d]:
             paid[d] = tx
 
-    for r in rows:                                   # a payment seen before (paid_seen), or one the market refused
-        if r.get('event') in ('paid_seen', 'unsettled', 'settled') and str(r.get('digest_hex')) in digests:
-            remember(str(r['digest_hex']), r.get('tx_hash'))
-            if r.get('event') == 'settled':
-                settled.add(str(r['digest_hex']))
-            if r.get('event') == 'unsettled' and r.get('post') is True:
-                owed.add(str(r['digest_hex']))       # review-v2 M2: refused by the market, a refund is owed
+    posted = set()
+    for r in rows:
+        ev, d, o, tx = r.get('event'), str(r.get('digest_hex')), str(r.get('order')), _n(r.get('tx_hash'))
+        if d not in digests:
+            continue
+        if ev == 'settle_sent':
+            posted.add((d, o, tx))
+        elif ev == 'settled':
+            # Legacy order-only recovery wrote the submitted digest/tx without proving the association.
+            if r.get('settlement_bound') is True or (len(issued_by_order.get(o, ())) == 1 and (d, o, tx) in posted):
+                remember(d, r.get('tx_hash'))
+                settled.add(d)
+            else:
+                unattributed.add(d)
+        elif ev in ('paid_seen', 'unsettled'):
+            remember(d, r.get('tx_hash'))
+            if ev == 'unsettled' and r.get('post') is True:
+                owed.add(d)       # review-v2 M2: refused by the market, a refund is owed
     sales = args.get('_sales', []) if kit.testing else _lines('logs/sales.jsonl')
     own_digests = {str(r['digest_hex']) for r in prior if r.get('holder') == str(args.get('inquiry_task') or '')}
     for sale in sales:
@@ -906,18 +927,12 @@ def payment_info(kit, args, rows, prior, now, *, local_only=False, ledger_cache=
             elif not digest and len(issued_by_order.get(str(order), ())) > 1:
                 # Keep historical payment evidence without attributing it to the wrong issuance.
                 unattributed.update(issued_by_order[str(order)] & digests)
-    if local_only:
-        found, chain = [], 'unavailable'
-    else:
-        try:
-            found = chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW))
-            # review-v2 I3: the chain is read back PAY_SCAN_WINDOW only; an older checkout's payment is not seen there
-            chain = 'partial' if t0 < now - PAY_SCAN_WINDOW else 'ok'
-        except Exception:
-            found, chain = [], 'unavailable'
+    found, chain = _payment_scan(kit, args, prior, now) if chain_scan is None else chain_scan
     by_digest = {str(r['digest_hex']): r for r in prior}
     for x in found:
         d = str(x['input'])
+        if d not in by_digest:
+            continue
         new_hash = bool(x.get('tx')) and _n(x['tx']) not in paid_hashes.get(d, set())
         remember(d, x.get('tx'))
         if new_hash:                                  # persist each observed transfer once
@@ -970,7 +985,7 @@ def payment_info(kit, args, rows, prior, now, *, local_only=False, ledger_cache=
 
 
 def payment_info_with_history(kit, args, rows, live, history, now):
-    # Local evidence can add confirmed payments and unattributed holds without another chain or name lookup.
+    # One bounded chain scan includes history; keep the buyer's market lookup scoped to live issuance.
     no_buyer = {k: v for k, v in args.items() if k != 'buyer'}
     if not live:
         extra = payment_info(kit, no_buyer, rows, history, now)
@@ -978,9 +993,10 @@ def payment_info_with_history(kit, args, rows, live, history, now):
             checkout['resendable'] = False
         return extra
     ledger_cache = {}
-    info = payment_info(kit, args, rows, live, now, ledger_cache=ledger_cache)
+    scan = _payment_scan(kit, args, live + history, now)
+    info = payment_info(kit, args, rows, live, now, chain_scan=scan, ledger_cache=ledger_cache)
     if history:
-        extra = payment_info(kit, no_buyer, rows, history, now, local_only=True, ledger_cache=ledger_cache)
+        extra = payment_info(kit, no_buyer, rows, history, now, chain_scan=scan, ledger_cache=ledger_cache)
         for checkout in extra['checkouts']:
             if checkout['paid'] or checkout['payment_unattributed']:
                 checkout['resendable'] = False
@@ -1186,8 +1202,9 @@ def _create(args, kit, box):
     # A completed local settlement is still payment evidence while the inventory catches up.
     # Only add the requested unit's own inquiry; do not widen another inquiry's history by claimed name.
     finished = {r.get('digest_hex') for r in rows0 if r.get('event') == 'settled'}
+    live_digests = {r['digest_hex'] for r in prior}
     settled_prior = [r for r in rows0 if r.get('event') == 'issued' and holder0 and r.get('holder') == holder0
-              and r.get('sku') == sku and r.get('digest_hex') and r['digest_hex'] in finished
+              and r.get('sku') == sku and r.get('digest_hex') and r['digest_hex'] in finished - live_digests
               and type(r.get('ts')) in (int, float) and 0 <= now - r['ts'] < REISSUE_SPAN]
     paid_units, uncertain_units = {}, set()
 
@@ -1203,7 +1220,7 @@ def _create(args, kit, box):
         info = payment_info_with_history(kit, args, rows0, prior, settled_prior, now)
         box['info'] = info
         paid_units = {c['unit']: c for c in info['checkouts'] if c['paid']}
-        uncertain_units = {c['unit'] for c in info['checkouts'] if c['payment_unattributed']}
+        uncertain_units = {c['unit'] for c in info['checkouts'] if c['payment_unattributed'] and c['same_inquiry']}
         if (hold := payment_hold(unit_id)) is not None:
             return hold
     blocked_units = paid_units.keys() | uncertain_units
@@ -1565,7 +1582,12 @@ def settle_held(args, kit, order, jwt, cm, pm, hx, issued, tx_hash):
     base = {'ts': int(time.time()), 'order': order, 'unit': issued.get('unit'), 'digest_hex': hx,
             'price': issued.get('price'), 'tx_hash': tx_hash}
     done = sealed_settle(kit, args, order)
-    if done:                                        # already settled (an earlier answer was lost): record it, no refund
+    if done:                                        # a reused order can find a different issuance
+        market_tx = _n(done.get('tx_hash'))
+        if (str(done.get('order') or '') != order or not market_tx or market_tx != _n(tx_hash)
+                or paid_us(kit, args, market_tx, hx) is not True):
+            return {'ok': False, 'retry': True, 'error': '이 결제서와 정산 기록이 일치하는지 확인이 필요합니다'}
+        base['settlement_bound'] = True
         if not any(str(s.get('order')) == order for s in _lines(_p(kit, 'logs/sales.jsonl'))):
             _record_sale(kit, done, done.get('seq'), base)
         return {'ok': True, 'settled': True, 'note': '이미 정산된 주문입니다', 'sale': {k: done.get(k) for k in ('order', 'amount', 'tx_hash')}}
@@ -1591,7 +1613,7 @@ def settle_held(args, kit, order, jwt, cm, pm, hx, issued, tx_hash):
     _log(kit, dict(base, event='settle_sent'))
     code, body = settle_call(kit, args, {'order': order, 'checkout_jwt': jwt, 'checkout_mandate': cm, 'payment_mandate': pm})
     if code == 200 and isinstance(body, dict) and body.get('settled'):
-        sale = _record_sale(kit, body.get('mandate_receipt') or {}, body.get('ledger'), base)
+        sale = _record_sale(kit, body.get('mandate_receipt') or {}, body.get('ledger'), dict(base, settlement_bound=True))
         return {'ok': True, 'settled': True, 'sale': sale}
     checks = (body or {}).get('checks') if isinstance(body, dict) else None
     if code == 400 and isinstance(checks, dict) and checks.get('paid_on_chain') is True \
