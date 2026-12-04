@@ -131,12 +131,12 @@ def paid_back(pay, e, keys):
 def owed_plan(kit, args, order, log):
     """balance-diff-rca-1127 (11/27 13,126): the buyer's kit paid the shop share, its market-fee transfer failed, and it
     never called /api/settle, so there is no settle and no unsettled record; only payment_ledger's owed-<tx> line.
-    order is our checkout id or the market order id on that line. Refuses unless the line is open (no later sale or
+    order must identify our checkout, not the ledger's time-based market guess. Refuses unless the line is open (no later sale or
     grant line for the payment, no refund paired with it, not held for a sealed sale) and it agrees with the checkout
     we issued (amount = price - shop fee, a payer address). Stage 2 reads the chain for the digest, sender and value."""
     pay = _lines('logs/payments.jsonl') if not kit.testing else args.get('_payments') or []
     owed = [e for e in pay if e.get('kind') == 'paid_unsettled' and str(e.get('id') or '').startswith('owed-')
-            and order in {str(k) for k in (e.get('checkout_order'), e.get('order')) if k}]
+            and order == str(e.get('checkout_order') or '')]
     if not owed:
         return None, '이 주문의 정산 기록도, 결제 후 정산 실패 기록도, 장부의 미정산 입금(owed) 줄도 없습니다'
     if len(owed) != 1:
@@ -148,13 +148,14 @@ def owed_plan(kit, args, order, log):
     if e.get('held_order'):
         return None, ('같은 손님의 봉인 판매(' + str(e['held_order']) + ')가 아직 기록되지 않아 그 판매의 결제일 수 있습니다. '
                       '환불하지 않고 사람이 확인합니다')
-    keys = {str(k) for k in (e.get('checkout_order'), e.get('order')) if k}
+    keys = {order}
     for x in pay:
         if x is e:
             continue
         if str(x.get('tx_hash') or '').lower() == tx or str(x.get('corrected_tx') or '').lower() == tx:
             return None, '이 결제는 장부에서 판매·지급으로 바뀌었습니다. 환불 대상이 아닙니다'
-    if paid_back(pay, e, keys):
+    # Manual outflow clues remain conservative; this hint never joins plans.
+    if paid_back(pay, e, keys | ({str(e['order'])} if e.get('order') else set())):
         return None, '이 결제는 이미 장부에 환불(또는 그 손님에게 보낸 송금) 기록이 있습니다. 사람이 확인해야 합니다'
     sales = _lines('logs/sales.jsonl') if not kit.testing else args.get('_sales') or []
     if any(str(s.get('tx_hash') or '').lower() == tx or str(s.get('order')) in keys for s in sales) or \
@@ -185,7 +186,7 @@ def owed_plan(kit, args, order, log):
     if not re.fullmatch(r'0x[0-9a-f]{40}', payer):
         return None, '장부 미정산 입금 줄에 보낸 사람 주소가 없거나 올바르지 않습니다'
     return {'kind': 'owed', 'source': 'payments', 'tx_hash': tx, 'digest_hex': digest, 'gross': price, 'shop_fee': fee,
-            'amount': int(amount), 'payer': payer, 'checkout_order': ck, 'market_order': e.get('order')}, None
+            'amount': int(amount), 'payer': payer, 'checkout_order': ck}, None
 
 
 PAYMENT_EVENTS = ('paid_seen', 'unsettled', 'settled', 'settle_sent')
@@ -231,17 +232,45 @@ def _append(f, record):
     f.flush()
 
 
-def _ledger_aliases(args, kit, order):
-    payments = (args.get('_payments') or []) if kit.testing else _lines('logs/payments.jsonl')
+def _sale_aliases(args, kit, order):
+    # Recovery records both IDs of a sealed sale. The market order on a
+    # paid_unsettled row, in contrast, is chosen by payer and time alone.
+    sales = (args.get('_sales') or []) if kit.testing else _lines('logs/sales.jsonl')
     aliases = set()
-    for row in payments:
-        tx = _norm(row.get('tx_hash'))
-        if (row.get('kind') == 'paid_unsettled' and re.fullmatch(r'0x[0-9a-f]{64}', tx)
-                and _norm(row.get('id')) == 'owed-' + tx):
-            keys = {str(row[k]) for k in ('checkout_order', 'order') if row.get(k)}
+    for row in sales:
+        if (row.get('sealed') is True and row.get('checkout_order') and row.get('order')
+                and re.fullmatch(r'0x[0-9a-f]{64}', _norm(row.get('tx_hash')))):
+            keys = {str(row['checkout_order']), str(row['order'])}
             if order in keys:
                 aliases |= keys
     return aliases
+
+
+def _attempt_keys(args, kit, order, rows):
+    keys = {order} | _sale_aliases(args, kit, order)
+    for row in reversed(rows):
+        if row.get('stage') == 1 and keys & _plan_keys(row):
+            keys |= _plan_keys(row)
+    return keys
+
+
+def _invalidate(f, order, plan_id, keys):
+    row = {'stage': 1, 'order': order, 'attempt_id': plan_id, 'ts': int(time.time())}
+    if keys - {order}:
+        row['alias_orders'] = sorted(keys - {order})
+    _append(f, row)
+
+
+def _record_candidates(args, kit, plan):
+    if plan['kind'] == 'settled':
+        return
+    payments = (args.get('_payments') or []) if kit.testing else _lines('logs/payments.jsonl')
+    tx = _norm(plan['tx_hash'])
+    candidates = {str(row['order']) for row in payments if row.get('kind') == 'paid_unsettled'
+                  and row.get('order') and _norm(row.get('id')) == 'owed-' + tx
+                  and _norm(row.get('tx_hash')) == tx}
+    if candidates:
+        plan['candidate_orders'] = sorted(candidates)
 
 
 def run(args, kit):
@@ -257,30 +286,30 @@ def run(args, kit):
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             f.seek(0)
             rows = [json.loads(line) for line in f if line.strip()]
-            attempts = {order} | _ledger_aliases(args, kit, order)
-            # Carry already recorded aliases across retries (including failed ones).
-            for row in reversed(rows):
-                if row.get('stage') == 1 and attempts & _plan_keys(row):
-                    attempts |= _plan_keys(row)
-            invalid = {'stage': 1, 'order': order, 'attempt_id': plan_id, 'ts': int(time.time())}
-            if attempts - {order}:
-                invalid['alias_orders'] = sorted(attempts - {order})
-            _append(f, invalid)
+            attempts = _attempt_keys(args, kit, order, rows)
+            _invalidate(f, order, plan_id, attempts)
         result = _evaluate(args, kit, order)
-        if not result['ok']:
-            return result
-        p = result['plan']
-        attempts |= _plan_keys(p)
+        p = result.get('plan')
         with open(path, 'a+', encoding='utf-8') as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             f.seek(0)
             rows = [json.loads(line) for line in f if line.strip()]
-            latest = next((r for r in reversed(rows) if r.get('stage') == 1 and attempts & _plan_keys(r)), {})
+            # Reconcile after the market call, even for a refusal or handoff.
+            # A newly linked older checkout plan must not survive this attempt.
+            refreshed = attempts | _attempt_keys(args, kit, order, rows)
+            if p:
+                refreshed |= _plan_keys(p)
+            latest = next((r for r in reversed(rows) if r.get('stage') == 1 and refreshed & _plan_keys(r)), {})
+            if refreshed - attempts:
+                _invalidate(f, order, plan_id, refreshed)
             if latest.get('attempt_id') != plan_id:
                 return _operator_review()
+            if not result['ok']:
+                return result
             p.update(stage=1, order=order, plan_id=plan_id, ts=int(time.time()), basis=REFUND_BASIS)
-            if attempts - _plan_keys(p):
-                p['alias_orders'] = sorted(attempts - _plan_keys(p))
+            if refreshed - _plan_keys(p):
+                p['alias_orders'] = sorted(refreshed - _plan_keys(p))
+            _record_candidates(args, kit, p)
             _append(f, p)
     except (OSError, ValueError):
         return {'ok': False, 'error': '환불 확인을 기록하지 못했습니다. 잠시 뒤 1단계부터 다시 확인합니다.'}
@@ -318,7 +347,7 @@ def _evaluate(args, kit, order):
     evidence = [r for r in order_rows if r.get('event') in PAYMENT_EVENTS]
     evidence += [r for r in sales if str(r.get('order')) == order and r.get('tx_hash')]
     evidence += [r for r in payments if r.get('kind') == 'paid_unsettled'
-                 and order in {str(k) for k in (r.get('order'), r.get('checkout_order')) if k}]
+                 and order == str(r.get('checkout_order') or '')]
     if settle:
         evidence.append(settle)
     hashes = {_norm(r.get('tx_hash')) for r in evidence}

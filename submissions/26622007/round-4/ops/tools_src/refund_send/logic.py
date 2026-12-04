@@ -76,7 +76,18 @@ def _norm(v):
 
 
 def _keys(order, p1):
-    return {str(k) for k in (order, p1.get('checkout_order'), p1.get('market_order')) if k not in (None, '')}
+    return {order} | _plan_keys(p1)
+
+
+def _candidate_keys(kit, args, p1, tx):
+    pay = list(args.get('_payments') or []) if kit.testing else _strict('logs/payments.jsonl')
+    if pay is None:
+        return None
+    return set(p1.get('candidate_orders') or []) | {
+        str(row['order']) for row in pay if row.get('kind') == 'paid_unsettled'
+        and row.get('order') and _norm(row.get('id')) == 'owed-' + tx
+        and _norm(row.get('tx_hash')) == tx
+    }
 
 
 def refund_seen(kit, keys, tx):
@@ -96,8 +107,8 @@ def seen_error(r):
 
 def _settlement_conflict(row, keys, tx, known_other):
     observed = _norm(row.get('tx_hash'))
-    return observed == tx or (str(row.get('order')) in keys and
-                              (not known_other or observed != known_other))
+    return observed == tx or (keys.intersection(str(row[k]) for k in ('order', 'checkout_order') if row.get(k))
+                              and (not known_other or observed != known_other))
 
 
 def settled_since(kit, args, keys, tx, known_other):
@@ -110,10 +121,10 @@ def settled_since(kit, args, keys, tx, known_other):
                sales + [r for r in log if r.get('event') == 'settled'])
 
 
-def sealed_settle_now(kit, args, keys, tx, known_other, allow_distinct):
+def sealed_settle_now(kit, args, keys, candidates, tx, known_other, allow_distinct):
     """Return (conflict, distinct tx); only an order-matched sealed row can add a new exception."""
     known = False
-    for k in sorted(keys):
+    for k in sorted(keys | candidates):
         if kit.testing:
             st, rows = (args.get('_sealed_now') or {}).get(k, (404, None))
         else:
@@ -129,7 +140,7 @@ def sealed_settle_now(kit, args, keys, tx, known_other, allow_distinct):
         if st == 403:
             continue
         if st == 404:
-            known = True
+            known |= k in keys
             continue
         if st != 200 or not isinstance(rows, (list, type(None))):
             return None, known_other
@@ -139,12 +150,17 @@ def sealed_settle_now(kit, args, keys, tx, known_other, allow_distinct):
             if r.get('kind') == 'settle':
                 data = r.get('data')
                 observed = _norm(data.get('tx_hash')) if isinstance(data, dict) else ''
-                if (not allow_distinct or not isinstance(data, dict) or str(data.get('order')) != k
-                        or not re.fullmatch(r'0x[0-9a-f]{64}', observed) or observed == tx
-                        or (known_other and observed != known_other)):
+                if (not isinstance(data, dict) or str(data.get('order')) != k
+                        or not re.fullmatch(r'0x[0-9a-f]{64}', observed) or observed == tx):
+                    return True, known_other
+                if k not in keys:
+                    # A look-up hint can find the selected payment, but a
+                    # different payment here cannot prove a checkout link.
+                    continue
+                if not allow_distinct or (known_other and observed != known_other):
                     return True, known_other
                 known_other = observed
-        known = True
+        known |= k in keys
     return (False if known else None), known_other
 
 
@@ -347,19 +363,26 @@ def run(args, kit):
                 return late
             if p1.get('kind') != 'settled':
                 known_other = _norm(p1.get('known_other_tx')) if unsettled else ''
-                sealed, known_other = sealed_settle_now(kit, args, _keys(order, p1), paid_tx, known_other, unsettled)
+                keys = _keys(order, p1)
+                candidates = _candidate_keys(kit, args, p1, paid_tx)
+                if candidates is None:
+                    return retry
+                sealed, known_other = sealed_settle_now(kit, args, keys, candidates, paid_tx, known_other, unsettled)
+                # Owed plans also need their verified-ID local check after the
+                # market reads; candidate evidence never changes local attribution.
                 if sealed is None:
                     return {'ok': False, 'error': '봉인 장부를 지금 다시 읽지 못했습니다. 보내지 않았습니다. 잠시 뒤 같은 주문으로 다시 호출합니다'}
                 if sealed:
                     return {'ok': False, 'error': '1·2단계 뒤에 시장 봉인 장부에 이 주문의 정산이 생겼습니다(응답을 잃은 settle). 미정산 환불은 하지 않습니다. settle을 다시 불러 판매를 기록합니다'}
-                if unsettled:
-                    late = recheck(kit, args, order, p1, known_other)
-                    if late:
-                        return late
+                late = recheck(kit, args, order, p1, known_other)
+                if late:
+                    return late
             nonce = int(rpc(kit, args, 'eth_getTransactionCount', [kit.address('shop'), 'pending']), 16)
             # The ledger sync is independent of private_checkout's refund lock.
             # Read it after network waits, immediately before recording the intent.
             if p1['kind'] != 'settled' and (payment_reclassified(kit, args, paid_tx) or
+                    _candidate_keys(kit, args, p1, paid_tx) != candidates or
+                    settled_since(kit, args, keys, paid_tx, known_other) or
                     (p1['kind'] == 'owed' and owed_changed(kit, args, p1))):
                 return {'ok': False, 'error': '결제 기록이 바뀌었거나 확인할 수 없습니다. 송금하지 않았습니다. 1단계부터 다시 확인합니다.'}
             if time.time() - p1['ts'] > FRESH:

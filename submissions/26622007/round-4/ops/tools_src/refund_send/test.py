@@ -50,6 +50,30 @@ def test(run, kit):
         a = {'order': 't-o6', 'plan_id': 'plan-t-o6', 'tx_hash': otx, '_rpc': {'eth_getTransactionByHash': paid}}
         r = run(dict(a, _payments=[owed]), kit)
         assert r.get('would_send') == {'to': payer, 'amount': 9690}, r
+        # Verified journal aliases apply to both settlement and prior intent.
+        ac = 'alias-checkout'
+        am = 'alias-market'
+        p1 = {'stage': 1, 'order': ac, 'plan_id': ac, 'ts': now, 'kind': 'unsettled', 'tx_hash': tx,
+              'alias_orders': [am]}
+        p2 = dict(p1, stage=2, to=payer, amount=9690, value_credits=9690)
+        aliases = {'order': ac, 'plan_id': ac, 'tx_hash': tx, '_rpc': {'eth_getTransactionByHash': paid}}
+        market = {'kind': 'settle', 'data': {'order': am, 'tx_hash': tx}}
+        with open(FILES[0], 'a') as f:
+            for plan in (p1, p2):
+                f.write(json.dumps(plan) + '\n')
+        assert '봉인 장부에 이 주문의 정산' in run(dict(aliases, _sealed_now={am: (200, [market])}), kit)['error']
+        with open(FILES[2], 'a') as f:
+            f.write(json.dumps({'purpose': 'refund', 'order': am, 'nonce': 2}) + '\n')
+        assert '불확실' in run(aliases, kit)['error']
+        os.remove(FILES[2])
+        guessed = 'candidate-market'
+        guess = dict(owed, order=guessed, tx_hash=tx, id='owed-' + tx, checkout_order=ac)
+        other = {'kind': 'settle', 'data': {'order': guessed, 'tx_hash': otx}}
+        assert run(dict(aliases, _payments=[guess], _sealed_now={guessed: (200, [other])}), kit).get('would_send')
+        selected = {'kind': 'settle', 'data': {'order': guessed, 'tx_hash': tx}}
+        assert '봉인 장부에 이 주문의 정산' in run(dict(aliases, _payments=[guess],
+                     _sealed_now={guessed: (200, [selected])}), kit)['error']
+        assert not os.path.exists(FILES[2])
         # review r5 C1: a settle whose answer was lost: the sealed ledger under any order id of the plan is read again
         for k in ('t-o6', 'o-m6'):
             r = run(dict(a, _payments=[owed], _sealed_now={k: (200, [{'kind': 'settle', 'data': {}}])}), kit)

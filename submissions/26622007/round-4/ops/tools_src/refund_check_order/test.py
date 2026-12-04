@@ -65,33 +65,49 @@ def test(run, kit):
         owed = {'kind': 'paid_unsettled', 'id': 'owed-' + otx, 'tx_hash': otx, 'amount': 13126.0, 'payer': payer,
                 'checkout_order': 'ck-1', 'order': 'o-m1', 'held_order': None}
         base = {'_checkouts': [issued], '_payments': [owed]}
-        assert run(dict(base, order='o-m1', _checkouts=[issued, dict(issued, event='settle_sent', tx_hash=otx)]),
+        r = run(dict(base, order='ck-1'), kit)
+        assert r['ok'] and r['plan']['kind'] == 'owed' and r['plan']['amount'] == 13126 and r['plan']['payer'] == payer \
+            and r['plan']['tx_hash'] == otx and r['plan']['digest_hex'] == 'cd' * 32 and r['plan']['gross'] == 13470 \
+            and r['plan']['shop_fee'] == 344, r
+        assert r['plan']['candidate_orders'] == ['o-m1'] and 'market_order' not in r['plan'], r
+        assert not run(dict(base, order='o-m1'), kit)['ok']
+        assert run(dict(base, order='ck-1', _checkouts=[issued, dict(issued, event='settle_sent', tx_hash=otx)]),
                    kit)['operator_review']
-        for oid in ('ck-1', 'o-m1'):                                         # our checkout id or the market order id
-            r = run(dict(base, order=oid), kit)
-            assert r['ok'] and r['plan']['kind'] == 'owed' and r['plan']['amount'] == 13126 and r['plan']['payer'] == payer \
-                and r['plan']['tx_hash'] == otx and r['plan']['digest_hex'] == 'cd' * 32 and r['plan']['gross'] == 13470 \
-                and r['plan']['shop_fee'] == 344, r                       # 13470 - (13470 // 100 + 210)
-        # The active plan predates alias discovery; a failed check by market ID must retire it.
+        # Guessed order cannot retire a prior checkout plan, even when its
+        # paid_unsettled row names the same transfer. A recovered sale can.
         g = run.__globals__
-        original = g['_evaluate']
-        def evaluate(args, kit_, order):
-            if order == 'o-new-market':
-                with open('logs/refund-plans.test.jsonl') as f:
-                    latest = [json.loads(line) for line in f][-1]
-                assert 'ck-new' in g['_plan_keys'](latest), 'failed alias recheck left checkout plan live'
-            return original(args, kit_, order)
-
+        original = g['sealed_rows']
         fresh = dict(issued, order='ck-new', digest_hex=issue['digest_hex'], price=5000)
-        old = run({'order': 'ck-new', '_checkouts': [fresh, dict(miss, order='ck-new')]}, kit)
-        assert old['ok'] and old['plan']['kind'] == 'unsettled', old
+        ledger = {'_checkouts': [fresh, dict(miss, order='ck-new')]}
         alias = dict(owed, checkout_order='ck-new', order='o-new-market', tx_hash=miss['tx_hash'],
                      id='owed-' + miss['tx_hash'])
-        g['_evaluate'] = evaluate
+        sale = dict(order='o-new-market', checkout_order='ck-new', tx_hash=miss['tx_hash'], sealed=True)
+        place = 'logs/refund-plans.test.jsonl'
+
+        def latest():
+            with open(place) as f:
+                return json.loads(list(f)[-1])
+
+        old = run(dict(ledger, order='ck-new', _payments=[alias]), kit)
+        assert old['ok'] and old['plan']['candidate_orders'] == ['o-new-market'], old
+        assert run({'order': 'o-new-market', 'tx_hash': tx, '_payments': [alias]}, kit)['operator_review']
+        assert 'ck-new' not in g['_plan_keys'](latest())
+        assert run({'order': 'o-new-market', 'tx_hash': tx, '_sales': [sale]}, kit)['operator_review']
+        assert 'ck-new' in g['_plan_keys'](latest())
+        other_sale = dict(sale, order='o-late-market', checkout_order='ck-late')
+        early = run({'order': 'ck-late', '_checkouts': [dict(fresh, order='ck-late'), dict(miss, order='ck-late')]}, kit)
+        assert early['ok'], early
+
+        def sealed(kit_, args_, order):
+            args_['_sales'].append(other_sale)  # committed while the market read was outstanding
+            return original(kit_, args_, order)
+
+        g['sealed_rows'] = sealed
         try:
-            assert run({'order': 'o-new-market', 'tx_hash': tx, '_payments': [alias]}, kit)['operator_review']
+            assert run({'order': 'o-late-market', 'tx_hash': tx, '_sales': []}, kit)['operator_review']
         finally:
-            g['_evaluate'] = original
+            g['sealed_rows'] = original
+        assert latest().get('attempt_id') and 'ck-late' in g['_plan_keys'](latest())
         assert '없습니다' in run({'order': 'ck-1', '_checkouts': [issued]}, kit)['error']             # no owed line
         assert '없습니다' in run({'order': 'ck-2', '_checkouts': [issued], '_payments': [owed]}, kit)['error']
         rl = {'kind': 'refund', 'id': 'refund-0x' + 'e' * 64, 'tx_hash': '0x' + 'e' * 64, 'order': 'o-m1', 'said_order': 'ck-1'}
@@ -100,7 +116,7 @@ def test(run, kit):
         sold = {'kind': 'sale', 'id': 'sale-o-m1', 'tx_hash': otx, 'note': 'reclassifies owed-' + otx + ': settled later'}
         assert '판매' in run(dict(base, order='ck-1', _payments=[owed, sold]), kit)['error']
         assert '판매' in run(dict(base, order='ck-1', _sales=[{'order': 'o-x', 'tx_hash': otx}]), kit)['error']
-        assert '판매' in run(dict(base, order='ck-1', _sales=[{'order': 'o-m1', 'tx_hash': '0x' + 'f' * 64}]), kit)['error']
+        assert run(dict(base, order='ck-1', _sales=[{'order': 'o-m1', 'tx_hash': '0x' + 'f' * 64}]), kit)['ok']
         assert run(dict(base, order='ck-1', _checkouts=[issued, {'event': 'settled', 'order': 'ck-1'}]), kit)['operator_review']
         assert '금액' in run(dict(base, order='ck-1', _payments=[dict(owed, amount=13000.0)]), kit)['error']
         assert '금액' in run(dict(base, order='ck-1', _checkouts=[dict(issued, price=13000)]), kit)['error']
@@ -118,8 +134,8 @@ def test(run, kit):
         before = {'kind': 'transfer_out', 'id': 'out-0x1', 'counterparty': '김상용-d1c2', 'ts': 900}
         assert run(dict(base, order='ck-1', _payments=[owed_t, before]), kit)['ok']        # sent before it paid us
         # review r1 M2: an unsettled record for the same payment goes the unsettled way (by our checkout id)
-        assert '정산 실패' in run(dict(base, order='o-m1', _checkouts=[issued, {'event': 'unsettled', 'order': 'ck-1', 'tx_hash': otx,
-                                  'digest_hex': 'cd' * 32}]), kit)['error']
+        assert run(dict(base, order='ck-1', _checkouts=[issued, {'event': 'unsettled', 'order': 'ck-1', 'tx_hash': otx,
+                                  'digest_hex': 'cd' * 32}]), kit)['plan']['kind'] == 'unsettled'
         # review r1 M3: a non-finite amount is a refusal, not a crash
         assert '금액' in run(dict(base, order='ck-1', _payments=[dict(owed, amount=float('nan'))]), kit)['error']
         assert '금액' in run(dict(base, order='ck-1', _payments=[dict(owed, amount=float('inf'))]), kit)['error']
