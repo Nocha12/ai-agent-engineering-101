@@ -185,6 +185,11 @@ def test(run, kit):
         row = {'order': 't-o7', 'tx_hash': other_tx}
         a_mix = dict(u, plan_id='plan-mixed', _sales=[row], _sealed_now={'t-o7': (200, [{'kind': 'settle', 'data': row}])})
         assert run(a_mix, kit).get('would_send'), 'the settlement is for a different transfer'
+        for evidence in ({'kind': 'sale', 'tx_hash': tx}, {'kind': 'grant', 'tx_hash': tx.upper()},
+                         {'kind': 'sale_correction', 'corrected_tx': tx}):
+            assert not run(dict(a_mix, _payments=[evidence]), kit).get('would_send'), evidence
+        assert run(dict(a_mix, _payments=[{'kind': 'sale', 'tx_hash': other_tx}]), kit).get('would_send')
+
         for conflicting in ({}, dict(row, tx_hash=tx), dict(row, order='unrelated')):
             blocked = dict(a_mix, _sealed_now={'t-o7': (200, [{'kind': 'settle', 'data': conflicting}])})
             assert not run(blocked, kit).get('would_send'), conflicting

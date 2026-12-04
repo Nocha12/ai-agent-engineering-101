@@ -225,6 +225,14 @@ def recheck(kit, args, order, p1):
     return None
 
 
+def payment_reclassified(kit, args, tx):
+    pay = list(args.get('_payments') or []) if kit.testing else _strict('logs/payments.jsonl')
+    return pay is None or any(
+        r.get('kind') in ('sale', 'grant', 'sale_correction') and
+        tx in (_norm(r.get('tx_hash')), _norm(r.get('corrected_tx'))) for r in pay
+    )
+
+
 def owed_changed(kit, args, p1):
     """balance-diff-rca-1127, review r1 I2: for an owed plan, read logs/payments.jsonl again just before paying. Refuse
     unless the owed-<tx> line is still the only line on that payment and no refund or transfer_out names its orders
@@ -338,9 +346,17 @@ def run(args, kit):
                     return {'ok': False, 'error': '봉인 장부를 지금 다시 읽지 못했습니다. 보내지 않았습니다. 잠시 뒤 같은 주문으로 다시 호출합니다'}
                 if sealed:
                     return {'ok': False, 'error': '1·2단계 뒤에 시장 봉인 장부에 이 주문의 정산이 생겼습니다(응답을 잃은 settle). 미정산 환불은 하지 않습니다. settle을 다시 불러 판매를 기록합니다'}
+            nonce = None if kit.testing else int(rpc(kit, args, 'eth_getTransactionCount',
+                                                       [kit.address('shop'), 'pending']), 16)
+            # The ledger sync is independent of private_checkout's refund lock.
+            # Read it after network waits, immediately before recording the intent.
+            if p1['kind'] != 'settled' and (payment_reclassified(kit, args, paid_tx) or
+                    (p1['kind'] == 'owed' and owed_changed(kit, args, p1))):
+                return {'ok': False, 'error': '결제 기록이 바뀌었거나 확인할 수 없습니다. 송금하지 않았습니다. 1단계부터 다시 확인합니다.'}
+            if time.time() - p1['ts'] > FRESH:
+                return retry
             if kit.testing:
                 return {'ok': False, 'error': 'testing mode: no refund sent', 'would_send': {'to': to, 'amount': amount}}
-            nonce = int(rpc(kit, args, 'eth_getTransactionCount', [kit.address('shop'), 'pending']), 16)
             base = {'purpose': 'refund', 'order': order, 'paid_tx': p2['tx_hash'], 'to': to, 'amount': amount, 'kind': p1['kind'],
                     'basis': p1.get('basis')}
             _write(kit, dict(base, ts=int(time.time()), nonce=nonce))
