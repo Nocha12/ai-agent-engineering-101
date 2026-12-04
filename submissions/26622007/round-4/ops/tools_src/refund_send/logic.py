@@ -430,6 +430,14 @@ def run(args, kit):
             final = recheck(kit, args, order, p1, known_other if p1['kind'] != 'settled' else '')
             if final:
                 return final
+            # A newer stage 1 that could not wait for the shared lock appends its invalidation without it: read the
+            # plan once more, from the start of the file, immediately before the intent is recorded.
+            try:
+                journal.seek(0)
+                if _pair(journal, order, plan_id, paid_tx) != pair:
+                    return retry
+            except (OSError, ValueError):
+                return retry
             if time.time() - p1['ts'] > FRESH:
                 return retry
             if kit.testing:
