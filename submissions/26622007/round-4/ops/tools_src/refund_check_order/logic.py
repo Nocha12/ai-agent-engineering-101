@@ -58,12 +58,36 @@ def refund_amount(amount, shop_fee):
     return amount - shop_fee if REFUND_BASIS == 'net' else amount
 
 
+def _refund_rows(path):
+    """Optional before the first transfer; corrupt or inaccessible is not empty."""
+    try:
+        f = open(path, encoding='utf-8')
+    except FileNotFoundError:
+        return []
+    with f:
+        rows = []
+        for line in f:
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError('refund journal row must be an object')
+                rows.append(row)
+        return rows
+
+
+def _is_refund(row, own):
+    """refunds.jsonl holds only refunds: a damaged row that lost its purpose still counts there."""
+    return row.get('purpose') == 'refund' or (own and not row.get('purpose'))
+
+
 def already(kit, order, paid_tx=None):
-    """A refund line (sent or only intended) for this order, or for the same payment under another order id."""
-    for r in _lines(_p(kit, 'logs/refunds.jsonl')) + _lines(_p(kit, 'logs/sends.jsonl')):
-        if r.get('purpose') == 'refund' and (str(r.get('order')) == order or
-                                             (paid_tx and str(r.get('paid_tx') or '').lower() == str(paid_tx).lower())):
-            return r
+    """A refund line (sent or only intended) for this order, or for the same payment under another order id.
+    A journal that cannot be read raises: the caller hands the case to the operator instead of calling it clean."""
+    for own, name in ((True, 'logs/refunds.jsonl'), (False, 'logs/sends.jsonl')):
+        for r in _refund_rows(_p(kit, name)):
+            if _is_refund(r, own) and (str(r.get('order')) == order or
+                                       (paid_tx and str(r.get('paid_tx') or '').lower() == str(paid_tx).lower())):
+                return r
     return None
 
 
@@ -92,7 +116,9 @@ def from_public(kit, args, order):
     for i in range(PAGES):
         rows = public_rows(kit, args, after)
         for r in rows:
-            d = r.get('data') or {}
+            d = r.get('data')
+            if not isinstance(d, dict):
+                continue
             # the row names the shop by its tunnel URL, which changes on every restart, so match on our own order id
             # (it came from our sales.jsonl above)
             if str(d.get('order')) != order:
@@ -196,6 +222,19 @@ def _norm(value):
     return str(value or '').strip().lower()
 
 
+def _flock(f, seconds=15.0):
+    """Exclusive lock on the plan journal, waiting up to `seconds`; BlockingIOError (an OSError) after that."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
+
+
 def _operator_review():
     return {'ok': False, 'operator_review': True,
             'error': '이 주문에서 어떤 송금을 환불해야 할지 확인하지 못했습니다. 운영자가 확인해야 합니다.'}
@@ -283,21 +322,21 @@ def run(args, kit):
         # Invalidate immediately, even if external reads fail. An older lookup may
         # not publish a successful plan after a newer lookup has begun.
         with open(path, 'a+', encoding='utf-8') as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _flock(f)       # wait for a concurrent payer check or send: this invalidation must be written
             f.seek(0)
             rows = [json.loads(line) for line in f if line.strip()]
             attempts = _attempt_keys(args, kit, order, rows)
             _invalidate(f, order, plan_id, attempts)
         try:
             result = _evaluate(args, kit, order)
-        except (RuntimeError, OSError, ValueError):
-            # Preserve the invalidation even when evaluation cannot finish.
+        except Exception:
+            # Preserve the invalidation even when evaluation cannot finish (a malformed ledger answer included).
             result = _operator_review()
         p = result.get('plan')
         with open(path, 'a+', encoding='utf-8') as f:
             # A concurrent payer check or send can hold the plan briefly.
             # Do not abandon the late aliases on lock contention.
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            _flock(f)
             f.seek(0)
             rows = [json.loads(line) for line in f if line.strip()]
             # Reconcile after the market call, even for a refusal or handoff.

@@ -97,6 +97,17 @@ class Plan(unittest.TestCase):
         self.assertEqual(cb.push_plan(cards, {'customers': {}}, {'sent': {}}, T0, None, survey=[], lost=[], past=set(),
                                       pending=old), [])
 
+    def test_no_push_survey_to_a_customer_in_a_dispute(self):                # 12/05 ec9e1ea2
+        card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/.well-known/agent-card.json'}
+        cards = cb.card_buyers(agents(card))
+        pend = [{'ref': 'sale:o-1', 'kind': '산', 'customer': '박진호-0753', 'ts': T0 - 600}]
+        args = ({'customers': {}}, {'sent': {}}, T0, None)
+        kw = dict(survey=[], lost=[], past=set(), pending=pend)
+        self.assertEqual(len(cb.push_plan(cards, *args, **kw)), 1)
+        self.assertEqual(cb.push_plan(cards, *args, disputing={'박진호-0753'}, **kw), [])
+        self.assertEqual(cb.push_plan(cards, *args, disputing='*', **kw), [])        # history unreadable: nobody
+        self.assertEqual(len(cb.push_plan(cards, *args, disputing={'이씨-0002'}, **kw)), 1)
+
     def test_survey_stop_also_stops_the_repurchase_offer(self):              # review N3
         card = {'name': '박진호-0753', 'roles': ['buyer'], 'card': 'https://market.ourolabs.ai/agents/p/.well-known/agent-card.json'}
         cards = cb.card_buyers(agents(card))

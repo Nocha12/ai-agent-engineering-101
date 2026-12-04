@@ -265,6 +265,11 @@ def test(run, kit):
                 open(path, 'w').close()
             else:
                 os.remove(path)
+        with open(FILES[1], 'w', encoding='utf-8') as f:      # a refunds row that lost its purpose still counts
+            f.write(json.dumps({'order': 't-o7', 'nonce': 3}) + '\n')
+        r = run(a_mix, kit)
+        assert not r.get('would_send') and r.get('error'), r
+        open(FILES[1], 'w').close()
         for conflicting in ({}, dict(row, tx_hash=tx), dict(row, order='unrelated')):
             blocked = dict(a_mix, _sealed_now={'t-o7': (200, [{'kind': 'settle', 'data': conflicting}])})
             assert not run(blocked, kit).get('would_send'), conflicting

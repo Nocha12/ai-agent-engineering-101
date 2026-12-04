@@ -205,7 +205,7 @@ def survey_plan(name, c, survey, lost, past, now, pending=None):
     return None
 
 
-def push_plan(cards, shout, state, now, units=None, survey=None, lost=None, past=None, pending=None):
+def push_plan(cards, shout, state, now, units=None, survey=None, lost=None, past=None, pending=None, disputing=None):
     """[(name, card, kind, text, key)]: what may be sent now. Pure: the caller records each key before it sends.
     A repurchase offer goes once per notice event (review r1 I2), only while its unit is still on sale (units: on_sale()).
     The survey question is planned before the repurchase offer and takes the customer's one message of the day."""
@@ -219,7 +219,8 @@ def push_plan(cards, shout, state, now, units=None, survey=None, lost=None, past
             continue
         if any(k.startswith(f'{name}|') and now - _num((v or {}).get('ts')) < PUSH_DAY_CAP for k, v in sent.items()):
             continue                                    # one message a customer per day
-        sv = survey_plan(name, c, survey, lost, past, now, pending)
+        # 12/05: no survey to a customer in a refund / payment-error / hash dispute (disputing: names, or '*' = unknown)
+        sv = None if disputing == '*' or name in (disputing or ()) else survey_plan(name, c, survey, lost, past, now, pending)
         if sv:
             kind = 'survey:' + sv[0] + (':' + str(sv[1] or '') if sv[1] or sv[2] else '') + (':' + sv[2] if sv[2] else '')
             out.append((name, card, kind, SURVEY_Q, f'{name}|{day(now)}|survey'))
@@ -391,9 +392,10 @@ class Book:
                 past = set((book.get('buys') or {}).keys())
             except (OSError, ValueError, AttributeError):
                 past = set()
+            names, ok = _st.disputing_names(self.dir, now) if _st and hasattr(_st, 'disputing_names') else (None, True)
             plan = push_plan(cards, self.shoutout(), state, now, units, survey=self._rows('logs/survey.jsonl'),
                              lost=self._rows('logs/lost_deals.jsonl'), past=past,
-                             pending=_st.read_pending(self.dir) if _st else None)
+                             pending=_st.read_pending(self.dir) if _st else None, disputing=names if ok else '*')
         write_json(str(self.state_path), state)
         self._write({'ts': now, 'cards': len(cards), 'card_names': state['cards'][:20], 'plan': len(plan)})
         for name, card, kind, text, key in plan:

@@ -297,7 +297,8 @@ class Reply(unittest.TestCase):
         said = ('환불해 주세요', '환불 부탁드립니다 tx 0xf6690b151588d825', '결제가 두 번 됐어요', '중복 결제된 것 같아요',
                 '결제 오류가 났어요', '결제가 실패했는데 돈은 나갔어요', '입금했는데 반영이 안 돼요',
                 '해시 0xf6690b151588d825 확인해 주세요', '거래 해시 알려 드릴게요', '돈 돌려주세요', '이거 항의합니다',
-                '주문 안 했는데 결제됐어요', '자반고등어 구매는 제가 한 게 아닙니다')
+                '주문 안 했는데 결제됐어요', '자반고등어 구매는 제가 한 게 아닙니다',
+                '돈은 빠져나갔는데 주문 내역이 없어요', '입금했는데 확인이 안 돼요', '크레딧이 차감됐는데 결제서가 없어요')
         for i, text in enumerate(said):
             self.pend({'ref': 'sale:o%d' % i, 'kind': '산', 'customer': '김씨-0001', 'conversation': 't-a', 'sku': 'G1',
                        'ts': T0 - 600})
@@ -334,6 +335,33 @@ class Reply(unittest.TestCase):
         self.pend({'ref': 'lost:g', 'kind': '안 산', 'customer': None, 'conversation': 't-g', 'ts': T0 - 700})
         self.assertIsNone(st.take_for_reply(self.d, ANON, 't-g', '네', '네', T0))
         self.assertIsNone(st.take_now(self.d, ANON, 't-g', '네', '네', 'first_no', T0, first_no='G1'))
+
+    def test_unreadable_or_oversized_history_is_not_no_dispute(self):             # review: a read failure must not survey
+        names = {'G1': '자반고등어 500g'}.get
+        self.pend({'ref': 'sale:o1', 'kind': '산', 'customer': '김씨-0001', 'conversation': 't-a', 'sku': 'G1', 'ts': T0 - 600})
+        path = os.path.join(self.d, 'logs', 'messages.jsonl')
+        os.mkdir(path)                                                            # exists, cannot be read as a file
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-b', '네', '네', T0, item_name=names,
+                                            had_checkout=lambda: True))
+        self.assertIsNone(st.take_now(self.d, FROM % '김씨-0001', 't-b', '네', '네', 'first_no', T0, first_no='G1'))
+        self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't-b', '네' + st.SURVEY_Q, '네',
+                                        meta={'kind': '안 산', 'sku': 'G1'}, now=T0))
+        self.assertEqual(st.disputing_names(self.d, T0), (None, False))
+        os.rmdir(path)
+        # a dispute older than the 8 MiB tail but inside the window is still found
+        filler = json.dumps({'dir': 'in', 'kind': 'a2a', 'from': FROM % '다른-0009', 'task': 't-z', 'ts': T0 - 60,
+                             'text': '두부 있어요? ' + 'x' * 900}, ensure_ascii=False) + '\n'
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(json.dumps({'dir': 'in', 'kind': 'a2a', 'from': FROM % '김씨-0001', 'task': 't-b', 'ts': T0 - 1800,
+                                'text': '환불해 주세요'}, ensure_ascii=False) + '\n')
+            for _ in range((st.MSGS_TAIL + (1 << 20)) // len(filler.encode('utf-8')) + 1):
+                f.write(filler)
+        self.assertGreater(os.path.getsize(path), st.MSGS_TAIL)
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-c', '네', '네', T0, item_name=names,
+                                            had_checkout=lambda: True))
+        self.assertEqual(st.disputing_names(self.d, T0), ({'김씨-0001'}, True))
+        self.pend({'ref': 'sale:o2', 'kind': '산', 'customer': '박씨-0003', 'conversation': 't-p', 'sku': 'G1', 'ts': T0 - 600})
+        self.assertTrue(st.take_for_reply(self.d, FROM % '박씨-0003', 't-p', '네', '네', T0, item_name=names))
 
     def test_no_other_conv_bought_survey_while_open_unpaid_checkout_exists(self):   # 12/04 5dc4f52d
         self.pend({'ref': 'sale:o-3155ab10ae77', 'kind': '산', 'customer': '김혜란-80e5', 'conversation': 'ea795c93',

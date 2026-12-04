@@ -78,6 +78,9 @@ DISPUTE = re.compile(r'환불|반품|돌려\s*(?:주|받|달|보내)|취소\s*(?
                      r'|(?:결제|입금|송금).{0,10}(?:안\s*(?:돼|되|됩|넘어|먹)|막혔|끊겼|거절(?!\s*없))'
                      r'|(?:반영|정산|확인)(?:이|은|도)?\s*안\s*(?:돼|되|됩|됐)|미\s*정산|정산\s*(?:오류|누락)'
                      r'|0x[0-9a-fA-F]{12,}|해시(?!\s*(?:브라운|드))|(?<![\w-])(?:tx|hash)(?![\w-])'
+                     r'|(?:돈|크레딧|금액)(?:이|은|도|을)?[^.?!\n]{0,12}(?:빠져|빠졌|나갔|나간|출금|차감|인출)'
+                     r'|(?:주문|결제|입금|구매)\s*내역[^.?!\n]{0,8}(?:없|안\s*(?:보|떠|뜨))'
+                     r'|(?:입금|결제|송금)(?:했|은|를|가)[^.?!\n]{0,15}(?:내역|주문|확인)[^.?!\n]{0,8}(?:없|안)'
                      r'|(?:제가|내가|저는)[^.?!\n]{0,14}(?:게|거|것)\s*아[니닙]'
                      r'|(?:주문|결제|구매)(?:은|는|를|을|도)?[^.?!\n]{0,10}안\s*(?:했|한|시켰|샀)|안\s*(?:했|시켰|샀)는데', re.I)
 SALE_REPLY_TTL = 30 * 60          # pending-1240; replaced by the KST-day rule below (survey-1202), kept for reference
@@ -97,6 +100,7 @@ EARLY = 600                      # an ask up to this long before the event (op b
 SALES_TAIL = 4 << 20
 CHECKOUTS_TAIL = 8 << 20
 MSGS_TAIL = 8 << 20
+MSGS_TAIL_MAX = 64 << 20          # disputed() widens its read up to this to reach the start of DISPUTE_WINDOW
 SURVEY_TAIL = 4 << 20
 PENDING = 'logs/survey-pending.json'
 LOG = 'logs/survey.jsonl'
@@ -139,20 +143,52 @@ def is_dispute(text):
     return bool(DISPUTE.search(str(text or '')))
 
 
+def _recent_in(root, now):
+    """(in-messages of the last DISPUTE_WINDOW, True), or (None, False) when logs/messages.jsonl exists but cannot be read
+    back to the start of the window: then nobody may be surveyed (review: a read failure is not 'no dispute')."""
+    path = os.path.join(str(root), 'logs/messages.jsonl')
+    limit = MSGS_TAIL
+    while True:
+        try:
+            text, size = _tail_text(path, limit)
+        except FileNotFoundError:
+            return [], True
+        except OSError:
+            return None, False
+        rows = _parse_rows(text)
+        if size <= limit or (rows and _num(rows[0].get('ts')) < now - DISPUTE_WINDOW):
+            return [r for r in rows if r.get('dir') == 'in' and 0 <= now - _num(r.get('ts')) < DISPUTE_WINDOW], True
+        if limit >= MSGS_TAIL_MAX:
+            return None, False                          # the window starts before what we may read: unknown
+        limit *= 2
+
+
 def disputed(root, frm, task, said, now):
     """True while the customer is in a refund, payment-error or tx-hash dispute (12/05 ec9e1ea2): in this message, or in
-    a message of the same customer or conversation within DISPUTE_WINDOW. No survey line goes into such a reply."""
+    a message of the same customer or conversation within DISPUTE_WINDOW. No survey line goes into such a reply.
+    Unreadable history counts as a dispute."""
     if is_dispute(said):
         return True
     name, conv = customer_key(frm), conversation(task)
     if not name and not conv:
         return False
-    for r in _tail_rows(os.path.join(str(root), 'logs/messages.jsonl'), MSGS_TAIL):
-        if r.get('dir') != 'in' or not 0 <= now - _num(r.get('ts')) < DISPUTE_WINDOW or not is_dispute(r.get('text')):
+    rows, ok = _recent_in(root, now)
+    if not ok:
+        return True
+    for r in rows:
+        if not is_dispute(r.get('text')):
             continue
         if (name and customer_key(r.get('from')) == name) or (conv and r.get('task') and conversation(r['task']) == conv):
             return True
     return False
+
+
+def disputing_names(root, now):
+    """(customer keys with a dispute message within DISPUTE_WINDOW, True); (None, False) when unreadable (contact_book)."""
+    rows, ok = _recent_in(root, now)
+    if not ok:
+        return None, False
+    return {customer_key(r.get('from')) for r in rows if is_dispute(r.get('text'))} - {None}, True
 
 
 def conversation(task):
@@ -175,15 +211,7 @@ def _num(v, default=0.0):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
 
 
-def _tail_rows(path, limit):
-    try:
-        with open(path, 'rb') as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - limit))
-            text = f.read().decode('utf-8', 'replace')
-    except OSError:
-        return []
+def _parse_rows(text):
     out = []
     for line in text.splitlines():
         if not line.startswith('{'):
@@ -195,6 +223,21 @@ def _tail_rows(path, limit):
         if isinstance(r, dict):
             out.append(r)
     return out
+
+
+def _tail_text(path, limit):
+    with open(path, 'rb') as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - limit))
+        return f.read().decode('utf-8', 'replace'), size
+
+
+def _tail_rows(path, limit):
+    try:
+        return _parse_rows(_tail_text(path, limit)[0])
+    except OSError:
+        return []
 
 
 def _who_match(p, r):

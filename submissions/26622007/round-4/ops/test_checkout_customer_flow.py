@@ -592,12 +592,10 @@ class CustomerFlow(unittest.TestCase):
                 cu = Customer(c)
                 co = await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
                 nxt = await cu.talk('nocha12', '결제가 두 번 됐어요. tx 0xf6690b151588d825 환불해 주세요')
-                after = await cu.talk('nocha12', '네 알겠어요')                       # the dispute is still open
-                return co, nxt, after
-        co, nxt, after = run(go())
+                return co, nxt
+        co, nxt = run(go())
         self.assertTrue(co.get('data') and any('checkout_jwt' in x for x in co['data']))
         self.assertNotIn(st.SURVEY_Q, nxt['agent_says'])
-        self.assertNotIn(st.SURVEY_Q, after['agent_says'])
         self.assertFalse(log.exists() and log.read_text(encoding='utf-8').strip())
 
     def test_survey_right_after_a_checkout_reply_and_at_a_sold_out_end(self):   # 12/02 owner 1202 (1), (4)

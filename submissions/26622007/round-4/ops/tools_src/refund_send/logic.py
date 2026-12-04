@@ -110,11 +110,17 @@ def _refund_rows(path):
         return rows
 
 
+def _is_refund(row, own):
+    """refunds.jsonl holds only refunds: a damaged row that lost its purpose still counts there."""
+    return row.get('purpose') == 'refund' or (own and not row.get('purpose'))
+
+
 def refund_seen(kit, keys, tx):
     """A refund line (sent or only intended) naming any order id of the plan, or the same payment tx in any case."""
-    for r in _refund_rows(_p(kit, 'logs/refunds.jsonl')) + _refund_rows(_p(kit, 'logs/sends.jsonl')):
-        if r.get('purpose') == 'refund' and (str(r.get('order')) in keys or (tx and _norm(r.get('paid_tx')) == tx)):
-            return r
+    for own, name in ((True, 'logs/refunds.jsonl'), (False, 'logs/sends.jsonl')):
+        for r in _refund_rows(_p(kit, name)):
+            if _is_refund(r, own) and (str(r.get('order')) in keys or (tx and _norm(r.get('paid_tx')) == tx)):
+                return r
     return None
 
 

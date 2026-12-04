@@ -342,6 +342,28 @@ def _lines(path):
         return []
 
 
+def _refund_rows(path):
+    """Optional before the first transfer; corrupt or inaccessible is not empty."""
+    try:
+        f = open(path, encoding='utf-8')
+    except FileNotFoundError:
+        return []
+    with f:
+        rows = []
+        for line in f:
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError('refund journal row must be an object')
+                rows.append(row)
+        return rows
+
+
+def _is_refund(row, own):
+    """refunds.jsonl holds only refunds: a damaged row that lost its purpose still counts there."""
+    return row.get('purpose') == 'refund' or (own and not row.get('purpose'))
+
+
 def _log(kit, line):
     with open(_p(kit, LOG), 'a', encoding='utf-8') as f:
         f.write(json.dumps(line, ensure_ascii=False, separators=(',', ':')) + '\n')
@@ -1605,9 +1627,14 @@ def sent_open(kit, order, tx_hash):
 
 def settle_held(args, kit, order, jwt, cm, pm, hx, issued, tx_hash):
     """settle after the refunds lock is held (refunds_hold): the refund check, the market calls, the record."""
-    for r in _lines(_p(kit, 'logs/refunds.jsonl')) + _lines(_p(kit, 'logs/sends.jsonl')):
-        if r.get('purpose') == 'refund' and (str(r.get('order')) == order or
-                                             (tx_hash and str(r.get('paid_tx') or '').lower() == str(tx_hash).lower())):
+    try:
+        prior = [(own, r) for own, name in ((True, 'logs/refunds.jsonl'), (False, 'logs/sends.jsonl'))
+                 for r in _refund_rows(_p(kit, name))]
+    except (OSError, ValueError):                   # a torn or unreadable journal is not an empty one
+        return {'ok': False, 'retry': True, 'error': '이전 환불 내역을 확인하지 못해 정산하지 않습니다. 환불 기록을 확인한 뒤 다시 시도합니다'}
+    for own, r in prior:
+        if _is_refund(r, own) and (str(r.get('order')) == order or
+                                   (tx_hash and str(r.get('paid_tx') or '').lower() == str(tx_hash).lower())):
             return {'ok': False, 'error': '이 주문(결제)은 이미 환불했거나 환불 중입니다. 정산하지 않습니다'}
     base = {'ts': int(time.time()), 'order': order, 'unit': issued.get('unit'), 'digest_hex': hx,
             'price': issued.get('price'), 'tx_hash': tx_hash}
