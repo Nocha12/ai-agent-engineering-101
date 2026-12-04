@@ -47,6 +47,7 @@ import hashlib
 import json
 import math
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -377,12 +378,24 @@ def registered_key(kit, args):
     return (me or {}).get('pubkey')
 
 
-def sealed_settle(kit, args, order):
+def _shop_url(kit, args, timeout=5):
+    if kit.testing:
+        return args.get('_shop_url')
+    st, body = _http(kit, 'GET', '/api/shops', auth=False, timeout=timeout)
+    shops = (body or {}).get('shops') if isinstance(body, dict) else None
+    me = next((s for s in shops or [] if isinstance(s, dict) and s.get('name') == kit.name), None)
+    return me.get('url') if isinstance(me, dict) and isinstance(me.get('url'), str) else None
+
+
+def sealed_settle(kit, args, order, timeout=8):
     """Our settle row for this order if the market already has it (a settle whose answer was lost)."""
     if kit.testing:
+        by = args.get('_sealed_settles')
+        if isinstance(by, dict):
+            return by.get(order)
         return args.get('_sealed_settle')
     import urllib.parse
-    st, rows = _http(kit, 'GET', '/api/ledger/sealed?order=' + urllib.parse.quote(order))
+    st, rows = _http(kit, 'GET', '/api/ledger/sealed?order=' + urllib.parse.quote(order), timeout=timeout)
     if st == 200 and isinstance(rows, list):
         return next((dict(r.get('data') or {}, seq=r.get('seq')) for r in rows if r.get('kind') == 'settle'), None)
     if st in (403, 404):
@@ -616,25 +629,81 @@ def chain_paid(kit, args, digests, t0):
     return out
 
 
-def market_tail(kit, args, t0, now):
+# urllib timeouts are per socket operation, not whole-response deadlines.
+# Keep deadline-bound reads off the checkout thread, and cap stranded reads
+# across calls if a network peer keeps a response open.
+_LEDGER_READ_SLOT = threading.BoundedSemaphore(1)
+
+
+def _deadline_read(deadline, read):
+    if not _LEDGER_READ_SLOT.acquire(blocking=False):
+        raise RuntimeError('previous ledger read still running')
+    result, errors = [], []
+    done = threading.Event()
+
+    def work():
+        try:
+            result.append(read())
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            _LEDGER_READ_SLOT.release()
+            done.set()
+
+    try:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('ledger read out of time')
+        threading.Thread(target=work, daemon=True).start()
+    except BaseException:
+        _LEDGER_READ_SLOT.release()
+        raise
+    if not done.wait(max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
+        raise RuntimeError('ledger read out of time')
+    if errors:
+        raise errors[0]
+    return result[0]
+
+
+def _partial_ledger(cache):
+    rows = cache.get('rows_by_seq') or {}
+    return [rows[k] for k in sorted(rows, key=lambda x: (x is None, x or 0))] if rows else None
+
+
+def _market_tail_impl(kit, args, t0, now, budget=LEDGER_BUDGET, cache=None):
     """The market ledger's rows from before t0 to now. Raises when it cannot be read that far back."""
     if kit.testing:
         v = args.get('_ledger', [])
         if v is None:
             raise RuntimeError('ledger down (test)')
         return v
-    rows, t_end = {}, time.time() + LEDGER_BUDGET
+    if budget <= 0:
+        raise RuntimeError('ledger read out of time')
+    c = cache if isinstance(cache, dict) else {}
+    rows = dict(c.get('rows_by_seq') or {})
+    last_back = int(c.get('last_back') or 0)
+    if rows:
+        ts_vals = [float(r['ts']) for r in rows.values() if isinstance(r, dict) and type(r.get('ts')) in (int, float)]
+        if ts_vals and min(ts_vals) <= t0 - 10:
+            return [rows[k] for k in sorted(rows, key=lambda x: (x is None, x or 0))]
+    t_end = time.monotonic() + budget
     for back in (500, 1000, 1500, 2000):            # ?after=-N: the 500 rows from N rows before the head
-        left = t_end - time.time()
+        if back <= last_back:
+            continue
+        left = t_end - time.monotonic()
         if left <= 0:
-            raise RuntimeError('ledger read out of time')   # r2 M4: inside checkout_lock and the A2A wait
-        st, page = _http(kit, 'GET', f'/api/ledger?after=-{back}', auth=False, timeout=max(0.5, min(8, left)))
+            raise RuntimeError('ledger read out of time')
+        st, page = _deadline_read(t_end, lambda back=back, left=left:
+                                  _http(kit, 'GET', f'/api/ledger?after=-{back}', auth=False, timeout=min(8, left)))
         if st != 200 or not isinstance(page, list) or not page or not all(isinstance(r, dict) for r in page):
             raise RuntimeError(f'ledger unreadable ({st})')
         if back == 500 and not float(page[-1].get('ts') or 0) >= now - 3600:
             raise RuntimeError('ledger tail is not recent')   # not the tail (a changed API): never read as no order
         for r in page:
             rows[r.get('seq')] = r
+        last_back = back
+        if isinstance(cache, dict):
+            cache['rows_by_seq'] = rows
+            cache['last_back'] = last_back
         if float(page[0].get('ts') or 0) <= t0 - 10:
             break
     else:
@@ -642,53 +711,247 @@ def market_tail(kit, args, t0, now):
     return [rows[k] for k in sorted(rows, key=lambda x: (x is None, x or 0))]
 
 
-def payment_info(kit, args, rows, prior, now):
+def market_tail(kit, args, t0, now, budget=LEDGER_BUDGET):
+    return _market_tail_impl(kit, args, t0, now, budget=budget)
+
+
+_DEFAULT_MARKET_TAIL = market_tail
+
+
+def _fetch_market_tail(kit, args, t0, now, budget=LEDGER_BUDGET, cache=None):
+    if market_tail is _DEFAULT_MARKET_TAIL:
+        return _market_tail_impl(kit, args, t0, now, budget=budget, cache=cache)
+    if budget == LEDGER_BUDGET:
+        return market_tail(kit, args, t0, now)
+    return market_tail(kit, args, t0, now, budget=budget)
+
+
+SEALED_BUDGET = 5            # s: live settle check budget for paid checkouts not yet synced to sales.jsonl
+SEALED_CHECK_MAX = 8         # max /api/ledger/sealed lookups per payment_info call
+
+
+def _ledger_covered_ts(ledger, t0):
+    ts_vals = [float(r['ts']) for r in (ledger or []) if isinstance(r, dict) and type(r.get('ts')) in (int, float)]
+    return min(ts_vals) if ts_vals else float(t0)
+
+
+def _ledger_settled(kit, args, prior, paid, settled, owed, sent_tx, paid_hashes, t0, now, ledger_cache=None):
+    """12/04 5c7da619: when a paid checkout (or open settle_sent) is not yet in sales.jsonl (10-min cron lag),
+    verify against the live market ledger (unsealed settle rows and our shop's /api/ledger/sealed) so settled orders
+    are not reported as settle_pending: true. Never raises."""
+    need = [r for r in prior if str(r['digest_hex']) not in settled
+            and (sent_tx.get((str(r['digest_hex']), str(r.get('order'))))
+                 or (str(r['digest_hex']) in paid and str(r['digest_hex']) not in owed))]
+    if not need:
+        return
+    t_end = time.monotonic() + SEALED_BUDGET
+    seen_orders, checked = set(), 0
+
+    def match_settle(s, queried_order=None):
+        if not isinstance(s, dict):
+            return
+        s_tx = str(s.get('tx_hash') or '').lower()
+        s_order = str(s.get('order') or '')
+        if queried_order and s_order and s_order != queried_order:
+            return
+        s_order = s_order or queried_order or ''
+        for r in need:
+            d = str(r['digest_hex'])
+            if d in settled:
+                continue
+            o = str(r.get('order') or '')
+            bound = sent_tx.get((d, o), set())
+            known = paid_hashes.get(d, set())
+            # Digest-bound payments can settle on a different market order.
+            # A local attempt alone proves only the same order and transfer.
+            matched = (s_tx in known or (s_order == o and s_tx in bound)) if s_tx else (
+                s_order == o and bound == {''} and not known)
+            if matched:
+                settled.add(d)
+                if isinstance(s.get('tx_hash'), str) and s['tx_hash']:
+                    paid[d] = s['tx_hash']
+                else:
+                    paid.setdefault(d, None)
+
+    def all_done():
+        return all(str(r['digest_hex']) in settled for r in need)
+
+    def probe(cands):
+        nonlocal checked
+        for m_order in cands:
+            if all_done() or checked >= SEALED_CHECK_MAX or not m_order or m_order in seen_orders:
+                continue
+            left = t_end - time.monotonic()
+            if left <= 0:
+                return
+            seen_orders.add(m_order)
+            checked += 1
+            try:
+                read = lambda: sealed_settle(kit, args, m_order, timeout=min(4, left))
+                match_settle(read() if kit.testing else _deadline_read(t_end, read), m_order)
+            except Exception:
+                pass
+
+    probe([str(r.get('order') or '') for r in need if sent_tx.get((str(r['digest_hex']), str(r.get('order'))))])
+    if all_done():
+        return
+    cache = ledger_cache if isinstance(ledger_cache, dict) else {}
+    if cache.get('fetched') and (
+            cache.get('failed') or cache.get('rows') is None
+            or cache.get('covered_ts', 1e18) <= t0 - 5
+            or int(cache.get('last_back') or 0) >= 2000):
+        ledger = cache.get('rows')
+    else:
+        left = t_end - time.monotonic()
+        if left <= 0:
+            return
+        try:
+            ledger = _fetch_market_tail(kit, args, t0, now, budget=min(LEDGER_BUDGET, left), cache=cache)
+            cache.update(fetched=True, rows=ledger, covered_ts=_ledger_covered_ts(ledger, t0))
+        except Exception:
+            if cache.get('rows_by_seq'):
+                ledger = _partial_ledger(cache)
+                cache.update(fetched=True, failed=True, rows=ledger, covered_ts=_ledger_covered_ts(ledger, t0))
+            else:
+                cache.update(fetched=True, rows=None, covered_ts=t0)
+                return
+    if not isinstance(ledger, list):
+        return
+    sealed_rows = []
+    order_buyer = {}
+    for row in ledger:
+        if not isinstance(row, dict):
+            continue
+        dt = row.get('data') if isinstance(row.get('data'), dict) else None
+        if not dt:
+            continue
+        kind = row.get('kind')
+        if kind == 'order' and dt.get('order') and isinstance(dt.get('buyer'), str):
+            order_buyer[str(dt['order'])] = dt['buyer']
+        elif kind == 'settle':
+            r_ts = row.get('ts')
+            if type(r_ts) in (int, float) and r_ts < t0 - 5:
+                continue
+            if dt.get('sealed'):
+                if dt.get('order'):
+                    sealed_rows.append((str(dt['order']), dt.get('shop')))
+            else:
+                match_settle(dt)
+    if all_done() or not sealed_rows:
+        return
+    need_buyers = {r.get('buyer') for r in need if isinstance(r.get('buyer'), str) and r.get('buyer')}
+    buyer_cands = [o for o, _ in reversed(sealed_rows) if order_buyer.get(o) in need_buyers]
+    probe(buyer_cands)
+    left = t_end - time.monotonic()
+    if all_done() or checked >= SEALED_CHECK_MAX or left <= 0:
+        return
+    try:
+        read = lambda: _shop_url(kit, args, timeout=min(3, left))
+        my_url = read() if kit.testing else _deadline_read(t_end, read)
+    except Exception:
+        my_url = None
+    rest = [(o, shop) for o, shop in reversed(sealed_rows) if o not in seen_orders]
+    if my_url:
+        rest = [x for x in rest if x[1] == my_url] + [x for x in rest if x[1] != my_url]
+    probe([o for o, _ in rest])
+
+
+def payment_info(kit, args, rows, prior, now, *, local_only=False, ledger_cache=None):
     """The facts on the inquiry's earlier checkouts (prior, oldest first) for the model (see op create). Never raises:
     a read that fails is told (chain_read / market_read 'unavailable')."""
     t0 = min(r['ts'] for r in prior)
     digests = {str(r['digest_hex']) for r in prior}
-    by_order = {str(r.get('order')): str(r['digest_hex']) for r in prior}
-    paid, owed = {}, set()
+    # Consider issuance outside this reply's scope before accepting legacy order-only evidence.
+    issued_by_order = {}
+    for r in list(rows) + list(prior):
+        if r.get('event') == 'issued' and r.get('order') and r.get('digest_hex'):
+            issued_by_order.setdefault(str(r['order']), set()).add(str(r['digest_hex']))
+
+    def attributed_digest(order, digest=None):
+        issued = issued_by_order.get(str(order), set())
+        if digest:
+            return str(digest) if str(digest) in issued else None
+        return next(iter(issued)) if len(issued) == 1 else None
+
+    paid, owed, settled = {}, set(), set()
+    paid_hashes, unattributed = {}, set()
+
+    def remember(d, tx):
+        if isinstance(tx, str) and tx:
+            paid_hashes.setdefault(d, set()).add(tx.lower())
+        if d not in paid or not paid[d]:
+            paid[d] = tx
+
     for r in rows:                                   # a payment seen before (paid_seen), or one the market refused
-        if r.get('event') in ('paid_seen', 'unsettled') and str(r.get('digest_hex')) in digests:
-            paid.setdefault(str(r['digest_hex']), r.get('tx_hash'))
+        if r.get('event') in ('paid_seen', 'unsettled', 'settled') and str(r.get('digest_hex')) in digests:
+            remember(str(r['digest_hex']), r.get('tx_hash'))
+            if r.get('event') == 'settled':
+                settled.add(str(r['digest_hex']))
             if r.get('event') == 'unsettled' and r.get('post') is True:
                 owed.add(str(r['digest_hex']))       # review-v2 M2: refused by the market, a refund is owed
+    sales = args.get('_sales', []) if kit.testing else _lines('logs/sales.jsonl')
+    own_digests = {str(r['digest_hex']) for r in prior if r.get('holder') == str(args.get('inquiry_task') or '')}
+    for sale in sales:
+        if isinstance(sale, dict) and sale.get('sealed') is True and sale.get('checkout_digest_hex') in own_digests:
+            d = sale['checkout_digest_hex']
+            remember(d, sale.get('tx_hash'))
+            settled.add(d)
     pay_rows = args.get('_payments', []) if kit.testing else _lines('logs/payments.jsonl')
     for e in pay_rows:                               # the ledger's inflow scan (payment_ledger cron)
-        if isinstance(e, dict) and e.get('kind') == 'paid_unsettled' and str(e.get('checkout_order')) in by_order:
-            paid.setdefault(by_order[str(e['checkout_order'])], e.get('tx_hash'))
-    try:
-        found = chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW))
-        # review-v2 I3: the chain is read back PAY_SCAN_WINDOW only; an older checkout's payment is not seen there
-        chain = 'partial' if t0 < now - PAY_SCAN_WINDOW else 'ok'
-    except Exception:
+        if isinstance(e, dict) and e.get('kind') == 'paid_unsettled':
+            order, digest = e.get('checkout_order'), e.get('checkout_digest_hex')
+            d = attributed_digest(order, digest)
+            if d in digests:
+                remember(d, e.get('tx_hash'))
+            elif not digest and len(issued_by_order.get(str(order), ())) > 1:
+                # Keep historical payment evidence without attributing it to the wrong issuance.
+                unattributed.update(issued_by_order[str(order)] & digests)
+    if local_only:
         found, chain = [], 'unavailable'
+    else:
+        try:
+            found = chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW))
+            # review-v2 I3: the chain is read back PAY_SCAN_WINDOW only; an older checkout's payment is not seen there
+            chain = 'partial' if t0 < now - PAY_SCAN_WINDOW else 'ok'
+        except Exception:
+            found, chain = [], 'unavailable'
     by_digest = {str(r['digest_hex']): r for r in prior}
     for x in found:
         d = str(x['input'])
-        if d not in paid:                            # kept, so it still counts once it is past the window (I3)
-            paid[d] = x['tx']
+        new_hash = bool(x.get('tx')) and _n(x['tx']) not in paid_hashes.get(d, set())
+        remember(d, x.get('tx'))
+        if new_hash:                                  # persist each observed transfer once
             try:
                 _log(kit, {'event': 'paid_seen', 'ts': int(now), 'order': by_digest[d].get('order'),
                            'unit': by_digest[d].get('unit'), 'digest_hex': d, 'tx_hash': x['tx']})
             except Exception:
                 pass
     buyer, opened, market = args.get('buyer'), [], 'no_buyer'
+    cache = ledger_cache if isinstance(ledger_cache, dict) else {}
     if isinstance(buyer, str) and buyer:
         try:
-            opened = _open_orders(market_tail(kit, args, t0, now), buyer, t0, now)
+            ledger = _fetch_market_tail(kit, args, t0, now, cache=cache)
+            cache.update(fetched=True, rows=ledger, covered_ts=_ledger_covered_ts(ledger, t0))
+            opened = _open_orders(ledger, buyer, t0, now)
             market = 'ok'
         except Exception:
+            partial = _partial_ledger(cache)
+            cache.update(fetched=True, failed=True, rows=partial, covered_ts=_ledger_covered_ts(partial, t0))
             market = 'unavailable'
-    sent = {}
-    for r in rows:                                   # a settle POST with no market answer yet
-        o = str(r.get('order'))
-        if o in by_order:
-            if r.get('event') == 'settle_sent':
-                sent[o] = True
-            elif closes(r):
-                sent[o] = False
+    sent_tx = {}
+    for r in rows:                                   # independently track each order/transfer response
+        if r.get('event') != 'settle_sent' and not closes(r):
+            continue
+        o, tx = str(r.get('order')), _n(r.get('tx_hash'))
+        d = attributed_digest(o, r.get('digest_hex'))
+        if d not in digests:
+            continue
+        key = (d, o)
+        if r.get('event') == 'settle_sent':
+            sent_tx.setdefault(key, set()).add(tx)
+        elif key in sent_tx:
+            sent_tx[key].discard(tx)
+    _ledger_settled(kit, args, prior, paid, settled, owed, sent_tx, paid_hashes, t0, now, ledger_cache=cache)
     cks, holder = [], str(args.get('inquiry_task') or '')
     # review-v2 M5: the last one of each SKU; owner-1555: of this inquiry only (another task's is never resent)
     last_of = {r.get('sku'): r.get('digest_hex') for r in prior if r.get('holder') == holder}
@@ -697,12 +960,33 @@ def payment_info(kit, args, rows, prior, now):
         tx = paid.get(d)
         cks.append({'order': o, 'unit': r.get('unit'), 'price': r.get('price'), 'age_s': age, 'digest_hex': d,
                     'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None, 'refund_owed': d in owed,
-                    'settle_pending': sent.get(o) is True or (d in paid and d not in owed),
+                    'settle_pending': d not in settled and (bool(sent_tx.get((d, o))) or (d in paid and d not in owed)),
+                    'payment_unattributed': d in unattributed and d not in paid,
                     'resendable': last_of.get(r.get('sku')) == r.get('digest_hex') and d not in paid
-                    and age < RESEND_SPAN, 'same_inquiry': r.get('holder') == holder})
+                    and d not in unattributed and age < RESEND_SPAN, 'same_inquiry': r.get('holder') == holder})
     return {'checkouts': cks, 'chain_read': chain, 'market_read': market,
             'open_market_orders': [{'market_order': x['order'], 'age_s': int(now - x['ts']), 'until': x['expires']}
                                    for x in opened]}
+
+
+def payment_info_with_history(kit, args, rows, live, history, now):
+    # Local evidence can add confirmed payments and unattributed holds without another chain or name lookup.
+    no_buyer = {k: v for k, v in args.items() if k != 'buyer'}
+    if not live:
+        extra = payment_info(kit, no_buyer, rows, history, now)
+        for checkout in extra['checkouts']:
+            checkout['resendable'] = False
+        return extra
+    ledger_cache = {}
+    info = payment_info(kit, args, rows, live, now, ledger_cache=ledger_cache)
+    if history:
+        extra = payment_info(kit, no_buyer, rows, history, now, local_only=True, ledger_cache=ledger_cache)
+        for checkout in extra['checkouts']:
+            if checkout['paid'] or checkout['payment_unattributed']:
+                checkout['resendable'] = False
+                info['checkouts'].append(checkout)
+        info['checkouts'].sort(key=lambda c: -c['age_s'])
+    return info
 
 
 def already_paid(c):
@@ -725,18 +1009,32 @@ def status(args, kit):
         inv = inventory(kit, args)
     except Exception:
         inv = None
+    if inv is None or str(inv.get('wallet') or '').lower() != kit.address('shop').lower():
+        inv = None
+        buyer = None  # fail closed: claimed name must not broaden the inventory-unverified query
+        args = {k: v for k, v in args.items() if k != 'buyer'}
     unit = args.get('unit')
     x = unit_now(inv, unit) if unit and inv else None
     skus = [x.get('sku')] if x else []               # review-v2 M1: the unit's SKU, also one not issued here yet
     skus = skus or [r.get('sku') for r in mine if not unit or r.get('unit') == unit] or [r.get('sku') for r in mine]
     prior = []
-    for s in dict.fromkeys(skus):
-        prior += _prior_checkouts(rows, holder, s, now, inv, buyer)
+    scoped_skus = dict.fromkeys(skus)
+    for sku in scoped_skus:
+        prior += _prior_checkouts(rows, holder, sku, now, inv, buyer)
+    # Only this inquiry gets the added historical rows. A caller's claimed name is not proof of identity.
+    known = {r['digest_hex'] for r in prior}
+    historical = [r for r in mine if r.get('holder') == holder and r.get('sku') in scoped_skus
+                 and r.get('digest_hex') and r['digest_hex'] not in known
+                 and type(r.get('ts')) in (int, float) and 0 <= now - r['ts'] < REISSUE_SPAN]
     prior.sort(key=lambda r: r['ts'])
-    if not prior:
+    if not prior and not historical:
         return {'ok': True, 'payment_info': {'checkouts': [], 'open_market_orders': [], 'chain_read': None,
                                              'market_read': None}}
-    return {'ok': True, 'payment_info': payment_info(kit, args, rows, prior, now)}
+    info = payment_info_with_history(kit, args, rows, prior, historical, now)
+    if inv is None:
+        for checkout in info['checkouts']:
+            checkout['resendable'] = False
+    return {'ok': True, 'payment_info': info}
 
 
 def digest(jwt):
@@ -781,11 +1079,12 @@ def _hours_left(u, now):
         return None
 
 
-def free_alternatives(kit, inv, u, order, now, holder, endgame, rows):
+def free_alternatives(kit, inv, u, order, now, holder, endgame, rows, *, blocked_units=()):
     """Other units of the same SKU (any grade) in stock, not held by another inquiry, with their floors."""
     out, qs = [], quotes_load(_quotes_path(kit))
     for x in inv.get('units') or []:
-        if not isinstance(x, dict) or x.get('unit') == u.get('unit') or x.get('sku') != u.get('sku'):
+        if (not isinstance(x, dict) or x.get('unit') == u.get('unit') or x.get('sku') != u.get('sku')
+                or x.get('unit') in blocked_units):
             continue
         g = x.get('grade')
         if g not in ('A', 'B', 'C') or cert_grade(x.get('cert')) not in (None, g) or not unit_now(inv, x.get('unit')):
@@ -884,13 +1183,30 @@ def _create(args, kit, box):
     holder0 = str(holder) if holder else None
     rows0 = _lines(_p(kit, LOG)) if holder0 else []
     prior = _prior_checkouts(rows0, holder0, sku, now, inv, args.get('buyer')) if holder0 else []   # owner-1555: buyer too
-    paid_units = {}
-    if prior:                                        # W-20261201-1250: the facts for the model (op create)
-        info = payment_info(kit, args, rows0, prior, now)
+    # A completed local settlement is still payment evidence while the inventory catches up.
+    # Only add the requested unit's own inquiry; do not widen another inquiry's history by claimed name.
+    finished = {r.get('digest_hex') for r in rows0 if r.get('event') == 'settled'}
+    settled_prior = [r for r in rows0 if r.get('event') == 'issued' and holder0 and r.get('holder') == holder0
+              and r.get('sku') == sku and r.get('digest_hex') and r['digest_hex'] in finished
+              and type(r.get('ts')) in (int, float) and 0 <= now - r['ts'] < REISSUE_SPAN]
+    paid_units, uncertain_units = {}, set()
+
+    def payment_hold(unit):
+        if unit in paid_units:
+            return already_paid(paid_units[unit])
+        if unit in uncertain_units:
+            return {'ok': False, 'code': 'resend_unavailable', 'reason': 'payment_unattributed',
+                    'error': '어느 결제서에 입금됐는지 확인이 필요합니다. 확인할 때까지 결제서를 보내지 않습니다'}
+        return None
+
+    if prior or settled_prior:                         # facts for the model; live market checks retain their bounds
+        info = payment_info_with_history(kit, args, rows0, prior, settled_prior, now)
         box['info'] = info
         paid_units = {c['unit']: c for c in info['checkouts'] if c['paid']}
-        if unit_id in paid_units:                    # the one hard rule: this unit is paid already
-            return already_paid(paid_units[unit_id])
+        uncertain_units = {c['unit'] for c in info['checkouts'] if c['payment_unattributed']}
+        if (hold := payment_hold(unit_id)) is not None:
+            return hold
+    blocked_units = paid_units.keys() | uncertain_units
     if args.get('resend') is True:
         own = [r for r in prior if r.get('holder') == holder0]      # owner-1555: never another task's checkout
         again = resend(kit, args, rows0, own, u, unit_id, grade, price, warranty, task, now) if own else None
@@ -947,7 +1263,7 @@ def _create(args, kit, box):
             def fits_reg(x):
                 return isinstance(x, dict) and x.get('sku') == sku and x.get('grade') == grade \
                     and unit_now(inv, x.get('unit')) and cert_grade(x.get('cert')) in (None, grade) \
-                    and x.get('unit') not in paid_units and unit_cash(qs, x, now) is None \
+                    and x.get('unit') not in blocked_units and unit_cash(qs, x, now) is None \
                     and not _on_clear(x, shown, now) \
                     and floor_price(_cost(x.get('cost')), bool(args.get('endgame')), x, now) <= reg['price'] \
                     and not open_hold(kit, x.get('unit'), order, now)
@@ -971,7 +1287,7 @@ def _create(args, kit, box):
                        and x.get('sku') == sku and x.get('grade') == grade and unit_now(inv, x.get('unit'))
                        and cert_grade(x.get('cert')) in (None, grade) and unit_cash(qs, x, now) is None
                        and floor_price(_cost(x.get('cost')), bool(args.get('endgame')), x, now) <= price
-                       and not _on_clear(x, shown, now) and x.get('unit') not in paid_units   # review-v2 I1
+                       and not _on_clear(x, shown, now) and x.get('unit') not in blocked_units   # review-v2 I1
                        and not open_hold(kit, x.get('unit'), order, now, holder and str(holder))),
                       key=lambda x: (_short(x, now), _hours_left(x, now) is None, _hours_left(x, now) or 0,
                                      str(x.get('unit'))))          # under GOOD_MIN h left only when nothing else (r1 M1)
@@ -987,7 +1303,7 @@ def _create(args, kit, box):
                  for x in inv.get('units') or [] if isinstance(x, dict) and x.get('unit') != unit_id
                  and x.get('sku') == sku and x.get('grade') == grade and unit_now(inv, x.get('unit'))
                  and cert_grade(x.get('cert')) in (None, grade) and unit_cash(qs, x, now) is not None
-                 and unit_cash(qs, x, now) <= price][:4]
+                 and x.get('unit') not in blocked_units and unit_cash(qs, x, now) <= price][:4]
         if short:                                    # the cash-out price is for the units about to expire (review I1)
             return {'ok': False, 'code': 'cashout_unit', 'floor': low, 'cashout_units': short,
                     'error': '이 가격은 기한이 48시간 이하인 단위에만 됩니다. cashout_units의 단위로 다시 내거나, 이 단위는 floor 이상으로 냅니다'}
@@ -1018,7 +1334,7 @@ def _create(args, kit, box):
                  and (cert_grade(x.get('cert')) in (None, grade))
                  and price >= unit_floor(x, bool(args.get('endgame')), now, shown, unit_cash(qs, x, now))
                  and not (reg is not None and (unit_cash(qs, x, now) is not None or _on_clear(x, shown, now)))   # 1540 M5
-                 and x.get('unit') not in paid_units                                      # review-v2 I1
+                 and x.get('unit') not in blocked_units                                      # review-v2 I1
                  and not open_hold(kit, x.get('unit'), order, now, holder, rows)]
         # review floor-r2 I1: the shown price clears only the grade's cheapest unit now, so a stand-in is picked by the
         # price it is signed at (its clearance price, else the shown price, when the price was left out) clearing its
@@ -1036,7 +1352,8 @@ def _create(args, kit, box):
         alt = min(fit or cands, key=lambda x: (_short(x, now), _hours_left(x, now) is None, _hours_left(x, now) or 0,
                                                str(x.get('unit'))), default=None)
         if not alt:
-            alts = free_alternatives(kit, inv, u, order, now, holder, bool(args.get('endgame')), rows)
+            alts = free_alternatives(kit, inv, u, order, now, holder, bool(args.get('endgame')), rows,
+                                     blocked_units=blocked_units)
             return {'ok': False, 'code': 'unit_held',
                     'error': '이 단위는 다른 문의에 낸 결제서로 잠시(최대 5분) 잡혀 있고, 같은 품목·등급의 다른 단위는 이 가격으로 낼 수 없습니다. '
                              + ('alternatives의 단위를 그 하한가 이상으로 다시 제안할 수 있습니다' if alts
@@ -1055,8 +1372,8 @@ def _create(args, kit, box):
             cl = None
         if auto_clear:                               # that unit's clearance price, or the shown price when it has none
             price = cl['price'] if cl else (shown if shown is not None else price)
-    if unit_id in paid_units:                        # review-v2 I1: whatever unit it came to, never a paid one
-        return already_paid(paid_units[unit_id])
+    if (hold := payment_hold(unit_id)) is not None:   # re-check after all substitutions
+        return hold
     # review r1 C1: the held branch can sign another unit at the shown price, which now clears only the grade's cheapest
     # unit. The unit signed is never under its own floor: a price left out rises to it, a given one is refused.
     last = unit_floor(u, bool(args.get('endgame')), now, shown, cash)
