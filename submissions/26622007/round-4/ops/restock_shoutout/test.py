@@ -244,6 +244,21 @@ def test(run, kit):
         assert [(b['sku'], b['qty']) for b in d['buy']] == [('MILK', 1)], d          # 나씨 stopped, 다씨 never agreed
         r = run({'op': 'bought', 'customer': '다씨', 'sku': 'MILK', 'order': 'o1', '_sales': sales, '_now': t0}, kit)
         assert '좋은 점 하나랑 아쉬운 점' in r['survey_ask'] and '될까요' not in str(r), r
+        # 12/04 ec7754bc: declined without unit prefers said price over cheapest unit; switched grade/price is explicit
+        with open('logs/quotes.test.json', 'w', encoding='utf-8') as f:
+            json.dump({'Gee21123c|B': {'price': 10560, 'ts': t0, 'by': 'test'},
+                       'Gee21123c|C': {'price': 6581, 'ts': t0, 'by': 'test'}}, f)
+        kim_b = {'unit': 'u-kb', 'sku': 'Gee21123c', 'name': '배추김치 2kg', 'kind': 'food', 'grade': 'B',
+                 'cost': 7500, 'expires_at': t0 + 5 * 86400}
+        kim_c = {'unit': 'u-kc', 'sku': 'Gee21123c', 'name': '배추김치 2kg', 'kind': 'food', 'grade': 'C',
+                 'cost': 4500, 'expires_at': t0 + 36 * 3600}
+        dk = run({'op': 'declined', 'customer': '김치손님-0001', 'task': 't-kim1', 'sku': 'Gee21123c', 'price': 10560,
+                  'last_message': '2kg는 많아서 안 살게요', '_inventory': {'units': [kim_c, kim_b]}, '_now': t0}, kit)
+        assert dk['ok'] and dk['persuade'] and dk['item']['unit'] == 'u-kb' and not dk.get('switched'), dk
+        dk2 = run({'op': 'declined', 'customer': '김치손님-0002', 'task': 't-kim2', 'sku': 'Gee21123c', 'price': 10560,
+                   'last_message': '2kg는 많아서 안 살게요', '_inventory': {'units': [kim_c]}, '_now': t0}, kit)
+        assert dk2['ok'] and dk2['persuade'] and dk2['item']['unit'] == 'u-kc' and dk2.get('switched') is True, dk2
+        assert 'C등급' in dk2['say_hint'] and '6,581크레딧' in dk2['say_hint'], dk2
         return 'ok'
     finally:
         for f in ('shoutout.test.json', 'waitlist.test.json', 'logs/quotes.test.json', 'logs/survey.test.jsonl'):

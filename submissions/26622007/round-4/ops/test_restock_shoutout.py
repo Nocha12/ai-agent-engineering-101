@@ -1267,6 +1267,84 @@ class Live(unittest.TestCase):
         self.assertEqual([r['step'] for r in rows], ['reoffer', 'close', 'reoffer', 'reoffer', 'close', 'reoffer', 'sold'])
         self.assertEqual(rows[-1]['customer'], '산손님-0004')
 
+    def test_declined_without_unit_prefers_said_price_and_notes_grade_switch(self):
+        # 12/04 ec7754bc: B-grade 10,560 offered, declined without unit while C-grade 6,581 also in stock.
+        u = lambda i, g, c, days: {'unit': i, 'sku': 'Gee21123c', 'name': '배추김치 2kg', 'kind': 'food',
+                                   'grade': g, 'cost': c, 'expires_at': T0 + days * 86400}
+        b_unit = u('u-b1', 'B', 7500, 5.4)
+        c_unit = u('u-c1', 'C', 4500, 1.45)
+        a_unit = u('u-a1', 'A', 8000, 10.0)
+        self.quote('Gee21123c', 'A', 11200)
+        self.quote('Gee21123c', 'B', 10560)
+        self.quote('Gee21123c', 'C', 6581)
+        # 1) Exact price match when unit is omitted: keeps B-grade 10,560 instead of silently picking cheapest C-grade.
+        self.m.inv = {'units': [c_unit, b_unit], 'restock': {'open': False}}
+        d = self.call(op='declined', customer='장길자-4a19', task='ec7754bc', sku='Gee21123c', price=10560,
+                      last_message='2kg는 저희 둘이 먹기엔 많아서 이번에는 안 살게요.')
+        self.assertTrue(d['ok'] and d['persuade'], d)
+        self.assertEqual(d['item']['unit'], 'u-b1', d)
+        self.assertEqual(d['item']['grade'], 'B', d)
+        self.assertEqual(d['item']['price'], 10560, d)
+        self.assertEqual(d['item']['per_kg'], 5280, d)
+        self.assertFalse(d.get('switched'), d)
+        self.assertIn('5,280크레딧꼴', d['say_hint'])
+        self.assertNotIn('3,290', d['say_hint'])
+        # 2) Closest price when exact tier is sold out (A 11,200 vs C 6,581 for said 10,560): picks A and states switch.
+        self.m.inv = {'units': [c_unit, a_unit], 'restock': {'open': False}}
+        d2 = self.call(op='declined', customer='손님다-0002', task='t-near', sku='Gee21123c', price=10560,
+                       last_message='2kg는 많아서 안 살게요.')
+        self.assertTrue(d2['ok'] and d2['persuade'], d2)
+        self.assertEqual(d2['item']['unit'], 'u-a1', d2)
+        self.assertEqual(d2['item']['grade'], 'A', d2)
+        self.assertTrue(d2.get('switched'), d2)
+        self.assertIn('A등급', d2['say_hint'])
+        self.assertIn('11,200크레딧', d2['say_hint'])
+        # 3) Original B-grade sold out, only C-grade remains: states grade/price/date switch explicitly;
+        # without unit ID it avoids claiming sold-out, while with a named gone unit ID it states sold-out.
+        self.m.inv = {'units': [c_unit], 'restock': {'open': False}}
+        d3 = self.call(op='declined', customer='손님라-0003', task='t-onlyc', sku='Gee21123c', price=10560,
+                       last_message='2kg는 많아서 안 살게요.')
+        self.assertTrue(d3['ok'] and d3['persuade'], d3)
+        self.assertEqual(d3['item']['unit'], 'u-c1', d3)
+        self.assertTrue(d3.get('switched'), d3)
+        self.assertEqual(d3.get('switch_reason'), 'price_changed', d3)
+        self.assertIn('C등급', d3['say_hint'])
+        self.assertIn('6,581크레딧', d3['say_hint'])
+        self.assertIn(d3['item']['until'], d3['say_hint'])
+        self.assertNotIn('품절돼', d3['say_hint'])
+        d3b = self.call(op='declined', customer='손님사-0006', task='t-goneunit', sku='Gee21123c', unit='u-b1', price=10560,
+                        last_message='2kg는 많아서 안 살게요.')
+        self.assertTrue(d3b['ok'] and d3b['persuade'] and d3b.get('switched'), d3b)
+        self.assertEqual(d3b.get('switch_reason'), 'unit_gone', d3b)
+        self.assertIn('품절돼', d3b['say_hint'])
+        self.assertIn('C등급', d3b['say_hint'])
+        # 3c) Review r3 I3: named unit sold out and replacement C-grade happens to share the exact quoted price ->
+        # still marks switched=True / switch_reason='unit_gone' and states grade/expiry explicitly.
+        self.quote('Gee21123c', 'C', 10560)
+        d3c = self.call(op='declined', customer='손님아-0007', task='t-sameprice-gone', sku='Gee21123c', unit='u-b1', price=10560,
+                        last_message='2kg는 많아서 안 살게요.')
+        self.assertTrue(d3c['ok'] and d3c['persuade'] and d3c.get('switched'), d3c)
+        self.assertEqual(d3c.get('switch_reason'), 'unit_gone', d3c)
+        self.assertIn('품절돼', d3c['say_hint'])
+        self.assertIn('C등급', d3c['say_hint'])
+        self.assertIn(d3c['item']['until'], d3c['say_hint'])
+        self.quote('Gee21123c', 'C', 6581)
+        # 4) Switched unit with 'other' reason and no alternatives still closes cleanly (persuade=False).
+        d4 = self.call(op='declined', customer='손님마-0004', task='t-other', sku='Gee21123c', price=10560,
+                       last_message='그냥 안 살게요.')
+        self.assertTrue(d4['ok'] and not d4['persuade'], d4)
+        # 5) Review I5: switched unit with 'other' reason + an alternative still states the switched unit's grade/price.
+        alt_kim = {'unit': 'u-alt1', 'sku': 'Galtkim01', 'name': '배추김치 1kg', 'kind': 'food',
+                   'grade': 'B', 'cost': 4000, 'expires_at': T0 + 5 * 86400}
+        self.quote('Galtkim01', 'B', 5800)
+        self.m.inv = {'units': [c_unit, alt_kim], 'restock': {'open': False}}
+        d5 = self.call(op='declined', customer='손님바-0005', task='t-other-alt', sku='Gee21123c', price=10560,
+                       last_message='그냥 안 살게요.')
+        self.assertTrue(d5['ok'] and d5['persuade'] and d5.get('switched'), d5)
+        self.assertIn('C등급', d5['say_hint'])
+        self.assertIn('6,581크레딧', d5['say_hint'])
+        self.assertIn('대신 배추김치', d5['say_hint'])
+
 
 def dry_run():
     """Print what a restock of milk and rice would say, using the tool in test mode (nothing is posted)."""

@@ -1677,13 +1677,31 @@ def persuade_plan(kit, inv, sku, unit, said, reasons, now, past=()):
 
     mine = [u for u in live if u.get('sku') == sku]
     pick = next((u for u in mine if u.get('unit') == unit), None)
-    if pick is None and mine:                           # the unit said is gone or none was named: its cheapest unit
-        pick = min(mine, key=lambda u: (up(sku).get(u['unit'], ('', 1 << 60))[1], u['unit']))
+    exact_unit = pick is not None
+    if pick is None and mine:                           # prefer the quoted price tier before falling back to cheapest
+        uprices = up(sku)
+        if type(said) is int and said > 0:
+            def _pick_key(u):
+                p = uprices.get(u['unit'], (None, None))[1]
+                if type(p) is int:
+                    return (0, abs(p - said), -(_left_h(u, now) or 0.0), u['unit'])
+                return (1, 1 << 60, 0.0, u['unit'])
+            pick = min(mine, key=_pick_key)
+        else:
+            def _cheap_key(u):
+                p = uprices.get(u['unit'], (None, None))[1]
+                return (0, p, u['unit']) if type(p) is int else (1, 1 << 60, u['unit'])
+            pick = min(mine, key=_cheap_key)
     out = {'reasons': reasons, 'item': None, 'offer': None, 'alternatives': [], 'other': None}
     if pick is None:
         return out
     row = _unit_row(kit, inv, pick, up(sku), shown, now)
     out['item'] = row
+    if not exact_unit and (
+            bool(unit)
+            or (type(said) is int and said > 0 and type(row['price']) is int and row['price'] != said)):
+        out['switched'] = True
+        out['switch_reason'] = 'unit_gone' if unit else 'price_changed'
     if 'price' in reasons and type(row['price']) is int:
         try:
             pc = _checkout()
@@ -1760,6 +1778,14 @@ def persuade_hint(plan):
     if plan.get('other') and not plan.get('alternatives'):
         o = plan['other']
         says.append(f"지난번 사 가신 {o['name']}도 {o['grade']}등급 {o['price']:,}크레딧에 있어요.")
+    if plan.get('switched') and says:
+        if plan.get('switch_reason') == 'unit_gone':
+            lead, tail = '앞서 안내드린 단위는 품절돼 남은 ', ' 단위로 안내드려요.'
+        else:
+            lead, tail = '현재 안내 가능한 ', ' 기준으로 안내드려요.'
+        says.insert(0, f"{lead}{it['name']} {it['grade']}등급"
+                    + (f"({it['until']}까지)" if it.get('until') else '')
+                    + (f" {it['price']:,}크레딧" if type(it.get('price')) is int else '') + tail)
     return ' '.join(says) or None
 
 
