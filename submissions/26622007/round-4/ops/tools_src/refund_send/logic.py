@@ -445,6 +445,15 @@ def run(args, kit):
             base = {'purpose': 'refund', 'order': order, 'paid_tx': p2['tx_hash'], 'to': to, 'amount': amount, 'kind': p1['kind'],
                     'basis': p1.get('basis')}
             _write(kit, dict(base, ts=int(time.time()), nonce=nonce))
+            # The two intent appends can stall long enough for a newer stage 1 to invalidate without the lock: read the
+            # plan once more after them. Nothing is sent, and the intent line stays, so retries see an uncertain send
+            # (a person checks the chain) and never reuse the invalidated plan.
+            try:
+                journal.seek(0)
+                if _pair(journal, order, plan_id, paid_tx) != pair:
+                    return {'ok': False, 'error': '송금 직전에 1단계가 다시 실행돼 송금하지 않았습니다. 송금 의도 기록은 남았으니 체인에서 nonce를 확인한 뒤 사람이 처리합니다'}
+            except (OSError, ValueError):
+                return {'ok': False, 'error': '송금 직전 계획을 다시 읽지 못해 송금하지 않았습니다. 송금 의도 기록은 남았으니 체인에서 nonce를 확인한 뒤 사람이 처리합니다'}
             sent = kit.pay(to, amount * WEI, '0x', role='shop')     # still under the lock: one refund transfer at a time
             txid = sent if isinstance(sent, str) else str(sent)
             _write(kit, dict(base, ts=int(time.time()), tx_hash=txid))
