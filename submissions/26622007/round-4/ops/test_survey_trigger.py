@@ -307,7 +307,8 @@ class Reply(unittest.TestCase):
                                           first_no='G1'), text)
             self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't-b', '확인해 볼게요.' + st.SURVEY_Q, text,
                                             meta={'kind': '안 산', 'sku': 'G1'}, now=T0), text)
-        for text in ('두부 있어요?', '잘 받았어요 고마워요', '결제 오류 없이 잘 됐어요', '해시브라운 있어요?', '네 좋아요'):
+        for text in ('두부 있어요?', '잘 받았어요 고마워요', '결제 오류 없이 잘 됐어요', '해시브라운 있어요?', '네 좋아요',
+                     '결제 거절 없이 잘 끝났어요', '결제 실패 없이 완료됐어요'):
             self.pend({'ref': 'sale:oc', 'kind': '산', 'customer': '최씨-0004', 'conversation': 't-c', 'sku': 'G1', 'ts': T0 - 600})
             self.assertTrue(st.take_for_reply(self.d, FROM % '최씨-0004', 't-c', '네', text, T0, item_name=names), text)
             st._HELD.clear()

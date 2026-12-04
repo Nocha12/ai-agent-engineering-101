@@ -285,6 +285,9 @@ def run(coro):
 class CustomerFlow(unittest.TestCase):
     def setUp(self):                                        # 12/02: a checkout reply then a reply asks the survey once a
         self.tearDown()                                     # day; each test starts without an earlier test's ask
+        m = ROOT / 'logs' / 'messages.jsonl'                # 12/05: and without an earlier test's dispute (disputed())
+        if m.exists():
+            m.write_text('', encoding='utf-8')
 
     def tearDown(self):
         p = ROOT / 'logs' / 'survey.jsonl'
@@ -579,6 +582,23 @@ class CustomerFlow(unittest.TestCase):
             for f in (pend, log):
                 if f.exists():
                     f.unlink()
+
+    def test_no_survey_in_the_reply_to_a_refund_complaint_after_a_checkout_reply(self):   # 12/05 ec9e1ea2
+        import survey_trigger as st
+        log = ROOT / 'logs' / 'survey.jsonl'
+
+        async def go():
+            async with self.client() as c:
+                cu = Customer(c)
+                co = await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
+                nxt = await cu.talk('nocha12', '결제가 두 번 됐어요. tx 0xf6690b151588d825 환불해 주세요')
+                after = await cu.talk('nocha12', '네 알겠어요')                       # the dispute is still open
+                return co, nxt, after
+        co, nxt, after = run(go())
+        self.assertTrue(co.get('data') and any('checkout_jwt' in x for x in co['data']))
+        self.assertNotIn(st.SURVEY_Q, nxt['agent_says'])
+        self.assertNotIn(st.SURVEY_Q, after['agent_says'])
+        self.assertFalse(log.exists() and log.read_text(encoding='utf-8').strip())
 
     def test_survey_right_after_a_checkout_reply_and_at_a_sold_out_end(self):   # 12/02 owner 1202 (1), (4)
         import survey_trigger as st
