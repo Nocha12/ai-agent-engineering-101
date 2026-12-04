@@ -451,7 +451,7 @@ def run(args, kit):
             try:
                 journal.seek(0)
                 if _pair(journal, order, plan_id, paid_tx) != pair:
-                    return {'ok': False, 'error': '송금 직전에 1단계가 다시 실행돼 송금하지 않았습니다. 송금 의도 기록은 남았으니 체인에서 nonce를 확인한 뒤 사람이 처리합니다'}
+                    return {'ok': False, 'error': '송금 직전에 계획이 바뀌었거나 만료돼 송금하지 않았습니다. 송금 의도 기록은 남았으니 체인에서 nonce를 확인한 뒤 사람이 처리합니다'}
             except (OSError, ValueError):
                 return {'ok': False, 'error': '송금 직전 계획을 다시 읽지 못해 송금하지 않았습니다. 송금 의도 기록은 남았으니 체인에서 nonce를 확인한 뒤 사람이 처리합니다'}
             sent = kit.pay(to, amount * WEI, '0x', role='shop')     # still under the lock: one refund transfer at a time
