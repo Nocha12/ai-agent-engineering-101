@@ -342,8 +342,9 @@ def _lines(path):
         return []
 
 
-def _refund_rows(path):
-    """Optional before the first transfer; corrupt or inaccessible is not empty."""
+def _refund_rows(path, own):
+    """Optional before the first transfer; corrupt, inaccessible or semantically damaged is not empty.
+    own: the refunds.jsonl journal (every row there is a refund and must name an order or a payment)."""
     try:
         f = open(path, encoding='utf-8')
     except FileNotFoundError:
@@ -355,13 +356,15 @@ def _refund_rows(path):
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError('refund journal row must be an object')
+                if (own or row.get('purpose') == 'refund') and not (row.get('order') or row.get('paid_tx')):
+                    raise ValueError('refund journal row names neither an order nor a payment')
                 rows.append(row)
         return rows
 
 
 def _is_refund(row, own):
-    """refunds.jsonl holds only refunds: a damaged row that lost its purpose still counts there."""
-    return row.get('purpose') == 'refund' or (own and not row.get('purpose'))
+    """A supply send is the only row that is not a refund; a damaged row (no or odd purpose) naming our order counts."""
+    return own or row.get('purpose') != 'supply'
 
 
 def _log(kit, line):
@@ -1629,7 +1632,7 @@ def settle_held(args, kit, order, jwt, cm, pm, hx, issued, tx_hash):
     """settle after the refunds lock is held (refunds_hold): the refund check, the market calls, the record."""
     try:
         prior = [(own, r) for own, name in ((True, 'logs/refunds.jsonl'), (False, 'logs/sends.jsonl'))
-                 for r in _refund_rows(_p(kit, name))]
+                 for r in _refund_rows(_p(kit, name), own)]
     except (OSError, ValueError):                   # a torn or unreadable journal is not an empty one
         return {'ok': False, 'retry': True, 'error': '이전 환불 내역을 확인하지 못해 정산하지 않습니다. 환불 기록을 확인한 뒤 다시 시도합니다'}
     for own, r in prior:

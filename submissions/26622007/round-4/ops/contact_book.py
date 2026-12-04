@@ -415,6 +415,11 @@ class Book:
                             state['sent'][key] = {'ts': now, 'status': 'skipped: asked today'}
                             write_json(str(self.state_path), state)
                             continue
+                        dnames, dok = _st.disputing_names(self.dir, self.clock()) if hasattr(_st, 'disputing_names') else (set(), True)
+                        if not dok or name in dnames:             # 12/05: a dispute may have come in while we were sending
+                            state['sent'][key] = {'ts': now, 'status': 'skipped: dispute'}
+                            write_json(str(self.state_path), state)
+                            continue
                         self._survey_write({'ts': int(now), 'status': 'asked', 'customer': name, 'conversation': None,
                                             'kind': sv[1], 'sku': None, 'item': None, 'channel': 'a2a', **extra})
                 else:                                                  # the ask row first: counted even if the send dies

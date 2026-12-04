@@ -583,19 +583,21 @@ class CustomerFlow(unittest.TestCase):
                 if f.exists():
                     f.unlink()
 
-    def test_no_survey_in_the_reply_to_a_refund_complaint_after_a_checkout_reply(self):   # 12/05 ec9e1ea2
+    def test_no_survey_in_the_reply_to_a_refund_complaint_or_after_one_in_the_conversation(self):   # 12/05 ec9e1ea2
         import survey_trigger as st
         log = ROOT / 'logs' / 'survey.jsonl'
 
         async def go():
             async with self.client() as c:
                 cu = Customer(c)
-                co = await cu.talk('nocha12', '배추김치 2kg 결제서 주세요', new_conversation=True)
-                nxt = await cu.talk('nocha12', '결제가 두 번 됐어요. tx 0xf6690b151588d825 환불해 주세요')
-                return co, nxt
-        co, nxt = run(go())
+                first = await cu.talk('nocha12', '결제가 두 번 됐어요. tx 0xf6690b151588d825 환불해 주세요', new_conversation=True)
+                co = await cu.talk('nocha12', '배추김치 2kg 결제서 주세요')
+                nxt = await cu.talk('nocha12', '고마워요, 잠깐 생각해 볼게요')   # the control test below asks here, no dispute
+                return first, co, nxt
+        first, co, nxt = run(go())
         self.assertTrue(co.get('data') and any('checkout_jwt' in x for x in co['data']))
-        self.assertNotIn(st.SURVEY_Q, nxt['agent_says'])
+        self.assertNotIn(st.SURVEY_Q, first['agent_says'])                       # the complaint's own reply
+        self.assertNotIn(st.SURVEY_Q, nxt['agent_says'])                         # the dispute is still open in this conversation
         self.assertFalse(log.exists() and log.read_text(encoding='utf-8').strip())
 
     def test_survey_right_after_a_checkout_reply_and_at_a_sold_out_end(self):   # 12/02 owner 1202 (1), (4)

@@ -58,8 +58,9 @@ def refund_amount(amount, shop_fee):
     return amount - shop_fee if REFUND_BASIS == 'net' else amount
 
 
-def _refund_rows(path):
-    """Optional before the first transfer; corrupt or inaccessible is not empty."""
+def _refund_rows(path, own):
+    """Optional before the first transfer; corrupt, inaccessible or semantically damaged is not empty.
+    own: the refunds.jsonl journal (every row there is a refund and must name an order or a payment)."""
     try:
         f = open(path, encoding='utf-8')
     except FileNotFoundError:
@@ -71,20 +72,22 @@ def _refund_rows(path):
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError('refund journal row must be an object')
+                if (own or row.get('purpose') == 'refund') and not (row.get('order') or row.get('paid_tx')):
+                    raise ValueError('refund journal row names neither an order nor a payment')
                 rows.append(row)
         return rows
 
 
 def _is_refund(row, own):
-    """refunds.jsonl holds only refunds: a damaged row that lost its purpose still counts there."""
-    return row.get('purpose') == 'refund' or (own and not row.get('purpose'))
+    """A supply send is the only row that is not a refund; a damaged row (no or odd purpose) naming our order counts."""
+    return own or row.get('purpose') != 'supply'
 
 
 def already(kit, order, paid_tx=None):
     """A refund line (sent or only intended) for this order, or for the same payment under another order id.
     A journal that cannot be read raises: the caller hands the case to the operator instead of calling it clean."""
     for own, name in ((True, 'logs/refunds.jsonl'), (False, 'logs/sends.jsonl')):
-        for r in _refund_rows(_p(kit, name)):
+        for r in _refund_rows(_p(kit, name), own):
             if _is_refund(r, own) and (str(r.get('order')) == order or
                                        (paid_tx and str(r.get('paid_tx') or '').lower() == str(paid_tx).lower())):
                 return r
@@ -222,7 +225,7 @@ def _norm(value):
     return str(value or '').strip().lower()
 
 
-def _flock(f, seconds=15.0):
+def _flock(f, seconds=120.0):
     """Exclusive lock on the plan journal, waiting up to `seconds`; BlockingIOError (an OSError) after that."""
     end = time.monotonic() + seconds
     while True:

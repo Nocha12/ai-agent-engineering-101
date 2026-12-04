@@ -93,8 +93,9 @@ def _candidate_keys(kit, args, p1, tx):
     }
 
 
-def _refund_rows(path):
-    """Optional before the first transfer; corrupt or inaccessible is not empty."""
+def _refund_rows(path, own):
+    """Optional before the first transfer; corrupt, inaccessible or semantically damaged is not empty.
+    own: the refunds.jsonl journal (every row there is a refund and must name an order or a payment)."""
     try:
         f = open(path, encoding='utf-8')
     except FileNotFoundError:
@@ -106,19 +107,21 @@ def _refund_rows(path):
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError('refund journal row must be an object')
+                if (own or row.get('purpose') == 'refund') and not (row.get('order') or row.get('paid_tx')):
+                    raise ValueError('refund journal row names neither an order nor a payment')
                 rows.append(row)
         return rows
 
 
 def _is_refund(row, own):
-    """refunds.jsonl holds only refunds: a damaged row that lost its purpose still counts there."""
-    return row.get('purpose') == 'refund' or (own and not row.get('purpose'))
+    """A supply send is the only row that is not a refund; a damaged row (no or odd purpose) naming our order counts."""
+    return own or row.get('purpose') != 'supply'
 
 
 def refund_seen(kit, keys, tx):
     """A refund line (sent or only intended) naming any order id of the plan, or the same payment tx in any case."""
     for own, name in ((True, 'logs/refunds.jsonl'), (False, 'logs/sends.jsonl')):
-        for r in _refund_rows(_p(kit, name)):
+        for r in _refund_rows(_p(kit, name), own):
             if _is_refund(r, own) and (str(r.get('order')) in keys or (tx and _norm(r.get('paid_tx')) == tx)):
                 return r
     return None
