@@ -25,7 +25,7 @@ def w(*names):
 TOOLS = {
     'refund_check_order': (
         '환불 1단계(읽기): 우리 주문인지, 보증 안 고장인지, 아직 환불 안 했는지 장부로 확인합니다. 결제는 됐는데 정산이 안 된 주문도 찾습니다. '
-        '금액은 가게 실수령액(정산액 - 판매 수수료). args {order}. 다음은 refund_check_payer.',
+        '금액은 가게 실수령액(정산액 - 판매 수수료). args {order, tx_hash?}. 송금이 여러 건이면 환불할 송금의 해시를 지정합니다. 다음은 refund_check_payer.',
         {'network': [MARKET], 'write': w('logs/refund-plans.jsonl') + ['logs/refunds.test.jsonl'],   # the test's fixture
          'identity': ['shop'], 'timeout': 60}),
     'refund_check_payer': (

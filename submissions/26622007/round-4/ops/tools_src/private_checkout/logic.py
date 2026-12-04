@@ -403,21 +403,21 @@ def sealed_settle(kit, args, order, timeout=8):
     raise RuntimeError(f'sealed ledger unreadable ({st})')
 
 
-def _record_sale(kit, rec, ledger, base, *, recovered=False):
+def _record_sale(kit, rec, ledger, base):
     sale = {k: rec.get(k) for k in ('order', 'amount', 'shop_fee', 'tx_hash', 'warranty_hours')}
     sale.update(ts=int(time.time()), ledger=ledger)
     path = _p(kit, 'logs/sales.jsonl')
     with open(path, 'a', encoding='utf-8') as f:
         # Serialize settlement writers here; a legacy sale prevents another count, not a verified binding.
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        if not recovered or not any(str(s.get('order')) == base['order'] for s in _lines(path)):
+        if not any(str(s.get('order')) == base['order'] for s in _lines(path)):
             f.write(json.dumps(sale, separators=(',', ':')) + '\n')
             f.flush()
-        if not recovered or not any(_settlement_bound(row)
-                                    and str(row.get('order')) == base['order']
-                                    and row['digest_hex'] == base['digest_hex']
-                                    and _n(row.get('tx_hash')) == _n(base['tx_hash'])
-                                    for row in _lines(_p(kit, LOG))):
+        if not any(_settlement_bound(row)
+                   and str(row.get('order')) == base['order']
+                   and row['digest_hex'] == base['digest_hex']
+                   and _n(row.get('tx_hash')) == _n(base['tx_hash'])
+                   for row in _lines(_p(kit, LOG))):
             _log(kit, dict(base, event='settled', ledger=ledger))
     return sale
 
@@ -1618,7 +1618,7 @@ def settle_held(args, kit, order, jwt, cm, pm, hx, issued, tx_hash):
                 or paid_us(kit, args, market_tx, hx) is not True):
             return {'ok': False, 'retry': True, 'error': '이 결제서와 정산 기록이 일치하는지 확인이 필요합니다'}
         base['settlement_bound'] = True
-        _record_sale(kit, done, done.get('seq'), base, recovered=True)
+        _record_sale(kit, done, done.get('seq'), base)
         return {'ok': True, 'settled': True, 'note': '이미 정산된 주문입니다', 'sale': {k: done.get(k) for k in ('order', 'amount', 'tx_hash')}}
     if not unit_now(inventory(kit, args), issued.get('unit')):
         if sent_open(kit, order, tx_hash):

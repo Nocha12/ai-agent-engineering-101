@@ -617,6 +617,34 @@ def test(run, kit):
         assert [(b['order'], b['digest_hex'], b['tx_hash']) for b in bound] == [
             (s['order'], logic_digest(s['checkout_jwt']), recovered_tx)], bound
         assert open(FILES[1]).read() == sale_before
+        # An initial response arrives after a recovery has already written the same settlement.
+        # Use both real call paths, forcing the recovery to run in the mocked market POST.
+        with open(FILES[1], 'w'):
+            pass
+        with open(FILES[0], 'r') as f:
+            checkout_before = [line for line in f if '"settlement_bound":true' not in line]
+        with open(FILES[0], 'w') as f:
+            f.writelines(checkout_before)
+        g = run.__globals__
+        original_call = g['settle_call']
+        receipt = {'order': s['order'], 'tx_hash': recovered_tx, 'amount': 18000}
+
+        def delayed_reply(kit_, args_, body_):
+            assert run(recovery, kit_)['settled']
+            return 200, {'settled': True, 'mandate_receipt': receipt, 'ledger': 42}
+
+        try:
+            g['settle_call'] = delayed_reply
+            first = run(dict(s, _inventory={'wallet': shop, 'units': [{'unit': 'u-t1'}]}), kit)
+            assert first['settled'], first
+        finally:
+            g['settle_call'] = original_call
+        with open(FILES[1]) as f:
+            assert [json.loads(line)['order'] for line in f] == [s['order']], 'duplicate sale'
+        with open(FILES[0]) as f:
+            bound = [json.loads(line) for line in f if '"settlement_bound":true' in line]
+        assert [(b['order'], b['digest_hex'], b['tx_hash']) for b in bound] == [
+            (s['order'], logic_digest(s['checkout_jwt']), recovered_tx)], bound
         # W-20261201-1250 (12/1 12:19 김경열-9143 2,159): the customer paid checkout 62e52c37 (tx mined 12:19:13, market
         # order open), said "오류" at 12:19:21, and the agent issued -2 for the same unit at 12:19:34; both were paid.
         # 대표님 12:54: the model decides with payment_info; the shop refuses only a new checkout for a paid unit.

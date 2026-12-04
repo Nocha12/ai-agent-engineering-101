@@ -1,6 +1,6 @@
 """refund_check_order - refund stage 1 of 3 (read only): is this order ours, broken in warranty, and not refunded yet?
 
-args {order}. Reads the market's ledger (sealed entry for our sealed sales, the public rows otherwise) and our own
+args {order, tx_hash?}. Reads the market's ledger (sealed entry for our sealed sales, the public rows otherwise) and our own
 logs; writes one stage-1 line to logs/refund-plans.jsonl. Two cases:
   settled   our settle + a broken row for the same order, hours_after_sale <= warranty_hours
   unsettled the customer paid us on chain but /api/settle refused (our private_checkout logged it in logs/checkouts.jsonl)
@@ -188,6 +188,44 @@ def owed_plan(kit, args, order, log):
             'amount': int(amount), 'payer': payer, 'checkout_order': ck, 'market_order': e.get('order')}, None
 
 
+PAYMENT_EVENTS = ('paid_seen', 'unsettled', 'settled', 'settle_sent')
+
+
+def _norm(value):
+    return str(value or '').strip().lower()
+
+
+def _operator_review():
+    return {'ok': False, 'operator_review': True,
+            'error': '이 주문에서 어떤 송금을 환불해야 할지 확인하지 못했습니다. 운영자가 확인해야 합니다.'}
+
+
+def _matches_issuance(log, order, tx, digest):
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        return False
+    issuers = {str(r.get('order')) for r in log if r.get('event') == 'issued'
+               and _norm(r.get('digest_hex')) == digest}
+    return issuers == {order} and all(
+        str(r.get('order')) == order and _norm(r.get('digest_hex')) == digest
+        for r in log if _norm(r.get('tx_hash')) == tx
+        and (r.get('event') in PAYMENT_EVENTS or r.get('event') == 'issued')
+    )
+
+
+def _open_settle(rows, tx):
+    pending = False
+    for r in rows:
+        if _norm(r.get('tx_hash')) != tx:
+            continue
+        event = r.get('event')
+        if event == 'settle_sent':
+            pending = True
+        elif event == 'settled' or (event in ('unsettled', 'refused') and r.get('post') is True
+                                   and not r.get('settled_before')):
+            pending = False
+    return pending
+
+
 def run(args, kit):
     order = str(args.get('order') or '').strip()
     if not order:
@@ -209,7 +247,25 @@ def run(args, kit):
     else:
         return {'ok': False, 'error': f'봉인 장부를 읽지 못했습니다({st}); 나중에 다시 확인합니다'}
 
+    log = _lines('logs/checkouts.jsonl') if not kit.testing else args.get('_checkouts') or []
+    sales = _lines('logs/sales.jsonl') if not kit.testing else args.get('_sales') or []
+    payments = _lines('logs/payments.jsonl') if not kit.testing else args.get('_payments') or []
+    order_rows = [r for r in log if str(r.get('order')) == order]
+    evidence = [r for r in order_rows if r.get('event') in PAYMENT_EVENTS]
+    evidence += [r for r in sales if str(r.get('order')) == order and r.get('tx_hash')]
+    evidence += [r for r in payments if r.get('kind') == 'paid_unsettled'
+                 and order in {str(k) for k in (r.get('order'), r.get('checkout_order')) if k}]
     if settle:
+        evidence.append(settle)
+    hashes = {_norm(r.get('tx_hash')) for r in evidence}
+    selected = _norm(args.get('tx_hash'))
+    explicit = 'tx_hash' in args
+    if explicit and (not re.fullmatch(r'0x[0-9a-f]{64}', selected) or selected not in hashes):
+        return _operator_review()
+    if (len(hashes) > 1 and not explicit) or ('' in hashes and explicit):
+        return _operator_review()
+
+    if settle and (not explicit or selected == _norm(settle.get('tx_hash'))):
         amount, fee, wh = _num(settle.get('amount')), _num(settle.get('shop_fee')), _num(settle.get('warranty_hours'))
         if fee is None and amount is not None:
             fee = int(amount) // 100 + 210          # the market's shop fee; stage 2 checks the net against the chain
@@ -223,22 +279,40 @@ def run(args, kit):
         plan = {'kind': 'settled', 'source': source, 'tx_hash': settle['tx_hash'], 'gross': amount, 'shop_fee': fee,
                 'amount': refund_amount(amount, fee), 'warranty_hours': wh, 'hours_after_sale': hours}
     else:
-        log = _lines('logs/checkouts.jsonl') if not kit.testing else args.get('_checkouts') or []
-        miss = next((r for r in reversed(log) if r.get('event') == 'unsettled' and str(r.get('order')) == order), None)
+        miss = next((r for r in reversed(order_rows) if r.get('event') == 'unsettled'
+                     and (not explicit or _norm(r.get('tx_hash')) == selected)), None)
         if not miss:
+            if settle:
+                return _operator_review()
             plan, err = owed_plan(kit, args, order, log)
+            if explicit and (err or _norm(plan['tx_hash']) != selected):
+                return _operator_review()
             if err:
                 return {'ok': False, 'error': err}
         else:
-            if not miss.get('tx_hash') or not miss.get('digest_hex'):
+            tx, digest = _norm(miss.get('tx_hash')), _norm(miss.get('digest_hex'))
+            if not re.fullmatch(r'0x[0-9a-f]{64}', tx) or not digest:
+                if explicit:
+                    return _operator_review()
                 return {'ok': False, 'error': '정산 실패 기록에 결제 tx나 결제서 해시가 없습니다'}
-            sales = _lines('logs/sales.jsonl') if not kit.testing else args.get('_sales') or []
-            if any(s.get('tx_hash') == miss['tx_hash'] or str(s.get('order')) == order for s in sales):
+            # A distinct market settlement does not prove this selected transfer was used.
+            settled_tx = _norm(settle.get('tx_hash')) if settle else ''
+            used = any(_norm(r.get('tx_hash')) == tx or
+                       (str(r.get('order')) == order
+                        and (not settled_tx or _norm(r.get('tx_hash')) != settled_tx)) for r in sales)
+            used = used or any(r.get('event') == 'settled' and _norm(r.get('tx_hash')) == tx for r in log)
+            other_order = any(_norm(r.get('tx_hash')) == tx and str(r.get('order')) != order for r in log
+                              if r.get('event') in PAYMENT_EVENTS or r.get('event') == 'issued')
+            if explicit and (used or other_order or not _matches_issuance(log, order, tx, digest)
+                             or _open_settle(order_rows, tx)
+                             or any(r.get('kind') in ('sale', 'grant') and
+                                    tx in (_norm(r.get('tx_hash')), _norm(r.get('corrected_tx'))) for r in payments)):
+                return _operator_review()
+            if used:
                 return {'ok': False, 'error': '이 결제는 정산된 판매에 쓰였습니다. 정산 실패 환불 대상이 아닙니다'}
-            if any(r.get('tx_hash') == miss['tx_hash'] and str(r.get('order')) != order for r in log
-                   if r.get('event') in ('unsettled', 'settled', 'issued')):
+            if other_order:
                 return {'ok': False, 'error': '이 결제는 다른 주문 번호에도 기록되어 있습니다. 사람이 확인해야 합니다'}
-            plan = {'kind': 'unsettled', 'source': 'checkouts', 'tx_hash': miss['tx_hash'], 'digest_hex': miss['digest_hex'],
+            plan = {'kind': 'unsettled', 'source': 'checkouts', 'tx_hash': tx, 'digest_hex': digest,
                     'gross': _num(miss.get('price')), 'shop_fee': _num(miss.get('shop_fee')), 'amount': None}
     done = already(kit, order, plan['tx_hash'])
     if done:

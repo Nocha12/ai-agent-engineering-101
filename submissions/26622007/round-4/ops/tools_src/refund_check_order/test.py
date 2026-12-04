@@ -30,6 +30,32 @@ def test(run, kit):
                  'tx_hash': miss['tx_hash'], 'amount': 4740.0, 'payer': '0x' + '1' * 40, 'checkout_order': 't-o2'}]}, kit)
         assert r['ok'] and r['plan']['kind'] == 'unsettled' and set(r['plan']) == {
             'kind', 'source', 'tx_hash', 'digest_hex', 'gross', 'shop_fee', 'amount', 'stage', 'order', 'ts', 'basis'}, r
+        # A warranty sale and a distinct declined transfer share the checkout order.
+        dup = dict(miss, order='t-o1', post=True)
+        ck = dict(dup, event='issued', tx_hash=None)
+        mixed = {'order': 't-o1', '_sealed': [settle, broken], '_checkouts': [ck, dup],
+                 '_sales': [{'order': 't-o1', 'tx_hash': tx}]}
+        with open('logs/refund-plans.test.jsonl') as f:
+            prior_plans = f.read()
+        for args in (
+            mixed,
+            dict(mixed, tx_hash='0x' + 'f' * 64),
+            dict(mixed, tx_hash=dup['tx_hash'], _checkouts=[dict(ck, digest_hex='ff' * 32), dup]),
+            dict(mixed, tx_hash=dup['tx_hash'], _checkouts=[ck, dup, dict(ck, order='reused')]),
+            dict(mixed, tx_hash=dup['tx_hash'], _sales=mixed['_sales'] + [{'order': 'other', 'tx_hash': dup['tx_hash']}]),
+            dict(mixed, tx_hash=dup['tx_hash'], _checkouts=[ck, dup, dict(dup, event='settle_sent')]),
+            {'order': 't-o1', '_checkouts': [ck, dup, dict(dup, tx_hash='0x' + 'c' * 64)]},
+            dict(mixed, _checkouts=[ck, dict(dup, event='paid_seen')]),
+        ):
+            decision = run(args, kit)
+            assert not decision['ok'] and decision.get('operator_review') is True, decision
+        with open('logs/refund-plans.test.jsonl') as f:
+            assert f.read() == prior_plans
+        r = run(dict(mixed, _sealed=[settle], tx_hash=dup['tx_hash'].upper()), kit)
+        assert r['ok'] and r['plan']['kind'] == 'unsettled', r
+        assert r['plan']['tx_hash'] == dup['tx_hash'] and r['plan']['digest_hex'] == ck['digest_hex'], r
+        r = run(dict(mixed, tx_hash=tx), kit)
+        assert r['ok'] and r['plan']['kind'] == 'settled' and r['plan']['tx_hash'] == tx, r
         # balance-diff-rca-1127: paid with no settle and no unsettled record, only the ledger's owed-<tx> line
         otx, payer = '0x' + 'c' * 64, '0x' + '1' * 40
         issued = {'event': 'issued', 'order': 'ck-1', 'price': 13470, 'digest_hex': 'cd' * 32, 'unit': 'u-1'}
@@ -50,7 +76,7 @@ def test(run, kit):
         assert '판매' in run(dict(base, order='ck-1', _payments=[owed, sold]), kit)['error']
         assert '판매' in run(dict(base, order='ck-1', _sales=[{'order': 'o-x', 'tx_hash': otx}]), kit)['error']
         assert '판매' in run(dict(base, order='ck-1', _sales=[{'order': 'o-m1', 'tx_hash': '0x' + 'f' * 64}]), kit)['error']
-        assert '판매' in run(dict(base, order='ck-1', _checkouts=[issued, {'event': 'settled', 'order': 'ck-1'}]), kit)['error']
+        assert run(dict(base, order='ck-1', _checkouts=[issued, {'event': 'settled', 'order': 'ck-1'}]), kit)['operator_review']
         assert '금액' in run(dict(base, order='ck-1', _payments=[dict(owed, amount=13000.0)]), kit)['error']
         assert '금액' in run(dict(base, order='ck-1', _checkouts=[dict(issued, price=13000)]), kit)['error']
         assert '주소' in run(dict(base, order='ck-1', _payments=[dict(owed, payer='0x12')]), kit)['error']
