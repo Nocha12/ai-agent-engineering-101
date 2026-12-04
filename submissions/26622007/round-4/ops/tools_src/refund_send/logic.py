@@ -107,7 +107,8 @@ def _refund_rows(path, own):
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError('refund journal row must be an object')
-                if (own or row.get('purpose') == 'refund') and not (row.get('order') or row.get('paid_tx')):
+                if (own or row.get('purpose') == 'refund') and not any(
+                        isinstance(row.get(k), str) and row[k].strip() for k in ('order', 'paid_tx')):
                     raise ValueError('refund journal row names neither an order nor a payment')
                 rows.append(row)
         return rows

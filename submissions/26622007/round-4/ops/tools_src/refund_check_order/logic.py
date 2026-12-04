@@ -72,7 +72,8 @@ def _refund_rows(path, own):
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError('refund journal row must be an object')
-                if (own or row.get('purpose') == 'refund') and not (row.get('order') or row.get('paid_tx')):
+                if (own or row.get('purpose') == 'refund') and not any(
+                        isinstance(row.get(k), str) and row[k].strip() for k in ('order', 'paid_tx')):
                     raise ValueError('refund journal row names neither an order nor a payment')
                 rows.append(row)
         return rows
@@ -225,16 +226,23 @@ def _norm(value):
     return str(value or '').strip().lower()
 
 
-def _flock(f, seconds=120.0):
-    """Exclusive lock on the plan journal, waiting up to `seconds`; BlockingIOError (an OSError) after that."""
-    end = time.monotonic() + seconds
+LOCK_WAIT = 20.0        # stage 1 has a 60 s tool limit (install_tools); stay well below it
+
+
+def _flock(f, required=True):
+    """Exclusive lock on the plan journal, waiting up to LOCK_WAIT. On timeout: BlockingIOError (an OSError) when
+    `required`, else False. Only the first, invalidating write goes on without the lock: a holder that long is stage 3
+    or a payer check holding it SHARED to freeze its plan, and those never write, so a one-line append cannot interleave."""
+    end = time.monotonic() + LOCK_WAIT
     while True:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
+            return True
         except BlockingIOError:
             if time.monotonic() >= end:
-                raise
+                if required:
+                    raise
+                return False
             time.sleep(0.05)
 
 
@@ -325,7 +333,7 @@ def run(args, kit):
         # Invalidate immediately, even if external reads fail. An older lookup may
         # not publish a successful plan after a newer lookup has begun.
         with open(path, 'a+', encoding='utf-8') as f:
-            _flock(f)       # wait for a concurrent payer check or send: this invalidation must be written
+            _flock(f, required=False)   # this invalidation is written even if a send holds the plan for long
             f.seek(0)
             rows = [json.loads(line) for line in f if line.strip()]
             attempts = _attempt_keys(args, kit, order, rows)

@@ -309,7 +309,8 @@ class Reply(unittest.TestCase):
             self.assertIsNone(st.take_model(self.d, FROM % '김씨-0001', 't-b', '확인해 볼게요.' + st.SURVEY_Q, text,
                                             meta={'kind': '안 산', 'sku': 'G1'}, now=T0), text)
         for text in ('두부 있어요?', '잘 받았어요 고마워요', '결제 오류 없이 잘 됐어요', '해시브라운 있어요?', '네 좋아요',
-                     '결제 거절 없이 잘 끝났어요', '결제 실패 없이 완료됐어요', '크레딧이 정상적으로 차감됐어요', '금액이 차감됐네요 감사합니다'):
+                     '결제 거절 없이 잘 끝났어요', '결제 실패 없이 완료됐어요', '크레딧이 정상적으로 차감됐어요', '금액이 차감됐네요 감사합니다',
+                     '크레딧이 차감돼서 안심했어요', '크레딧 차감 내역 이상 없어요'):
             self.pend({'ref': 'sale:oc', 'kind': '산', 'customer': '최씨-0004', 'conversation': 't-c', 'sku': 'G1', 'ts': T0 - 600})
             self.assertTrue(st.take_for_reply(self.d, FROM % '최씨-0004', 't-c', '네', text, T0, item_name=names), text)
             st._HELD.clear()
@@ -361,11 +362,27 @@ class Reply(unittest.TestCase):
                                             had_checkout=lambda: True))
         self.assertEqual(st.disputing_names(self.d, T0), ({'김씨-0001'}, True))
         # the first object after the 8 MiB boundary has no ts: that proves nothing, the dispute behind it is still found
+        dline = json.dumps({'dir': 'in', 'kind': 'a2a', 'from': FROM % '김씨-0001', 'task': 't-b', 'ts': T0 - 1800,
+                            'text': '환불해 주세요'}, ensure_ascii=False) + '\n'
+        mk = lambda ts, pad: json.dumps(dict({'dir': 'in', 'kind': 'a2a', 'from': FROM % '다른-0009', 'task': 't-z',
+                                              'text': '두부 있어요? ' + 'x' * pad}, **({'ts': ts} if ts else {})),
+                                        ensure_ascii=False) + '\n'
+        good = mk(T0 - 60, 900)
+        n = (st.MSGS_TAIL + (1 << 20)) // len(good.encode('utf-8')) + 1
+        lines = [dline] + [good] * n
+        total = sum(len(x.encode('utf-8')) for x in lines)
+        cut, off, k = total - st.MSGS_TAIL, 0, None
+        for idx, x in enumerate(lines):
+            if off >= cut:
+                k = idx
+                break
+            off += len(x.encode('utf-8'))
+        pad = 900 + len(good.encode('utf-8')) - len(mk(None, 900).encode('utf-8'))
+        lines[k] = mk(None, pad)                                      # the first whole object of the tail: no ts
+        self.assertEqual(len(lines[k].encode('utf-8')), len(good.encode('utf-8')))
         with open(path, 'w', encoding='utf-8') as f:
-            f.write(json.dumps({'dir': 'in', 'kind': 'a2a', 'from': FROM % '김씨-0001', 'task': 't-b', 'ts': T0 - 1800,
-                                'text': '환불해 주세요'}, ensure_ascii=False) + '\n')
-            for i in range((st.MSGS_TAIL + (1 << 20)) // len(filler.encode('utf-8')) + 1):
-                f.write(filler if i else json.dumps({'dir': 'in', 'text': 'x' * 900}) + '\n')
+            f.write(''.join(lines))
+        self.assertGreater(os.path.getsize(path), st.MSGS_TAIL)
         self.assertIsNone(st.take_for_reply(self.d, FROM % '김씨-0001', 't-c', '네', '네', T0, item_name=names,
                                             had_checkout=lambda: True))
         self.pend({'ref': 'sale:o2', 'kind': '산', 'customer': '박씨-0003', 'conversation': 't-p', 'sku': 'G1', 'ts': T0 - 600})
