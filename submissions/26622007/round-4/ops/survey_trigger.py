@@ -62,6 +62,24 @@ NEXT_REPLY_TTL = 6 * 3600        # in a reply only this soon after its event (re
 # (대표님 #14913, 12:40 후보 2: the buyer is asked at the payment or not at all), not a fault.
 # Scope (review r3 m2): SALE_REPLY_TTL covers owed asks in take_for_reply only; after_checkout may still ask '산' up to
 # its own window after the sale and contact_book within a day, never in a checkout reply. Left as is (minimal guards).
+# 12/05 00:10 check (pending-improvements #2, 23:01:38 ec9e1ea2): a refund complaint's reply got a survey for a sale made
+# 11 h 40 min earlier, and the customer answered that the purchase was not theirs. Two rules, every path:
+# - a '산' ask goes in a reply only within SALE_NEXT_REPLY_MAX of the sale (the KST-day rule alone let 11 h through; the
+#   payment is 2-11 min late and a buyer coming back within two hours still knows what was bought);
+# - no ask at all (reply line, after_checkout, first_no, sold_out, a line the model wrote) while the customer is in a
+#   refund, payment-error or tx-hash dispute: in this message, or in any message of the customer or the conversation
+#   within DISPUTE_WINDOW (disputed()). A false hit only withholds one survey; never the reverse.
+SALE_NEXT_REPLY_MAX = 2 * 3600
+DISPUTE_WINDOW = 6 * 3600
+DISPUTE = re.compile(r'환불|반품|돌려\s*(?:주|받|달|보내)|취소\s*(?:해|부탁|요청)|항의|사기|고소|신고'
+                     r'|중복\s*(?:결제|입금|송금|청구)|이중\s*(?:결제|입금|송금)|두\s*번\s*(?:이나\s*)?(?:결제|입금|송금|빠져|나가)'
+                     r'|(?:결제|입금|송금)(?:가|를|는)?\s*두\s*번'
+                     r'|(?:오류|에러|error)(?!\s*없)|실패|failed'
+                     r'|(?:결제|입금|송금).{0,10}(?:안\s*(?:돼|되|됩|넘어|먹)|막혔|끊겼|거절)'
+                     r'|(?:반영|정산|확인)(?:이|은|도)?\s*안\s*(?:돼|되|됩|됐)|미\s*정산|정산\s*(?:오류|누락)'
+                     r'|0x[0-9a-fA-F]{12,}|해시(?!\s*(?:브라운|드))|(?<![\w-])(?:tx|hash)(?![\w-])'
+                     r'|(?:제가|내가|저는)[^.?!\n]{0,14}(?:게|거|것)\s*아[니닙]'
+                     r'|(?:주문|결제|구매)(?:은|는|를|을|도)?[^.?!\n]{0,10}안\s*(?:했|한|시켰|샀)|안\s*(?:했|시켰|샀)는데', re.I)
 SALE_REPLY_TTL = 30 * 60          # pending-1240; replaced by the KST-day rule below (survey-1202), kept for reference
 # survey-1202 (대표님 #14935 15:48, owner-1202-0910 §16): since 13:24 no '산' ask went at all. The kit learns of a
 # payment 2-11 min after it (median 6.5 min, payment_ledger reconcile), sends no payment message, and buyers come back
@@ -115,6 +133,26 @@ _HELD = {}                       # customer ('n:'+name) or anonymous conversatio
 def is_stop(text):
     t = str(text or '').strip()
     return bool(t) and bool(STOP.search(t) or SHORT_NO.match(t))
+
+
+def is_dispute(text):
+    return bool(DISPUTE.search(str(text or '')))
+
+
+def disputed(root, frm, task, said, now):
+    """True while the customer is in a refund, payment-error or tx-hash dispute (12/05 ec9e1ea2): in this message, or in
+    a message of the same customer or conversation within DISPUTE_WINDOW. No survey line goes into such a reply."""
+    if is_dispute(said):
+        return True
+    name, conv = customer_key(frm), conversation(task)
+    if not name and not conv:
+        return False
+    for r in _tail_rows(os.path.join(str(root), 'logs/messages.jsonl'), MSGS_TAIL):
+        if r.get('dir') != 'in' or not 0 <= now - _num(r.get('ts')) < DISPUTE_WINDOW or not is_dispute(r.get('text')):
+            continue
+        if (name and customer_key(r.get('from')) == name) or (conv and r.get('task') and conversation(r['task']) == conv):
+            return True
+    return False
 
 
 def conversation(task):
@@ -548,11 +586,13 @@ def take_for_reply(root, frm, task, text, said='', now=None, checkout_now=False,
     if not name and not conv:
         return None
     pend = [p for p in read_pending(root)
-            if (0 <= now - _num(p.get('ts')) < PENDING_TTL and _kday(now) == _kday(p.get('ts'))
+            if (0 <= now - _num(p.get('ts')) < min(PENDING_TTL, SALE_NEXT_REPLY_MAX) and _kday(now) == _kday(p.get('ts'))
                 if p.get('kind') == '산' else now - _num(p.get('ts')) < NEXT_REPLY_TTL)
             and ((name and p.get('customer') == name) or (not p.get('customer') and conv and p.get('conversation') == conv))]
     if not pend or checkout_now:
         return None                                     # pending-1240 (review r1 I3): never with a checkout
+    if disputed(root, frm, task, said, now):
+        return None                                     # 12/05 ec9e1ea2: not in a refund / payment-error / hash dispute
     views = None
     for p in pend:                                      # survey-1202: a '산' ask names what was bought
         if p.get('kind') == '산' and p.get('customer'):     # review r1 M4: named in its own conversation too
@@ -738,6 +778,8 @@ def take_now(root, frm, task, text, said, path, now=None, checkout_now=False, sk
     survey = _tail_rows(os.path.join(str(root), LOG), SURVEY_TAIL)
     if opted_out(name, survey, shout, conv) or asked_today(name, conv, survey, shout, now):
         return None                                     # the cheap checks before the log reads below (review r1 M1)
+    if disputed(root, frm, task, said, now):
+        return None                                     # 12/05 ec9e1ea2: not in a refund / payment-error / hash dispute
     if path == 'after_checkout' and still_paying(said):
         return None                                     # owner-1202-0910: still paying, not after it
     if path == 'auto':                                  # (1) first, then (3) a first no, then (4)
@@ -778,6 +820,8 @@ def take_model(root, frm, task, text, said, meta=None, now=None, checkout_now=Fa
     name, conv = customer_key(frm), conversation(task)
     if not name and not conv:
         return None
+    if disputed(root, frm, task, said, now):
+        return None                                     # 12/05 ec9e1ea2: the kit takes the line out (strip_q)
     shout = _shoutout(root)
     if shout is None:
         return None
