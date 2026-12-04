@@ -25,14 +25,14 @@ def w(*names):
 TOOLS = {
     'refund_check_order': (
         '환불 1단계(읽기): 우리 주문인지, 보증 안 고장인지, 아직 환불 안 했는지 장부로 확인합니다. 결제는 됐는데 정산이 안 된 주문도 찾습니다. '
-        '금액은 가게 실수령액(정산액 - 판매 수수료). args {order, tx_hash?}. 송금이 여러 건이면 환불할 송금의 해시를 지정합니다. 다음은 refund_check_payer.',
+        '금액은 가게 실수령액(정산액 - 판매 수수료). args {order, tx_hash?}. 송금이 여러 건이면 환불할 송금의 해시를 지정합니다. 성공하면 반환된 next_args를 refund_check_payer에 그대로 전달합니다. operator_review가 나오면 이전 계획을 사용하지 않습니다.',
         {'network': [MARKET], 'write': w('logs/refund-plans.jsonl') + ['logs/refunds.test.jsonl'],   # the test's fixture
          'identity': ['shop'], 'timeout': 60}),
     'refund_check_payer': (
-        '환불 2단계(읽기): 원래 결제 트랜잭션에서 보낸 사람과 우리 지갑에 들어온 금액을 체인으로 확인합니다. args {order}. 다음은 refund_send.',
+        '환불 2단계(읽기): 원래 결제 트랜잭션에서 보낸 사람과 우리 지갑에 들어온 금액을 체인으로 확인합니다. args {order, plan_id, tx_hash}. 1단계 next_args를 사용하고, 성공하면 반환된 next_args를 refund_send에 그대로 전달합니다.',
         {'network': [RPC], 'write': w('logs/refund-plans.jsonl'), 'timeout': 30}),
     'refund_send': (
-        '환불 3단계(송금): 30분 안의 1·2단계 확인이 맞을 때만 그 주문 하나에 한 번, 확인된 금액만 원래 보낸 사람에게 보내고 기록합니다. args {order}.',
+        '환불 3단계(송금): 30분 안의 1·2단계 확인이 맞을 때만 그 주문 하나에 한 번, 확인된 금액만 원래 보낸 사람에게 보내고 기록합니다. args {order, plan_id, tx_hash}: 2단계 next_args를 사용합니다.',
         {'network': [MARKET, RPC], 'write': w('logs/sends.jsonl', 'logs/refunds.jsonl') + ['logs/refund-plans.test.jsonl'],
          'identity': ['shop'], 'wallet': ['pay'],
          'pay_limit': 200000, 'timeout': 180}),

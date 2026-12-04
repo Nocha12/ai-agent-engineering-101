@@ -9,6 +9,7 @@ logs; writes one stage-1 line to logs/refund-plans.jsonl. Two cases:
 The amount is the shop's net receipt (REFUND_BASIS): what reached our wallet, settle amount minus the shop's sale fee.
 Stage 2 (refund_check_payer) reads the payer from the chain; stage 3 (refund_send) pays once.
 """
+import fcntl
 import json
 import math
 import re
@@ -16,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 BASE = 'https://market.ourolabs.ai'
 REFUND_BASIS = 'net'        # 'net' = settle amount - shop fee (13주차 리허설 선례), 'gross' = settle amount
@@ -170,10 +172,8 @@ def owed_plan(kit, args, order, log):
     if not c or not re.fullmatch(r'[0-9a-f]{64}', str(c.get('digest_hex') or '').lower()):
         return None, '장부 미정산 입금 줄의 결제서(우리가 낸 결제서 해시)를 찾지 못했습니다'
     digest = str(c['digest_hex']).lower()
-    if any(r.get('event') == 'issued' and str(r.get('digest_hex') or '').lower() == digest and str(r.get('order')) != ck
-           for r in log) or any(r.get('tx_hash') and str(r['tx_hash']).lower() == tx and str(r.get('order')) not in keys
-                                for r in log if r.get('event') in ('unsettled', 'settled', 'issued')):
-        return None, '이 결제서나 결제가 다른 주문 번호에도 기록되어 있습니다. 사람이 확인해야 합니다'
+    if not _matches_issuance(log, ck, tx, digest) or _settle_open(log, keys, tx):
+        return None, _operator_review()
     price, fee, amount = _num(c.get('price')), _num(c.get('shop_fee')), _num(e.get('amount'))
     if price is not None and fee is None and math.isfinite(price):
         fee = int(price) // 100 + 210              # the market's shop fee, as for a settle without shop_fee
@@ -212,24 +212,71 @@ def _matches_issuance(log, order, tx, digest):
     )
 
 
-def _open_settle(rows, tx):
-    pending = False
-    for r in rows:
-        if _norm(r.get('tx_hash')) != tx:
-            continue
-        event = r.get('event')
-        if event == 'settle_sent':
-            pending = True
-        elif event == 'settled' or (event in ('unsettled', 'refused') and r.get('post') is True
-                                   and not r.get('settled_before')):
-            pending = False
-    return pending
+def _settle_open(log, keys, tx, known_other=''):
+    """A later answer closes only the same order and transaction."""
+    pending = {}
+    for r in log:
+        o, t = str(r.get('order')), _norm(r.get('tx_hash'))
+        if r.get('event') == 'settle_sent' and (t == tx or (o in keys and (not known_other or t != known_other))):
+            pending[(o, t)] = r
+        elif r.get('event') == 'settled' or (r.get('event') in ('unsettled', 'refused') and r.get('post') is True
+                                            and not r.get('settled_before')):
+            pending.pop((o, t), None)
+    cutoff = time.time() - 1800
+    return any(type(r.get('ts')) not in (int, float) or r['ts'] > cutoff for r in pending.values())
+
+
+def _append(f, record):
+    f.write(json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n')
+    f.flush()
 
 
 def run(args, kit):
     order = str(args.get('order') or '').strip()
     if not order:
         return {'ok': False, 'error': 'order is required'}
+    plan_id = uuid.uuid4().hex
+    path = _p(kit, PLANS)
+    try:
+        # Invalidate immediately, even if external reads fail. An older lookup may
+        # not publish a successful plan after a newer lookup has begun.
+        with open(path, 'a+', encoding='utf-8') as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            f.seek(0)
+            rows = [json.loads(line) for line in f if line.strip()]
+            prior = next((r for r in reversed(rows) if r.get('stage') == 1 and order in _plan_keys(r)), {})
+            attempts = set(_plan_keys(prior)) | {order}
+            invalid = {'stage': 1, 'order': order, 'attempt_id': plan_id, 'ts': int(time.time())}
+            if prior.get('checkout_order'):
+                invalid['checkout_order'] = prior['checkout_order']
+            if prior.get('market_order'):
+                invalid['market_order'] = prior['market_order']
+            _append(f, invalid)
+        result = _evaluate(args, kit, order)
+        if not result['ok']:
+            return result
+        p = result['plan']
+        attempts |= _plan_keys(p)
+        with open(path, 'a+', encoding='utf-8') as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            f.seek(0)
+            rows = [json.loads(line) for line in f if line.strip()]
+            latest = next((r for r in reversed(rows) if r.get('stage') == 1 and attempts & _plan_keys(r)), {})
+            if latest.get('attempt_id') != plan_id:
+                return _operator_review()
+            p.update(stage=1, order=order, plan_id=plan_id, ts=int(time.time()), basis=REFUND_BASIS)
+            _append(f, p)
+    except (OSError, ValueError):
+        return {'ok': False, 'error': '환불 확인을 기록하지 못했습니다. 잠시 뒤 1단계부터 다시 확인합니다.'}
+    return {'ok': True, 'plan': p, 'next': 'refund_check_payer',
+            'next_args': {'order': order, 'plan_id': plan_id, 'tx_hash': p['tx_hash']}}
+
+
+def _plan_keys(row):
+    return {str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
+
+
+def _evaluate(args, kit, order):
     done = already(kit, order)
     if done:
         return {'ok': False, 'error': '이 주문은 이미 환불 기록이 있습니다(주문당 1회)', 'record': done}
@@ -285,6 +332,8 @@ def run(args, kit):
             if settle:
                 return _operator_review()
             plan, err = owed_plan(kit, args, order, log)
+            if isinstance(err, dict):
+                return err
             if explicit and (err or _norm(plan['tx_hash']) != selected):
                 return _operator_review()
             if err:
@@ -303,21 +352,24 @@ def run(args, kit):
             used = used or any(r.get('event') == 'settled' and _norm(r.get('tx_hash')) == tx for r in log)
             other_order = any(_norm(r.get('tx_hash')) == tx and str(r.get('order')) != order for r in log
                               if r.get('event') in PAYMENT_EVENTS or r.get('event') == 'issued')
-            if explicit and (used or other_order or not _matches_issuance(log, order, tx, digest)
-                             or _open_settle(order_rows, tx)
-                             or any(r.get('kind') in ('sale', 'grant') and
-                                    tx in (_norm(r.get('tx_hash')), _norm(r.get('corrected_tx'))) for r in payments)):
+            if explicit and (used or other_order):
                 return _operator_review()
             if used:
                 return {'ok': False, 'error': '이 결제는 정산된 판매에 쓰였습니다. 정산 실패 환불 대상이 아닙니다'}
             if other_order:
                 return {'ok': False, 'error': '이 결제는 다른 주문 번호에도 기록되어 있습니다. 사람이 확인해야 합니다'}
+            known_other = settled_tx if (settle and str(settle.get('order')) == order
+                                         and re.fullmatch(r'0x[0-9a-f]{64}', settled_tx) and settled_tx != tx) else ''
+            if (settle and not known_other) or not _matches_issuance(log, order, tx, digest) or \
+                    _settle_open(log, {order}, tx, known_other) or any(
+                        r.get('kind') in ('sale', 'grant') and
+                        tx in (_norm(r.get('tx_hash')), _norm(r.get('corrected_tx'))) for r in payments):
+                return _operator_review()
             plan = {'kind': 'unsettled', 'source': 'checkouts', 'tx_hash': tx, 'digest_hex': digest,
                     'gross': _num(miss.get('price')), 'shop_fee': _num(miss.get('shop_fee')), 'amount': None}
+            if known_other:
+                plan['known_other_tx'] = known_other
     done = already(kit, order, plan['tx_hash'])
     if done:
         return {'ok': False, 'error': '이 결제는 이미 환불 기록이 있습니다(결제당 1회)', 'record': done}
-    plan.update({'stage': 1, 'order': order, 'ts': int(time.time()), 'basis': REFUND_BASIS})
-    with open(_p(kit, PLANS), 'a', encoding='utf-8') as f:
-        f.write(json.dumps(plan, ensure_ascii=False, separators=(',', ':')) + '\n')
-    return {'ok': True, 'plan': plan, 'next': 'refund_check_payer {order}'}
+    return {'ok': True, 'plan': plan}

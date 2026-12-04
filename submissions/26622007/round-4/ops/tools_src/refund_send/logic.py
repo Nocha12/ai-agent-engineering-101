@@ -1,6 +1,6 @@
 """refund_send - refund stage 3 of 3 (pays): one transfer for one order, exactly the checked amount, then a record.
 
-args {order}. Needs the order's stage-1 and stage-2 lines in logs/refund-plans.jsonl from the last 30 minutes, on the
+args {order, plan_id, tx_hash}. Needs the order's stage-1 and stage-2 lines in logs/refund-plans.jsonl from the last 30 minutes, on the
 same payment transaction. Refuses when any refund line (sent or only intended) already names the order: an intent
 without a tx_hash means a send whose outcome is unknown, so a person checks the chain before anything else is sent.
 Before paying it reads the payment transaction again and pays its sender only. The cap is the order's own amount:
@@ -93,22 +93,24 @@ def seen_error(r):
             'intent': r}
 
 
-def settled_since(kit, args, keys, tx):
-    """A sale (sales.jsonl) or a 'settled' checkout event under any order id of the plan or on the payment tx."""
+def _settlement_conflict(row, keys, tx, known_other):
+    observed = _norm(row.get('tx_hash'))
+    return observed == tx or (str(row.get('order')) in keys and
+                              (not known_other or observed != known_other))
+
+
+def settled_since(kit, args, keys, tx, known_other):
     sales = _strict(_p(kit, 'logs/sales.jsonl'))
     log = list(args.get('_checkouts') or []) if kit.testing else _strict('logs/checkouts.jsonl')
-    if sales is None or log is None:                # review r7 M2: unreadable = refuse
+    if sales is None or log is None:
         return True
     sales += list(args.get('_sales') or []) if kit.testing else []
-
-    def hit(r):
-        return str(r.get('order')) in keys or bool(tx and _norm(r.get('tx_hash')) == tx)
-    return any(hit(s) for s in sales) or any(r.get('event') == 'settled' and hit(r) for r in log)
+    return any(_settlement_conflict(r, keys, tx, known_other) for r in
+               sales + [r for r in log if r.get('event') == 'settled'])
 
 
-def sealed_settle_now(kit, args, keys):
-    """review r5 C1: True when the market's sealed ledger has a settle row under any order id of the plan, None when
-    any lookup is unreadable (refuse), False when none has one. 403 (not our sale) on every id = None (review r6 M2)."""
+def sealed_settle_now(kit, args, keys, tx, known_other):
+    """An unattributed or selected-transaction settle blocks; unreadable also blocks."""
     known = False
     for k in sorted(keys):
         if kit.testing:
@@ -130,8 +132,14 @@ def sealed_settle_now(kit, args, keys):
             continue
         if st != 200 or not isinstance(rows, (list, type(None))):
             return None
-        if any(isinstance(r, dict) and r.get('kind') == 'settle' for r in rows or []):
-            return True
+        for r in rows or []:
+            if not isinstance(r, dict):
+                return None
+            if r.get('kind') == 'settle':
+                data = r.get('data')
+                if not (isinstance(data, dict) and str(data.get('order')) == k and
+                        known_other and _norm(data.get('tx_hash')) == known_other and known_other != tx):
+                    return True
         known = True
     return False if known else None
 
@@ -157,27 +165,23 @@ def _strict(path):
     return out
 
 
-SENT_OPEN = 1800            # = private_checkout.SENT_OPEN: a settle_sent without an answer is open for 30 min
-
-
-def settle_open(kit, args, keys, tx):
-    """review r6-r9 I1: a private_checkout 'settle_sent' row from the last SENT_OPEN seconds on any order id of the plan
-    or the payment tx with no later closing row for the same order AND tx (settled, or a POST 400 unsettled/refused
-    with post=True that does not say settled before: the rule of private_checkout.closes). After that the sealed
-    ledger re-read under the lock decides. True also when checkouts.jsonl cannot be read."""
-    log = list(args.get('_checkouts') or []) if kit.testing else _strict('logs/checkouts.jsonl')
-    if log is None:
-        return True
+def _settle_open(log, keys, tx, known_other=''):
+    """A later answer closes only the same order and transaction."""
     pending = {}
     for r in log:
         o, t = str(r.get('order')), _norm(r.get('tx_hash'))
-        if r.get('event') == 'settle_sent' and (o in keys or (tx and t == tx)):
+        if r.get('event') == 'settle_sent' and (t == tx or (o in keys and (not known_other or t != known_other))):
             pending[(o, t)] = r
         elif r.get('event') == 'settled' or (r.get('event') in ('unsettled', 'refused') and r.get('post') is True
-                                                    and not r.get('settled_before')):
+                                            and not r.get('settled_before')):
             pending.pop((o, t), None)
-    now = time.time()
-    return any(type(r.get('ts')) not in (int, float) or r['ts'] > now - SENT_OPEN for r in pending.values())
+    cutoff = time.time() - 1800
+    return any(type(r.get('ts')) not in (int, float) or r['ts'] > cutoff for r in pending.values())
+
+
+def settle_open(kit, args, keys, tx, known_other):
+    log = list(args.get('_checkouts') or []) if kit.testing else _strict('logs/checkouts.jsonl')
+    return log is None or _settle_open(log, keys, tx, known_other)
 
 
 def _lock(kit, args):
@@ -208,12 +212,13 @@ def _lock(kit, args):
 def recheck(kit, args, order, p1):
     """The refusals that must hold at the moment of paying; None when the refund may go."""
     tx, keys = _norm(p1.get('tx_hash')), _keys(order, p1)
+    known_other = _norm(p1.get('known_other_tx')) if p1.get('kind') == 'unsettled' else ''
     seen = refund_seen(kit, keys, tx)
     if seen:
         return seen_error(seen)
-    if p1.get('kind') != 'settled' and settled_since(kit, args, keys, tx):
+    if p1.get('kind') != 'settled' and settled_since(kit, args, keys, tx, known_other):
         return {'ok': False, 'error': '1·2단계 뒤에 이 주문이 정산됐습니다(sales.jsonl·checkouts.jsonl). 미정산 환불은 하지 않습니다. 1단계부터 다시 합니다'}
-    if p1.get('kind') != 'settled' and settle_open(kit, args, keys, tx):
+    if p1.get('kind') != 'settled' and settle_open(kit, args, keys, tx, known_other):
         return {'ok': False, 'error': '이 주문의 정산 요청 결과가 아직 확정되지 않았습니다(settle 응답 없음). 환불하지 않습니다. 같은 인자로 settle을 다시 불러 결과를 확정한 뒤 1단계부터 다시 합니다'}
     if p1.get('kind') == 'owed' and owed_changed(kit, args, p1):
         return {'ok': False, 'error': '1·2단계 뒤에 장부가 바뀌었습니다(미정산 입금 줄이 없거나 판매·환불·송금 기록이 생김). 환불하지 않고 1단계부터 다시 합니다'}
@@ -245,14 +250,49 @@ def owed_changed(kit, args, p1):
     return False
 
 
+def _plan_keys(row):
+    return {str(row[k]) for k in ('order', 'checkout_order', 'market_order') if row.get(k)}
+
+
+def _latest(rows, order, plan_id, tx):
+    p = next((r for r in reversed(rows) if r.get('stage') == 1 and r.get('order') == order), None)
+    if not p or not plan_id or p.get('plan_id') != plan_id or not tx or _norm(p.get('tx_hash')) != tx:
+        return None
+    if next((r for r in reversed(rows) if r.get('stage') == 1 and _plan_keys(p) & _plan_keys(r)), None) is not p:
+        return None
+    age = time.time() - p.get('ts', 0)
+    return p if 0 <= age <= FRESH else None
+
+
+def _load_plans(f):
+    f.seek(0)
+    return [json.loads(line) for line in f if line.strip()]
+
+
+def _pair(f, order, plan_id, tx):
+    rows = _load_plans(f)
+    p1 = _latest(rows, order, plan_id, tx)
+    p2 = next((p for p in reversed(rows) if p.get('stage') == 2 and p.get('order') == order
+               and p.get('plan_id') == plan_id), None)
+    if p1 and p2 and _norm(p2.get('tx_hash')) == tx and p2.get('kind') == p1.get('kind') and p2['ts'] >= p1['ts']:
+        return p1, p2
+    return None
+
+
 def run(args, kit):
     order = str(args.get('order') or '').strip()
-    now = time.time()
-    plans = [p for p in _lines(_p(kit, PLANS)) if p.get('order') == order and now - p.get('ts', 0) <= FRESH]
-    p1 = next((p for p in reversed(plans) if p.get('stage') == 1), None)
-    p2 = next((p for p in reversed(plans) if p.get('stage') == 2), None)
-    if not p1 or not p2 or p2.get('ts', 0) < p1.get('ts', 0) or p1.get('tx_hash') != p2.get('tx_hash'):
-        return {'ok': False, 'error': '30분 안의 1·2단계 확인이 없거나 서로 다릅니다. 1단계부터 다시 합니다'}
+    plan_id, paid_tx = args.get('plan_id'), _norm(args.get('tx_hash'))
+    path = _p(kit, PLANS)
+    retry = {'ok': False, 'error': '1·2단계 확인이 없거나 서로 다릅니다. 1단계부터 다시 확인합니다.'}
+    try:
+        with open(path, encoding='utf-8') as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            pair = _pair(f, order, plan_id, paid_tx)
+    except (OSError, ValueError):
+        return retry
+    if not pair:
+        return retry
+    p1, p2 = pair
     early = recheck(kit, args, order, p1)
     if early:
         return early
@@ -275,24 +315,38 @@ def run(args, kit):
     if lock is None:
         return {'ok': False, 'error': '다른 환불 송금이 진행 중입니다. 보내지 않았습니다. 잠시 뒤 같은 주문으로 다시 호출합니다'}
     try:
-        late = recheck(kit, args, order, p1)        # read again under the lock, just before paying
-        if late:
-            return late
-        if p1.get('kind') != 'settled':
-            sealed = sealed_settle_now(kit, args, _keys(order, p1))
-            if sealed is None:
-                return {'ok': False, 'error': '봉인 장부를 지금 다시 읽지 못했습니다. 보내지 않았습니다. 잠시 뒤 같은 주문으로 다시 호출합니다'}
-            if sealed:
-                return {'ok': False, 'error': '1·2단계 뒤에 시장 봉인 장부에 이 주문의 정산이 생겼습니다(응답을 잃은 settle). 미정산 환불은 하지 않습니다. settle을 다시 불러 판매를 기록합니다'}
-        if kit.testing:
-            return {'ok': False, 'error': 'testing mode: no refund sent', 'would_send': {'to': to, 'amount': amount}}
-        nonce = int(rpc(kit, args, 'eth_getTransactionCount', [kit.address('shop'), 'pending']), 16)
-        base = {'purpose': 'refund', 'order': order, 'paid_tx': p2['tx_hash'], 'to': to, 'amount': amount, 'kind': p1['kind'],
-                'basis': p1.get('basis')}
-        _write(kit, dict(base, ts=int(time.time()), nonce=nonce))
-        sent = kit.pay(to, amount * WEI, '0x', role='shop')     # still under the lock: one refund transfer at a time
-        txid = sent if isinstance(sent, str) else str(sent)
-        _write(kit, dict(base, ts=int(time.time()), tx_hash=txid))
+        # Freeze the plan through the intent and send, ordered after the refund lock.
+        # Stage 1/2 only take the plan lock, and never hold it while waiting on RPC.
+        try:
+            journal = open(path, encoding='utf-8')
+        except OSError:
+            return retry
+        with journal:
+            try:
+                fcntl.flock(journal.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                if _pair(journal, order, plan_id, paid_tx) != pair:
+                    return retry
+            except (OSError, ValueError):
+                return retry
+            late = recheck(kit, args, order, p1)        # read again under the lock, just before paying
+            if late:
+                return late
+            if p1.get('kind') != 'settled':
+                sealed = sealed_settle_now(kit, args, _keys(order, p1), paid_tx,
+                                              _norm(p1.get('known_other_tx')) if p1['kind'] == 'unsettled' else '')
+                if sealed is None:
+                    return {'ok': False, 'error': '봉인 장부를 지금 다시 읽지 못했습니다. 보내지 않았습니다. 잠시 뒤 같은 주문으로 다시 호출합니다'}
+                if sealed:
+                    return {'ok': False, 'error': '1·2단계 뒤에 시장 봉인 장부에 이 주문의 정산이 생겼습니다(응답을 잃은 settle). 미정산 환불은 하지 않습니다. settle을 다시 불러 판매를 기록합니다'}
+            if kit.testing:
+                return {'ok': False, 'error': 'testing mode: no refund sent', 'would_send': {'to': to, 'amount': amount}}
+            nonce = int(rpc(kit, args, 'eth_getTransactionCount', [kit.address('shop'), 'pending']), 16)
+            base = {'purpose': 'refund', 'order': order, 'paid_tx': p2['tx_hash'], 'to': to, 'amount': amount, 'kind': p1['kind'],
+                    'basis': p1.get('basis')}
+            _write(kit, dict(base, ts=int(time.time()), nonce=nonce))
+            sent = kit.pay(to, amount * WEI, '0x', role='shop')     # still under the lock: one refund transfer at a time
+            txid = sent if isinstance(sent, str) else str(sent)
+            _write(kit, dict(base, ts=int(time.time()), tx_hash=txid))
     finally:
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()

@@ -1,3 +1,4 @@
+import json
 import os
 
 
@@ -17,26 +18,27 @@ def test(run, kit):
         r = run({'order': 't-o1', '_sealed': [settle, broken]}, kit)
         assert r['ok'] and r['plan']['amount'] == 9690 and r['plan']['gross'] == 10000, r   # net = 10000 - 310
         miss = {'event': 'unsettled', 'order': 't-o2', 'tx_hash': '0x' + 'b' * 64, 'digest_hex': 'ab' * 32, 'price': 5000}
-        r = run({'order': 't-o2', '_checkouts': [miss]}, kit)
+        issue = dict(miss, event='issued', tx_hash=None)
+        assert run({'order': 't-o2', '_checkouts': [miss]}, kit)['operator_review']
+        assert run({'order': 't-o2', '_checkouts': [issue, miss, dict(miss, event='settle_sent')]}, kit)['operator_review']
+        r = run({'order': 't-o2', '_checkouts': [issue, miss]}, kit)
         assert r['ok'] and r['plan']['kind'] == 'unsettled' and r['plan']['amount'] is None, r
-        assert not run({'order': 't-o2', '_checkouts': [miss], '_sales': [{'order': 'x', 'tx_hash': miss['tx_hash']}]}, kit)['ok']
+        assert not run({'order': 't-o2', '_checkouts': [issue, miss], '_sales': [{'order': 'x', 'tx_hash': miss['tx_hash']}]}, kit)['ok']
         assert '없습니다' in run({'order': 't-o3'}, kit)['error']
         nofee = dict(settle, data={k: v for k, v in settle['data'].items() if k != 'shop_fee'})
         assert run({'order': 't-o1', '_sealed': [nofee, broken]}, kit)['plan']['amount'] == 9690   # 10000//100 + 210
-        twice = [miss, dict(miss, order='t-o9')]
+        twice = [issue, miss, dict(miss, order='t-o9')]
         assert '다른 주문' in run({'order': 't-o2', '_checkouts': twice}, kit)['error']
         # the unsettled path keeps its plan, also when the ledger has an owed line for the same payment
-        r = run({'order': 't-o2', '_checkouts': [miss], '_payments': [{'kind': 'paid_unsettled', 'id': 'owed-' + miss['tx_hash'],
+        r = run({'order': 't-o2', '_checkouts': [issue, miss], '_payments': [{'kind': 'paid_unsettled', 'id': 'owed-' + miss['tx_hash'],
                  'tx_hash': miss['tx_hash'], 'amount': 4740.0, 'payer': '0x' + '1' * 40, 'checkout_order': 't-o2'}]}, kit)
         assert r['ok'] and r['plan']['kind'] == 'unsettled' and set(r['plan']) == {
-            'kind', 'source', 'tx_hash', 'digest_hex', 'gross', 'shop_fee', 'amount', 'stage', 'order', 'ts', 'basis'}, r
+            'kind', 'source', 'tx_hash', 'digest_hex', 'gross', 'shop_fee', 'amount', 'stage', 'order', 'ts', 'basis', 'plan_id'}, r
         # A warranty sale and a distinct declined transfer share the checkout order.
         dup = dict(miss, order='t-o1', post=True)
         ck = dict(dup, event='issued', tx_hash=None)
         mixed = {'order': 't-o1', '_sealed': [settle, broken], '_checkouts': [ck, dup],
                  '_sales': [{'order': 't-o1', 'tx_hash': tx}]}
-        with open('logs/refund-plans.test.jsonl') as f:
-            prior_plans = f.read()
         for args in (
             mixed,
             dict(mixed, tx_hash='0x' + 'f' * 64),
@@ -50,7 +52,8 @@ def test(run, kit):
             decision = run(args, kit)
             assert not decision['ok'] and decision.get('operator_review') is True, decision
         with open('logs/refund-plans.test.jsonl') as f:
-            assert f.read() == prior_plans
+            latest = [json.loads(line) for line in f][-1]
+        assert latest['stage'] == 1 and latest.get('attempt_id') and not latest.get('tx_hash')
         r = run(dict(mixed, _sealed=[settle], tx_hash=dup['tx_hash'].upper()), kit)
         assert r['ok'] and r['plan']['kind'] == 'unsettled', r
         assert r['plan']['tx_hash'] == dup['tx_hash'] and r['plan']['digest_hex'] == ck['digest_hex'], r
@@ -62,6 +65,8 @@ def test(run, kit):
         owed = {'kind': 'paid_unsettled', 'id': 'owed-' + otx, 'tx_hash': otx, 'amount': 13126.0, 'payer': payer,
                 'checkout_order': 'ck-1', 'order': 'o-m1', 'held_order': None}
         base = {'_checkouts': [issued], '_payments': [owed]}
+        assert run(dict(base, order='o-m1', _checkouts=[issued, dict(issued, event='settle_sent', tx_hash=otx)]),
+                   kit)['operator_review']
         for oid in ('ck-1', 'o-m1'):                                         # our checkout id or the market order id
             r = run(dict(base, order=oid), kit)
             assert r['ok'] and r['plan']['kind'] == 'owed' and r['plan']['amount'] == 13126 and r['plan']['payer'] == payer \
@@ -111,7 +116,7 @@ def test(run, kit):
         os.remove('logs/refunds.test.jsonl')
         with open('logs/refunds.test.jsonl', 'w') as f:
             f.write('{"purpose":"refund","order":"t-o9","paid_tx":"%s","tx_hash":"0x1"}\n' % miss['tx_hash'])
-        assert '이미' in run({'order': 't-o2', '_checkouts': [miss]}, kit)['error']                # same payment, other id
+        assert '이미' in run({'order': 't-o2', '_checkouts': [issue, miss]}, kit)['error']                # same payment, other id
         with open('logs/refunds.test.jsonl', 'w') as f:
             f.write('{"purpose":"refund","order":"t-o1","tx_hash":"0x1"}\n')
         assert '이미' in run({'order': 't-o1', '_sealed': [settle, broken]}, kit)['error']
