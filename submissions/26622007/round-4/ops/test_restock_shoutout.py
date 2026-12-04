@@ -1302,8 +1302,11 @@ class Live(unittest.TestCase):
         self.assertIn('11,200크레딧', d2['say_hint'])
         # A rejected amount below the replacement's floor does not make its displayed price the floor.
         no_cut = self.call(op='declined', customer='손님나-0008', task='t-no-cut', sku='Gee21123c', unit='u-b1',
-                           price=9000, last_message='가격이 비싸고 2kg는 많아요.')
+                           price=9000, last_message='가격이 비싸요.')
+        self.assertTrue(no_cut.get('persuade'), no_cut)
         self.assertEqual(no_cut['item']['unit'], 'u-a1', no_cut)
+        self.assertIsNone(no_cut['offer'])
+        self.assertIn('A등급', no_cut['say_hint'])
         self.assertIn('11,200크레딧', no_cut['say_hint'])
         self.assertNotIn('가장 낮은 값', no_cut['say_hint'])
         # 3) Original B-grade sold out, only C-grade remains: states grade/price/date switch explicitly;

@@ -302,11 +302,22 @@ class Reply(unittest.TestCase):
         self.assertIsNotNone(got_other)
         self.assertEqual(got_other[1]['ref'], 'sale:o-3155ab10ae77')
         st.commit(self.d, got_other[1], False, T0)                       # release reservation without logging
+        # The old sealed recovery copied the attempt's digest without proving the payment.
+        legacy = dict(ck_issued, event='settled', ts=T0 - 10, tx_hash='0x' + '1' * 64)
+        sent = dict(legacy, event='settle_sent', ts=T0 - 20)
+        ck_path.write_text(''.join(json.dumps(r) + '\n' for r in (ck_issued, sent, legacy)), encoding='utf-8')
+        sales_path.write_text(json.dumps({'ts': legacy['ts'], 'order': legacy['order'], 'tx_hash': legacy['tx_hash']})
+                              + '\n', encoding='utf-8')
+        self.assertIsNone(st.take_for_reply(self.d, FROM % '김혜란-80e5', '5dc4f52d', reply, said, T0,
+                                            had_checkout=lambda: True))
+        self.assertIsNone(st.take_model(self.d, FROM % '김혜란-80e5', '5dc4f52d', st.SURVEY_Q, said, tag, T0))
+        sales_path.write_text('', encoding='utf-8')
+        ck_path.write_text(json.dumps(ck_issued) + '\n' + json.dumps(ck_bound) + '\n', encoding='utf-8')
         # Once the checkout in 5dc4f52d is closed (settled in sales.jsonl, paid_seen, or delivery_overdue), ask works again.
         for close_kind, setup in (
                 ('sales', lambda: sales_path.write_text(
                     json.dumps({'ts': T0 - 10, 'order': 'o-s1', 'checkout_order': '5dc4f52d',
-                                'checkout_digest_hex': '60' * 32, 'tx_hash': '0x' + '1' * 64}) + '\n', encoding='utf-8')),
+                                'sealed': True, 'checkout_digest_hex': '60' * 32, 'tx_hash': '0x' + '1' * 64}) + '\n', encoding='utf-8')),
                 ('paid_seen', lambda: ck_path.write_text(
                     json.dumps(ck_issued) + '\n' + json.dumps({'event': 'paid_seen', 'ts': T0 - 10, 'order': '5dc4f52d',
                                                                'digest_hex': '60' * 32}) + '\n', encoding='utf-8')),

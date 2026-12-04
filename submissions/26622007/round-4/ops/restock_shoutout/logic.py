@@ -1778,7 +1778,7 @@ def persuade_hint(plan):
     if plan.get('other') and not plan.get('alternatives'):
         o = plan['other']
         says.append(f"지난번 사 가신 {o['name']}도 {o['grade']}등급 {o['price']:,}크레딧에 있어요.")
-    if plan.get('switched') and says:
+    if plan.get('switched') and (says or ('price' in plan['reasons'] and type(it.get('price')) is int)):
         if plan.get('switch_reason') == 'unit_gone':
             lead, tail = '앞서 안내드린 단위는 품절돼 남은 ', ' 단위로 안내드려요.'
         else:

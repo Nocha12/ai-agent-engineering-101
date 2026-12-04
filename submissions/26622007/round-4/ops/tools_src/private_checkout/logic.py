@@ -59,7 +59,7 @@ GAS, FEE = 205, 210          # goal (3): floor = (cost + 205/qty + 210) / 0.99; 
 # max(PROFIT_MIN, PROFIT_RATE x cost). Floor = (cost + gas + fee + that) / 0.99; break-even (cash-out trigger) is without it.
 PROFIT_MIN, PROFIT_RATE = 300, 0.10   # 20:4x (owner-1130 margin-2040): 8% -> 10%
 DUP_SPAN = 30                # s: a second unit of a SKU and grade for one inquiry in this span is flagged (대표님 11/27)
-DEAD = ('settled', 'refused', 'unsettled', 'delivery_waived', 'delivery_overdue')
+DEAD = ('refused', 'unsettled', 'delivery_waived', 'delivery_overdue')
 HOLD = 300                   # an open checkout keeps its unit for 5 minutes (대표님 06:2x: 15 min lost deals)
 REISSUE_SPAN = 900           # one inquiry's back-to-back reissues of a unit stop sparing it its own hold after 15 min
 MAX_WARRANTY = 72
@@ -530,10 +530,14 @@ def _on_clear(x, base, now):
         return True                                  # unsure: not a stand-in unit
 
 
+def _settlement_bound(r):
+    return r.get('event') == 'settled' and r.get('settlement_bound') is True and bool(r.get('digest_hex'))
+
+
 def _last_price(rows, holder, sku, grade, now):
     """owner-0910 D2: {'price', 'order'} of this inquiry's latest checkout for the SKU and grade issued in the last
     REISSUE_SPAN seconds and not settled; None when there is none."""
-    paid = {r.get('digest_hex') for r in rows if r.get('event') in ('settled', 'delivery_waived', 'delivery_overdue')
+    paid = {r.get('digest_hex') for r in rows if _settlement_bound(r) or r.get('event') in ('delivery_waived', 'delivery_overdue')
             or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}   # r1 M3: not seen
     for r in reversed(rows):
         if r.get('event') == 'issued' and r.get('holder') == holder and r.get('sku') == sku and r.get('grade') == grade \
@@ -549,7 +553,7 @@ def _prior_checkouts(rows, holder, sku, now, inv=None, buyer=None):
     the sealed sales buyers settle with the market write no 'settled' row here), not settled, not dropped from their
     reply (delivery_waived, or bound when the inquiry could no longer take it). Oldest first. owner-1555: with buyer
     (the claimed name), that customer's checkouts from other inquiries (tasks) too."""
-    gone = {r.get('digest_hex') for r in rows if r.get('event') in ('settled', 'delivery_waived')
+    gone = {r.get('digest_hex') for r in rows if _settlement_bound(r) or r.get('event') == 'delivery_waived'
             or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}
     buyer = buyer if isinstance(buyer, str) and buyer else None
     return [r for r in rows if r.get('event') == 'issued' and holder
@@ -588,7 +592,7 @@ def _rpc(calls, timeout=10):
     return [by[i]['result'] for i in range(len(calls))]
 
 
-def chain_paid(kit, args, digests, t0):
+def chain_paid(kit, args, digests, t0, *, deadline=None):
     """[{tx, input}] of ok transfers to our shop wallet whose data is one of digests, in blocks from t0 (10 s slack) to
     the head. Raises when the chain cannot be read that far back."""
     if kit.testing:
@@ -596,10 +600,11 @@ def chain_paid(kit, args, digests, t0):
         if v is None:
             raise RuntimeError('chain down (test)')
         return [{'tx': x.get('tx'), 'input': x.get('input')} for x in v if x.get('ok') and x.get('input') in digests]
-    me, cand, t_end = kit.address('shop').lower(), [], time.time() + PAY_SCAN_BUDGET
+    me, cand = kit.address('shop').lower(), []
+    t_end = time.monotonic() + PAY_SCAN_BUDGET if deadline is None else deadline
 
     def left():                                      # r1 M3: every call, receipts too, inside the one budget
-        r = t_end - time.time()
+        r = t_end - time.monotonic()
         if r <= 0:
             raise RuntimeError('payment scan out of time')
         return r
@@ -735,46 +740,45 @@ def _ledger_covered_ts(ledger, t0):
     return min(ts_vals) if ts_vals else float(t0)
 
 
-def _ledger_settled(kit, args, prior, paid, settled, owed, sent_tx, paid_hashes, t0, now, ledger_cache=None):
-    """12/04 5c7da619: when a paid checkout (or open settle_sent) is not yet in sales.jsonl (10-min cron lag),
-    verify against the live market ledger (unsealed settle rows and our shop's /api/ledger/sealed) so settled orders
-    are not reported as settle_pending: true. Never raises."""
-    need = [r for r in prior if str(r['digest_hex']) not in settled
-            and (sent_tx.get((str(r['digest_hex']), str(r.get('order'))))
-                 or (str(r['digest_hex']) in paid and str(r['digest_hex']) not in owed))]
+def _ledger_settled(kit, args, prior, remember, settled_tx, sent_tx, paid_hashes, outstanding,
+                    t0, now, ledger_cache=None):
+    """Reconcile only outstanding transfers against the live market ledger. Never raises."""
+    need = [r for r in prior if outstanding(str(r['digest_hex']), str(r.get('order')))]
     if not need:
         return
     t_end = time.monotonic() + SEALED_BUDGET
     seen_orders, checked = set(), 0
+    checked_pairs = {}
 
     def match_settle(s, queried_order=None):
         if not isinstance(s, dict):
             return
-        s_tx = str(s.get('tx_hash') or '').lower()
+        s_tx = _n(s.get('tx_hash'))
         s_order = str(s.get('order') or '')
-        if queried_order and s_order and s_order != queried_order:
-            return
+        if not s_tx or (queried_order and s_order and s_order != queried_order):
+            return                                     # order without a transfer never proves a digest
         s_order = s_order or queried_order or ''
         for r in need:
-            d = str(r['digest_hex'])
-            if d in settled:
+            d, o = str(r['digest_hex']), str(r.get('order') or '')
+            if s_tx not in outstanding(d, o):
                 continue
-            o = str(r.get('order') or '')
-            bound = sent_tx.get((d, o), set())
-            known = paid_hashes.get(d, set())
-            # Digest-bound payments can settle on a different market order.
-            # A local attempt alone proves only the same order and transfer.
-            matched = (s_tx in known or (s_order == o and s_tx in bound)) if s_tx else (
-                s_order == o and bound == {''} and not known)
+            matched = s_tx in paid_hashes.get(d, ())
+            if not matched and s_order == o and s_tx in sent_tx.get((d, o), ()):
+                # The buyer supplies a tx on a POST. Confirm its actual chain input independently.
+                pair = (d, s_tx)
+                if pair not in checked_pairs and time.monotonic() < t_end:
+                    read = lambda: paid_us(kit, args, s_tx, d)
+                    try:
+                        checked_pairs[pair] = (read() if kit.testing else _deadline_read(t_end, read)) is True
+                    except Exception:
+                        checked_pairs[pair] = False
+                matched = checked_pairs.get(pair, False)
             if matched:
-                settled.add(d)
-                if isinstance(s.get('tx_hash'), str) and s['tx_hash']:
-                    paid[d] = s['tx_hash']
-                else:
-                    paid.setdefault(d, None)
+                remember(d, s.get('tx_hash'), prefer=True)
+                settled_tx.setdefault(d, set()).add(s_tx)
 
     def all_done():
-        return all(str(r['digest_hex']) in settled for r in need)
+        return not any(outstanding(str(r['digest_hex']), str(r.get('order'))) for r in need)
 
     def probe(cands):
         nonlocal checked
@@ -856,11 +860,11 @@ def _ledger_settled(kit, args, prior, paid, settled, owed, sent_tx, paid_hashes,
     probe([o for o, _ in rest])
 
 
-def _payment_scan(kit, args, prior, now):
+def _payment_scan(kit, args, prior, now, *, deadline=None):
     t0 = min(r['ts'] for r in prior)
     digests = {str(r['digest_hex']) for r in prior}
     try:
-        return chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW)), (
+        return chain_paid(kit, args, digests, max(t0, now - PAY_SCAN_WINDOW), deadline=deadline), (
             'partial' if t0 < now - PAY_SCAN_WINDOW else 'ok')
     except Exception:
         return [], 'unavailable'
@@ -883,40 +887,38 @@ def payment_info(kit, args, rows, prior, now, *, chain_scan=None, ledger_cache=N
             return str(digest) if str(digest) in issued else None
         return next(iter(issued)) if len(issued) == 1 else None
 
-    paid, owed, settled = {}, set(), set()
+    paid, owed_tx, settled_tx = {}, {}, {}
     paid_hashes, unattributed = {}, set()
 
-    def remember(d, tx):
-        if isinstance(tx, str) and tx:
-            paid_hashes.setdefault(d, set()).add(tx.lower())
-        if d not in paid or not paid[d]:
+    def remember(d, tx, *, prefer=False):
+        paid_hashes.setdefault(d, set()).add(_n(tx))
+        if prefer or d not in paid or not paid[d]:
             paid[d] = tx
 
-    posted = set()
+    def finish(d, tx):
+        remember(d, tx, prefer=True)
+        settled_tx.setdefault(d, set()).add(_n(tx))
+
     for r in rows:
-        ev, d, o, tx = r.get('event'), str(r.get('digest_hex')), str(r.get('order')), _n(r.get('tx_hash'))
+        ev, d, o = r.get('event'), str(r.get('digest_hex')), str(r.get('order'))
         if d not in digests:
             continue
-        if ev == 'settle_sent':
-            posted.add((d, o, tx))
-        elif ev == 'settled':
-            # Legacy order-only recovery wrote the submitted digest/tx without proving the association.
-            if r.get('settlement_bound') is True or (len(issued_by_order.get(o, ())) == 1 and (d, o, tx) in posted):
-                remember(d, r.get('tx_hash'))
-                settled.add(d)
+        if ev == 'settled':
+            # A legacy recovery copied the submitted digest; a POST is not proof of a match.
+            if _settlement_bound(r) and attributed_digest(o, d):
+                finish(d, r.get('tx_hash'))
             else:
                 unattributed.add(d)
         elif ev in ('paid_seen', 'unsettled'):
             remember(d, r.get('tx_hash'))
             if ev == 'unsettled' and r.get('post') is True:
-                owed.add(d)       # review-v2 M2: refused by the market, a refund is owed
+                owed_tx.setdefault(d, set()).add(_n(r.get('tx_hash')))
     sales = args.get('_sales', []) if kit.testing else _lines('logs/sales.jsonl')
     own_digests = {str(r['digest_hex']) for r in prior if r.get('holder') == str(args.get('inquiry_task') or '')}
     for sale in sales:
-        if isinstance(sale, dict) and sale.get('sealed') is True and sale.get('checkout_digest_hex') in own_digests:
-            d = sale['checkout_digest_hex']
-            remember(d, sale.get('tx_hash'))
-            settled.add(d)
+        if (isinstance(sale, dict) and sale.get('sealed') is True and sale.get('checkout_digest_hex') in own_digests
+                and _n(sale.get('tx_hash'))):
+            finish(sale['checkout_digest_hex'], sale['tx_hash'])
     pay_rows = args.get('_payments', []) if kit.testing else _lines('logs/payments.jsonl')
     for e in pay_rows:                               # the ledger's inflow scan (payment_ledger cron)
         if isinstance(e, dict) and e.get('kind') == 'paid_unsettled':
@@ -957,6 +959,8 @@ def payment_info(kit, args, rows, prior, now, *, chain_scan=None, ledger_cache=N
     for r in rows:                                   # independently track each order/transfer response
         if r.get('event') != 'settle_sent' and not closes(r):
             continue
+        if r.get('event') == 'settled' and not _settlement_bound(r):
+            continue                                  # unverified recovery did not answer the POST
         o, tx = str(r.get('order')), _n(r.get('tx_hash'))
         d = attributed_digest(o, r.get('digest_hex'))
         if d not in digests:
@@ -966,26 +970,33 @@ def payment_info(kit, args, rows, prior, now, *, chain_scan=None, ledger_cache=N
             sent_tx.setdefault(key, set()).add(tx)
         elif key in sent_tx:
             sent_tx[key].discard(tx)
-    _ledger_settled(kit, args, prior, paid, settled, owed, sent_tx, paid_hashes, t0, now, ledger_cache=cache)
+    def outstanding(d, o):
+        return ((sent_tx.get((d, o), set()) | (paid_hashes.get(d, set()) - owed_tx.get(d, set())))
+                - settled_tx.get(d, set()))
+
+    _ledger_settled(kit, args, prior, remember, settled_tx, sent_tx, paid_hashes, outstanding,
+                    t0, now, ledger_cache=cache)
     cks, holder = [], str(args.get('inquiry_task') or '')
     # review-v2 M5: the last one of each SKU; owner-1555: of this inquiry only (another task's is never resent)
     last_of = {r.get('sku'): r.get('digest_hex') for r in prior if r.get('holder') == holder}
     for r in prior:
         d, o, age = str(r['digest_hex']), str(r.get('order')), int(now - r['ts'])
         tx = paid.get(d)
+        unresolved = bool(outstanding(d, o))
+        ambiguous = d not in paid and (d in unattributed or unresolved)
         cks.append({'order': o, 'unit': r.get('unit'), 'price': r.get('price'), 'age_s': age, 'digest_hex': d,
-                    'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None, 'refund_owed': d in owed,
-                    'settle_pending': d not in settled and (bool(sent_tx.get((d, o))) or (d in paid and d not in owed)),
-                    'payment_unattributed': d in unattributed and d not in paid,
+                    'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None, 'refund_owed': bool(owed_tx.get(d, set()) - settled_tx.get(d, set())),
+                    'settle_pending': unresolved,
+                    'payment_unattributed': ambiguous,
                     'resendable': last_of.get(r.get('sku')) == r.get('digest_hex') and d not in paid
-                    and d not in unattributed and age < RESEND_SPAN, 'same_inquiry': r.get('holder') == holder})
+                    and not ambiguous and age < RESEND_SPAN, 'same_inquiry': r.get('holder') == holder})
     return {'checkouts': cks, 'chain_read': chain, 'market_read': market,
             'open_market_orders': [{'market_order': x['order'], 'age_s': int(now - x['ts']), 'until': x['expires']}
                                    for x in opened]}
 
 
 def payment_info_with_history(kit, args, rows, live, history, now):
-    # One bounded chain scan includes history; keep the buyer's market lookup scoped to live issuance.
+    # Confirm and persist current transfers before allowing older history to consume the remaining scan budget.
     no_buyer = {k: v for k, v in args.items() if k != 'buyer'}
     if not live:
         extra = payment_info(kit, no_buyer, rows, history, now)
@@ -993,10 +1004,14 @@ def payment_info_with_history(kit, args, rows, live, history, now):
             checkout['resendable'] = False
         return extra
     ledger_cache = {}
-    scan = _payment_scan(kit, args, live + history, now)
+    deadline = time.monotonic() + PAY_SCAN_BUDGET
+    scan = _payment_scan(kit, args, live, now, deadline=deadline)
     info = payment_info(kit, args, rows, live, now, chain_scan=scan, ledger_cache=ledger_cache)
     if history:
-        extra = payment_info(kit, no_buyer, rows, history, now, chain_scan=scan, ledger_cache=ledger_cache)
+        history_scan = _payment_scan(kit, args, history, now, deadline=deadline)
+        if info['chain_read'] == 'ok' and history_scan[1] != 'ok':
+            info['chain_read'] = 'partial'
+        extra = payment_info(kit, no_buyer, rows, history, now, chain_scan=history_scan, ledger_cache=ledger_cache)
         for checkout in extra['checkouts']:
             if checkout['paid'] or checkout['payment_unattributed']:
                 checkout['resendable'] = False
@@ -1080,7 +1095,7 @@ def open_hold(kit, unit, order, now, holder=None, rows=None):
     for r in rows:
         if r.get('unit') == unit and r.get('event') == 'issued':
             state[r.get('digest_hex')] = r
-        elif r.get('event') in ('settled', 'refused', 'unsettled'):
+        elif _settlement_bound(r) or r.get('event') in ('refused', 'unsettled'):
             state.pop(r.get('digest_hex'), None)
     live = [r for r in state.values() if now - r.get('ts', 0) < HOLD and r.get('order') != order]
     spare = bool(holder) and any(r.get('holder') == holder for r in live) \
@@ -1330,7 +1345,7 @@ def _create(args, kit, box):
     if holder:                                       # the A2A task is what is known at issue (the payer comes at settle):
         # only a live checkout counts: not paid or failed, not dropped from its reply (delivery_waived), not given up
         # as undelivered (delivery_overdue, or bound when the inquiry could no longer take it) (review I3)
-        closed = {r.get('digest_hex') for r in rows if r.get('event') in DEAD
+        closed = {r.get('digest_hex') for r in rows if _settlement_bound(r) or r.get('event') in DEAD
                   or (r.get('event') == 'delivery_bound' and r.get('can_attach_at_issue_return') is False)}
         dup = next((r for r in reversed(rows) if r.get('event') == 'issued' and r.get('holder') == holder
                     and r.get('sku') == sku and r.get('grade') == grade

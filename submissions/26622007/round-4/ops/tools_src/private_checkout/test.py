@@ -11,7 +11,73 @@ FILES = ('logs/checkouts.test.jsonl', 'logs/sales.test.jsonl', 'logs/refunds.tes
          'logs/regular-offers.test.jsonl')
 
 
+def i4_history(run, kit):
+    g = run.__globals__
+    now = time.time()
+    live = dict(event='issued', ts=now - 20, holder='t-i4', order='live', unit='u-live', digest_hex='11' * 32)
+    hist = dict(live, ts=now - 120, order='old', unit='u-old', digest_hex='22' * 32)
+    tx = '0x' + '8' * 64
+    persisted = []
+    calls = []
+
+    def scan(kit, args, digests, start, **kwargs):
+        calls.append((start, kwargs.get('deadline')))
+        if start < live['ts']:
+            assert persisted, 'complete and persist the live scan before expanding'
+            raise TimeoutError('older blocks unavailable')
+        return [{'input': live['digest_hex'], 'tx': tx}]
+
+    prev_scan, prev_log = g['chain_paid'], g['_log']
+    try:
+        g['chain_paid'], g['_log'] = scan, lambda kit, row: persisted.append(row)
+        info = g['payment_info_with_history'](kit, {'inquiry_task': 't-i4'}, [hist, live], [live], [hist], now)
+    finally:
+        g['chain_paid'], g['_log'] = prev_scan, prev_log
+    assert info['chain_read'] == 'partial' and info['checkouts'][0]['paid'], info
+    assert len(calls) == 2 and calls[0][1] is not None and calls[0][1] == calls[1][1], calls
+    assert len(persisted) == 1 and persisted[0]['tx_hash'] == tx, persisted
+
+
+def i4_legacy(run, kit):
+    g = run.__globals__
+    now = time.time()
+    issued = dict(event='issued', ts=now - 30, holder='t-i4', order='recovery', unit='u-live', digest_hex='11' * 32)
+    for tx in ('0x' + '8' * 64, None):
+        sent = dict(issued, event='settle_sent', ts=now - 20, tx_hash=tx)
+        legacy = dict(sent, event='settled', ts=now - 10)
+        args = dict(inquiry_task='t-i4', _chain_paid=None, _tx_bad=True,
+                    _sealed_settles={'recovery': {'order': 'recovery', 'tx_hash': tx}})
+        for rows in ([issued, sent, legacy], [issued, sent]):
+            c = g['payment_info'](kit, args, rows, [issued], now)['checkouts'][0]
+            assert not c['paid'] and c['settle_pending'] and not c['resendable'], c
+        if tx:
+            # An independently proven digest plus a market receipt does resolve the same old row.
+            seen = dict(sent, event='paid_seen')
+            c = g['payment_info'](kit, args, [issued, sent, legacy, seen], [issued], now)['checkouts'][0]
+            assert c['paid'] and not c['settle_pending'], c
+
+
+def i4_multiple(run, kit):
+    g = run.__globals__
+    now = time.time()
+    issued = dict(event='issued', ts=now - 30, holder='t-i4', order='double', unit='u-live', digest_hex='11' * 32)
+    a, b = '0x' + '8' * 64, '0x' + '9' * 64
+    done = dict(issued, event='settled', ts=now - 20, tx_hash=a, settlement_bound=True)
+    args = dict(inquiry_task='t-i4', _chain_paid=None, _ledger=[])
+    for event in ('settle_sent', 'paid_seen'):
+        pending = dict(done, event=event, tx_hash=b)
+        rows = [issued, done, pending]
+        c = g['payment_info'](kit, args, rows, [issued], now)['checkouts'][0]
+        assert c['paid'] and c['settle_pending'] and not c['resendable'], c
+        finished = rows + [dict(done, tx_hash=b)]
+        c = g['payment_info'](kit, args, finished, [issued], now)['checkouts'][0]
+        assert c['paid'] and not c['settle_pending'], c
+
+
 def test(run, kit):
+    i4_history(run, kit)
+    i4_legacy(run, kit)
+    i4_multiple(run, kit)
     for f in FILES:
         if os.path.exists(f):
             os.remove(f)
@@ -137,7 +203,8 @@ def test(run, kit):
         big = fa(kit, {'units': [held_u] + cs + [b66]}, held_u, 'o-fa', tn, 'h-fa', False, [])
         assert big[-1]['grade'] == 'B' and 'clearance' not in big[-1] and big[-1]['hours_left'] >= 65.9, big
         clock = run.__globals__['time']                                        # freeze the tool's clock below
-        run.__globals__['time'] = type('T', (), {'time': staticmethod(lambda: 1795650000.0)})
+        run.__globals__['time'] = type('T', (), {'time': staticmethod(lambda: 1795650000.0),
+                                                     'monotonic': staticmethod(time.monotonic)})
         try:
             T = 1795650000
             ud = dict(unit, unit='u-d', cert={'unit': 'u-d', 'grade': 'B'})
@@ -276,12 +343,13 @@ def test(run, kit):
         lp = run.__globals__['_last_price']
         rows = [{'event': 'issued', 'ts': 100, 'holder': 'h', 'sku': 'S', 'grade': 'B', 'price': 7000, 'order': 'o1', 'digest_hex': 'd1'}]
         assert lp(rows, 'h', 'S', 'B', 160) == {'price': 7000, 'order': 'o1'}
-        assert lp(rows + [{'event': 'settled', 'digest_hex': 'd1'}], 'h', 'S', 'B', 160) is None   # paid: a new sale
+        assert lp(rows + [{'event': 'settled', 'digest_hex': 'd1', 'settlement_bound': True}], 'h', 'S', 'B', 160) is None   # paid: a new sale
         assert lp(rows + [{'event': 'delivery_waived', 'digest_hex': 'd1'}], 'h', 'S', 'B', 160) is None   # never seen (M3)
         assert lp(rows + [{'event': 'refused', 'digest_hex': 'd1'}], 'h', 'S', 'B', 160)['price'] == 7000   # refused: kept
         assert lp(rows, 'h', 'S', 'B', 100 + 900) is None and lp(rows, 'h', 'S', 'C', 160) is None
         clock = run.__globals__['time']                                        # clearance (떨이 11/26 19:05)
-        run.__globals__['time'] = type('T', (), {'time': staticmethod(lambda: 1795650000.0)})
+        run.__globals__['time'] = type('T', (), {'time': staticmethod(lambda: 1795650000.0),
+                                                     'monotonic': staticmethod(time.monotonic)})
         try:
             T = 1795650000
             uk = {'unit': 'u-k1', 'sku': 'G7', 'name': '계란 20구', 'kind': 'food', 'category': '식품>계란/유제품>계란',
@@ -667,7 +735,7 @@ def test(run, kit):
                                                '_sealed_settles': {'t-ss1': {'order': 't-ss1', 'tx_hash': PAYTX}}},
                                          ss_rows, [ss_rows[0]], tnow)
             # review r2 I1 & r3 I1: confirmed settle_sent with chain down marks paid=True, settle_pending=False, resendable=False;
-            # when two transfers exist (paid_seen=first_tx, settle_sent=second_tx) and chain is down, settling second_tx still clears settle_pending.
+            # A successful market receipt for one transfer does not clear other known or attempted transfers.
             c_ok = pi_ok['checkouts'][0]
             assert c_ok['paid'] is True and c_ok['tx_hash'] == PAYTX and c_ok['settle_pending'] is False and c_ok['resendable'] is False, pi_ok
             second_tx = '0x' + '7' * 64
@@ -678,21 +746,21 @@ def test(run, kit):
                                                 '_sealed_settles': {'t-ss1': {'order': 't-ss1', 'tx_hash': second_tx}}},
                                           dup_rows, [ss_rows[0]], tnow)
             c_dup = pi_dup['checkouts'][0]
-            assert c_dup['paid'] is True and c_dup['tx_hash'] == second_tx and c_dup['settle_pending'] is False and c_dup['resendable'] is False, pi_dup
+            assert c_dup['paid'] is True and c_dup['tx_hash'] == second_tx and c_dup['settle_pending'] is True and c_dup['resendable'] is False, pi_dup
             # A later retry must not erase an earlier still-open transfer.
             third_tx = '0x' + '8' * 64
             trip_rows = dup_rows + [dict(dup_rows[-1], tx_hash=third_tx)]
             trip_args = {'inquiry_task': 't-ss1', '_ledger': [], '_chain_paid': None,
                          '_sealed_settles': {'t-ss1': {'order': 't-ss1', 'tx_hash': second_tx}}}
             trip = g_rt['payment_info'](kit, trip_args, trip_rows, [trip_rows[0]], tnow)['checkouts'][0]
-            assert trip['tx_hash'] == second_tx and not trip['settle_pending'], trip
+            assert trip['tx_hash'] == second_tx and trip['settle_pending'], trip
             wrong_order = dict(trip_args, _sealed_settles={'t-ss1': {'order': 'other', 'tx_hash': second_tx}})
             assert g_rt['payment_info'](kit, wrong_order, trip_rows, [trip_rows[0]], tnow)['checkouts'][0]['settle_pending']
             # The digest proves a payment independently of another transfer's local settle attempt.
             market_a = {'kind': 'settle', 'ts': tnow - 2, 'data': {'order': 'public-order', 'tx_hash': other_tx}}
             cross = g_rt['payment_info'](kit, dict(trip_args, _sealed_settles={}, _ledger=[market_a]),
                                          trip_rows, [trip_rows[0]], tnow)['checkouts'][0]
-            assert cross['tx_hash'] == other_tx and not cross['settle_pending'], cross
+            assert cross['tx_hash'] == other_tx and cross['settle_pending'], cross
             # A locally reused order ID is not evidence for another issued digest, even if only that digest is queried.
             other_issue = dict(ss_rows[0], digest_hex='bb' * 32)
             for attempt in (trip_rows[-2], dict(trip_rows[-2], digest_hex=None)):
@@ -999,7 +1067,7 @@ def test(run, kit):
             orig_cp, orig_lines, orig_log = g['chain_paid'], g['_lines'], g['_log']
             try:
                 g['_http'] = rec_http
-                g['chain_paid'] = lambda k, a, ds, t: [{'tx': live_paid_tx, 'input': '11' * 32}] if '11' * 32 in ds else []
+                g['chain_paid'] = lambda k, a, ds, t, **kw: [{'tx': live_paid_tx, 'input': '11' * 32}] if '11' * 32 in ds else []
                 g['_lines'] = lambda p: []
                 g['_log'] = lambda k, row: None
                 lr_live = {'event': 'issued', 'ts': nowt - 20, 'order': 'o-lv', 'unit': 'u-l', 'sku': 'GPP',

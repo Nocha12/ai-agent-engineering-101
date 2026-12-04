@@ -494,25 +494,23 @@ def _has_open_checkout(root, conv, now):
     if not issued:
         return False
     closed_digests, closed_orders = set(), {}
+    issued_pairs = {(str(r['order']), str(r['digest_hex'])) for r in all_issued
+                    if r.get('order') and r.get('digest_hex')}
     for r in rows:
         ev = r.get('event')
+        if ev == 'settled' and (r.get('settlement_bound') is not True
+                                or (str(r.get('order')), str(r.get('digest_hex'))) not in issued_pairs):
+            continue                                   # a legacy recovery is not independent payment evidence
         if ev in CLOSED_CHECKOUT_EVENTS or (ev == 'delivery_bound' and r.get('can_attach_at_issue_return') is False):
             if r.get('digest_hex'):
                 closed_digests.add(str(r['digest_hex']))
             elif r.get('order'):
                 o = str(r['order'])
                 closed_orders[o] = max(closed_orders.get(o, -1.0), _num(r.get('ts')))
+    # Order-only sale rows include legacy recovery output; they do not identify a payment.
     for s in _tail_rows(os.path.join(root, 'logs/sales.jsonl'), SALES_TAIL):
-        if s.get('checkout_digest_hex'):
+        if s.get('sealed') is True and s.get('checkout_digest_hex') and s.get('tx_hash'):
             closed_digests.add(str(s['checkout_digest_hex']))
-        else:
-            st = _num(s.get('ts'))
-            if s.get('checkout_order'):
-                o = str(s['checkout_order'])
-                closed_orders[o] = max(closed_orders.get(o, -1.0), st)
-            if s.get('order'):
-                o = str(s['order'])
-                closed_orders[o] = max(closed_orders.get(o, -1.0), st)
     # A legacy row names an order, not an issuance. Count all observed identities,
     # including closed or expired ones, before using it to release an active checkout.
     identities_by_order = {}
