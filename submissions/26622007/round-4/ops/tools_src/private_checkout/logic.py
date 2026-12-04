@@ -403,12 +403,22 @@ def sealed_settle(kit, args, order, timeout=8):
     raise RuntimeError(f'sealed ledger unreadable ({st})')
 
 
-def _record_sale(kit, rec, ledger, base):
+def _record_sale(kit, rec, ledger, base, *, recovered=False):
     sale = {k: rec.get(k) for k in ('order', 'amount', 'shop_fee', 'tx_hash', 'warranty_hours')}
     sale.update(ts=int(time.time()), ledger=ledger)
-    with open(_p(kit, 'logs/sales.jsonl'), 'a', encoding='utf-8') as f:
-        f.write(json.dumps(sale, separators=(',', ':')) + '\n')
-    _log(kit, dict(base, event='settled', ledger=ledger))
+    path = _p(kit, 'logs/sales.jsonl')
+    with open(path, 'a', encoding='utf-8') as f:
+        # Serialize settlement writers here; a legacy sale prevents another count, not a verified binding.
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        if not recovered or not any(str(s.get('order')) == base['order'] for s in _lines(path)):
+            f.write(json.dumps(sale, separators=(',', ':')) + '\n')
+            f.flush()
+        if not recovered or not any(_settlement_bound(row)
+                                    and str(row.get('order')) == base['order']
+                                    and row['digest_hex'] == base['digest_hex']
+                                    and _n(row.get('tx_hash')) == _n(base['tx_hash'])
+                                    for row in _lines(_p(kit, LOG))):
+            _log(kit, dict(base, event='settled', ledger=ledger))
     return sale
 
 
@@ -584,7 +594,9 @@ def _rpc(calls, timeout=10):
     body = [{'jsonrpc': '2.0', 'id': i, 'method': m, 'params': p} for i, (m, p) in enumerate(calls)]
     req = urllib.request.Request(RPC, data=json.dumps(body).encode(),
                                  headers={'content-type': 'application/json', 'user-agent': 'ax-shop/1.0'})
-    with urllib.request.urlopen(req, timeout=max(0.5, min(10, timeout))) as r:
+    if timeout <= 0:
+        raise TimeoutError('payment scan out of time')
+    with urllib.request.urlopen(req, timeout=min(10, timeout)) as r:
         got = json.loads(r.read().decode())
     by = {x.get('id'): x for x in got if isinstance(x, dict)} if isinstance(got, list) else {}
     if len(by) != len(calls) or any('result' not in by.get(i, {}) for i in range(len(calls))):
@@ -603,18 +615,18 @@ def chain_paid(kit, args, digests, t0, *, deadline=None):
     me, cand = kit.address('shop').lower(), []
     t_end = time.monotonic() + PAY_SCAN_BUDGET if deadline is None else deadline
 
-    def left():                                      # r1 M3: every call, receipts too, inside the one budget
-        r = t_end - time.monotonic()
-        if r <= 0:
-            raise RuntimeError('payment scan out of time')
-        return r
-    n = int(_rpc([('eth_blockNumber', [])], left())[0], 16)
+    def call(batch):
+        # A socket timeout is idle time only; bound the entire RPC even on slow response bodies.
+        return _deadline_read(t_end, lambda: _rpc(batch, t_end - time.monotonic()),
+                              slot=_CHAIN_READ_SLOT, name='chain RPC')
+
+    n = int(call([('eth_blockNumber', [])])[0], 16)
     read = 0
     while True:
         if read >= PAY_SCAN_MAX or n < 0:
             raise RuntimeError('payment scan did not reach the checkout')
         lo = max(0, n - 49)
-        blocks = _rpc([('eth_getBlockByNumber', [hex(b), True]) for b in range(lo, n + 1)], left())
+        blocks = call([('eth_getBlockByNumber', [hex(b), True]) for b in range(lo, n + 1)])
         if any(not isinstance(b, dict) for b in blocks):
             raise RuntimeError('block not readable')
         for b in blocks:
@@ -628,7 +640,7 @@ def chain_paid(kit, args, digests, t0, *, deadline=None):
             break
     out = []
     for tx in cand:
-        rc = _rpc([('eth_getTransactionReceipt', [tx['hash']])], left())[0]
+        rc = call([('eth_getTransactionReceipt', [tx['hash']])])[0]
         if not isinstance(rc, dict) or rc.get('status') == '0x1':      # mined with no receipt yet: counted as paid
             out.append({'tx': tx['hash'], 'input': str(tx.get('input') or '').lower().removeprefix('0x')})
     return out
@@ -638,11 +650,12 @@ def chain_paid(kit, args, digests, t0, *, deadline=None):
 # Keep deadline-bound reads off the checkout thread, and cap stranded reads
 # across calls if a network peer keeps a response open.
 _LEDGER_READ_SLOT = threading.BoundedSemaphore(1)
+_CHAIN_READ_SLOT = threading.BoundedSemaphore(1)
 
 
-def _deadline_read(deadline, read):
-    if not _LEDGER_READ_SLOT.acquire(blocking=False):
-        raise RuntimeError('previous ledger read still running')
+def _deadline_read(deadline, read, *, slot=_LEDGER_READ_SLOT, name='ledger read'):
+    if not slot.acquire(blocking=False):
+        raise RuntimeError(f'previous {name} still running')
     result, errors = [], []
     done = threading.Event()
 
@@ -652,18 +665,18 @@ def _deadline_read(deadline, read):
         except Exception as exc:
             errors.append(exc)
         finally:
-            _LEDGER_READ_SLOT.release()
+            slot.release()
             done.set()
 
     try:
         if time.monotonic() >= deadline:
-            raise RuntimeError('ledger read out of time')
+            raise RuntimeError(f'{name} out of time')
         threading.Thread(target=work, daemon=True).start()
     except BaseException:
-        _LEDGER_READ_SLOT.release()
+        slot.release()
         raise
     if not done.wait(max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
-        raise RuntimeError('ledger read out of time')
+        raise RuntimeError(f'{name} out of time')
     if errors:
         raise errors[0]
     return result[0]
@@ -984,8 +997,10 @@ def payment_info(kit, args, rows, prior, now, *, chain_scan=None, ledger_cache=N
         tx = paid.get(d)
         unresolved = bool(outstanding(d, o))
         ambiguous = d not in paid and (d in unattributed or unresolved)
+        refundable = owed_tx.get(d, set()) - settled_tx.get(d, set())
         cks.append({'order': o, 'unit': r.get('unit'), 'price': r.get('price'), 'age_s': age, 'digest_hex': d,
-                    'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None, 'refund_owed': bool(owed_tx.get(d, set()) - settled_tx.get(d, set())),
+                    'paid': d in paid, 'tx_hash': tx if isinstance(tx, str) else None, 'refund_owed': bool(refundable),
+                    'refund_tx_hashes': sorted(refundable - {''}),
                     'settle_pending': unresolved,
                     'payment_unattributed': ambiguous,
                     'resendable': last_of.get(r.get('sku')) == r.get('digest_hex') and d not in paid
@@ -1023,7 +1038,7 @@ def payment_info_with_history(kit, args, rows, live, history, now):
 def already_paid(c):
     """The one hard rule's answer (op create): c is the paid earlier checkout of the unit (payment_info)."""
     return {'ok': False, 'code': 'already_paid', 'order': c['order'], 'tx_hash': c['tx_hash'],
-            'refund_owed': c.get('refund_owed') is True, 'error': PAID_TEXT.format(order=c['order'])}
+            'refund_owed': c.get('refund_owed') is True, 'refund_tx_hashes': c['refund_tx_hashes'], 'error': PAID_TEXT.format(order=c['order'])}
 
 
 def status(args, kit):
@@ -1603,8 +1618,7 @@ def settle_held(args, kit, order, jwt, cm, pm, hx, issued, tx_hash):
                 or paid_us(kit, args, market_tx, hx) is not True):
             return {'ok': False, 'retry': True, 'error': '이 결제서와 정산 기록이 일치하는지 확인이 필요합니다'}
         base['settlement_bound'] = True
-        if not any(str(s.get('order')) == order for s in _lines(_p(kit, 'logs/sales.jsonl'))):
-            _record_sale(kit, done, done.get('seq'), base)
+        _record_sale(kit, done, done.get('seq'), base, recovered=True)
         return {'ok': True, 'settled': True, 'note': '이미 정산된 주문입니다', 'sale': {k: done.get(k) for k in ('order', 'amount', 'tx_hash')}}
     if not unit_now(inventory(kit, args), issued.get('unit')):
         if sent_open(kit, order, tx_hash):

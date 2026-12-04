@@ -74,7 +74,49 @@ def i4_multiple(run, kit):
         assert c['paid'] and not c['settle_pending'], c
 
 
+def i3_chain_deadline(run):
+    import threading
+    from types import SimpleNamespace
+
+    g = run.__globals__
+    release, entered, exited = threading.Event(), threading.Event(), threading.Event()
+    socket_limits = []
+
+    class SlowResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            exited.set()
+
+        def read(self):
+            entered.set()
+            release.wait(0.6)  # a peer can keep delivering bytes without hitting the idle socket timeout
+            return b'[{"id": 0, "result": "0x1"}]'
+
+    def slow_open(req, *, timeout):
+        socket_limits.append(timeout)
+        return SlowResponse()
+
+    original = g['urllib'].request.urlopen
+    g['urllib'].request.urlopen = slow_open
+    start = time.monotonic()
+    try:
+        live = SimpleNamespace(testing=False, address=lambda role: '0x' + 'ae' * 20)
+        result = g['_payment_scan'](live, {}, [{'ts': time.time(), 'digest_hex': 'dd' * 32}], time.time(),
+                                    deadline=start + 0.1)
+        assert time.monotonic() - start < 0.4, 'response read exceeded the shared scan deadline'
+        assert result == ([], 'unavailable') and entered.is_set(), result
+        assert len(socket_limits) == 1 and 0 < socket_limits[0] <= 0.1, socket_limits
+    finally:
+        release.set()
+        if socket_limits:
+            exited.wait(1)
+        g['urllib'].request.urlopen = original
+
+
 def test(run, kit):
+    i3_chain_deadline(run)
     i4_history(run, kit)
     i4_legacy(run, kit)
     i4_multiple(run, kit)
@@ -563,6 +605,18 @@ def test(run, kit):
         finally:
             run.__globals__['SENT_OPEN'] = g1
         assert late.get('refund') is True, late
+        # A legacy sale is already counted, but the exact checkout binding must still be recorded once.
+        with open(FILES[1], 'a') as f:
+            f.write(json.dumps({'order': s['order'], 'amount': 18000}) + '\n')
+        sale_before = open(FILES[1]).read()
+        recovered_tx = mand['mandate']['tx_hash']
+        recovery = dict(s, _sealed_settles={s['order']: {'order': s['order'], 'tx_hash': recovered_tx, 'seq': 42}})
+        assert not run(dict(recovery, _tx_bad=True), kit)['ok']
+        assert run(recovery, kit)['settled'] and run(recovery, kit)['settled']
+        bound = [json.loads(line) for line in open(FILES[0]) if '"settlement_bound":true' in line]
+        assert [(b['order'], b['digest_hex'], b['tx_hash']) for b in bound] == [
+            (s['order'], logic_digest(s['checkout_jwt']), recovered_tx)], bound
+        assert open(FILES[1]).read() == sale_before
         # W-20261201-1250 (12/1 12:19 김경열-9143 2,159): the customer paid checkout 62e52c37 (tx mined 12:19:13, market
         # order open), said "오류" at 12:19:21, and the agent issued -2 for the same unit at 12:19:34; both were paid.
         # 대표님 12:54: the model decides with payment_info; the shop refuses only a new checkout for a paid unit.
@@ -607,6 +661,20 @@ def test(run, kit):
         assert uns['payment_info']['checkouts'][-1]['settle_pending'] is False, uns
         lines_ = open(FILES[0]).read().splitlines(True)
         open(FILES[0], 'w').writelines(lines_[:-1])
+        # A settled transfer and a separate declined transfer can share a checkout.
+        other_refund = '0x' + '9' * 64
+        with open(FILES[0], 'a') as f:
+            for ev, tx in [('settled', PAYTX), ('unsettled', other_refund)]:
+                f.write(json.dumps(dict(event=ev, digest_hex=dg1, order='t-pp', ts=1, tx_hash=tx,
+                                        settlement_bound=ev == 'settled', post=ev == 'unsettled')) + '\n')
+        try:
+            s = run(dict(pa, op='status'), kit)['payment_info']['checkouts'][-1]
+            c = run(dict(pa, order='t-pp-2'), kit)
+            for result in (s, c):
+                assert result['tx_hash'] == PAYTX and result['refund_owed'], result
+                assert result.get('refund_tx_hashes') == [other_refund], result
+        finally:
+            open(FILES[0], 'w').writelines(lines_[:-1])
         # facts only (no refusal): a failed tx, another checkout's payment, an open order, unreadable chain/market
         tnow = time.time()
         o_open = {'kind': 'order', 'ts': tnow - 5, 'data': {'order': 'o-kk', 'buyer': '김경열-9143', 'expires': tnow + 590}}

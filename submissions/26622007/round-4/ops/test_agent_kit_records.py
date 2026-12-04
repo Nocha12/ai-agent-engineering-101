@@ -195,7 +195,14 @@ def main():
                            'own_other': 'yes', 'own_order': 't-1; drop'})
     assert hno['own_other'] is False and hno['own_order'] is None and '다른 대화' not in hno['error'], hno
     po = rec.held_result({'ok': False, 'code': 'already_paid', 'order': 't-1', 'refund_owed': True})
-    assert '환불 대상' in po['error'] and rec.PAY_LINE in po['error'], po
+    assert '환불이 필요한 송금' in po['error'] and rec.PAY_LINE in po['error'], po
+    refund = '0x' + '9' * 64
+    paid_tx = '0x' + '5' * 64
+    data = {'tx_hash': paid_tx, 'refund_owed': True, 'refund_tx_hashes': [refund, 'not a hash', refund]}
+    row = rec.pay_info({'checkouts': [data]})['earlier_checkouts'][0]
+    held = rec.held_result(dict(data, code='already_paid', order='t-1'))
+    for result in (row, held):
+        assert result['tx_hash'] == paid_tx and result['refund_tx_hashes'] == [refund], result
     bad = pi['earlier_checkouts'][1]
     assert bad['order'] is None and bad['unit'] is None and bad['price'] is None and bad['digest_hex'] is None, bad
     assert bad['paid'] is False and pi['open_market_orders'][0]['until_kst'], pi
